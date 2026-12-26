@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vigil</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111318'/%3E%3Cpath d='M7 16c3-5.5 6-8 9-8s6 2.5 9 8c-3 5.5-6 8-9 8s-6-2.5-9-8z' fill='none' stroke='%238b9bff' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%238b9bff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<aside class="side">
+  <a class="brand" href="#/overview">
+    <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><path d="M4 16c4-7 8-10 12-10s8 3 12 10c-4 7-8 10-12 10S8 23 4 16z" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="16" cy="16" r="4.2" fill="currentColor"/></svg>
+    <span>Vigil</span>
+  </a>
+  <nav id="nav">
+    <a href="#/overview" data-page="overview"><svg viewBox="0 0 20 20"><path d="M3 11h5V3H3zm0 6h5v-4H3zm9 0h5V9h-5zm0-14v4h5V3z"/></svg>Overview</a>
+    <a href="#/traces" data-page="traces"><svg viewBox="0 0 20 20"><path d="M3 4h8v3H3zm4 4.5h10v3H7zM5 13h8v3H5z"/></svg>Runs</a>
+    <a href="#/issues" data-page="issues"><svg viewBox="0 0 20 20"><path d="M10 2 1.5 17h17zm-.9 5.5h1.8v5H9.1zm0 6.3h1.8v1.8H9.1z"/></svg>Issues<b id="issue-count" hidden></b></a>
+    <a href="#/models" data-page="models"><svg viewBox="0 0 20 20"><path d="M10 2 3 6v8l7 4 7-4V6zm0 2.3 4.3 2.4L10 9.2 5.7 6.7zM5 8.4l4 2.3v4.6l-4-2.3zm10 0v4.6l-4 2.3v-4.6z"/></svg>Models</a>
+  </nav>
+  <div class="side-foot">
+    <div class="store" id="store"></div>
+    <button class="ghost" id="theme" type="button" aria-label="Switch between dark and light">
+      <svg viewBox="0 0 20 20" width="16" height="16"><path d="M10 3a7 7 0 1 0 7 7 5.5 5.5 0 0 1-7-7z"/></svg><span>Theme</span>
+    </button>
+  </div>
+</aside>
+<main>
+  <header class="top">
+    <div class="title"><h1 id="title">Overview</h1><span class="pill demo" id="demo" hidden title="These traces come from Vigil's built-in simulator, not from a real agent.">Simulated traffic</span></div>
+    <div class="controls">
+      <span class="live" id="live"><i></i><span>Connecting</span></span>
+      <select id="service" aria-label="Agent"><option value="">All agents</option></select>
+      <div class="seg" id="range" role="group" aria-label="Time range">
+        <button data-range="15m">15m</button><button data-range="1h">1h</button><button data-range="6h">6h</button><button data-range="24h" class="on">24h</button><button data-range="7d">7d</button>
+      </div>
+    </div>
+  </header>
+  <section id="view"></section>
+</main>
+<div id="tip" class="tip" hidden></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

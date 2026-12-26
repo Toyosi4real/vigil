@@ -1,0 +1,423 @@
+//! The HTTP surface: OTLP ingest, the query API the dashboard reads, a live event stream, and the dashboard itself.
+
+use crate::engine::{now_ns, Engine, Issue};
+use crate::hist::Histogram;
+use crate::model::Summary;
+use crate::otlp;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::sync::Arc;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::{Stream, StreamExt};
+
+pub struct App {
+    pub engine: Arc<Engine>,
+    /// When set, ingest requests must carry it.
+    pub key: Option<String>,
+    pub demo: bool,
+}
+
+type Shared = State<Arc<App>>;
+type Params = Query<HashMap<String, String>>;
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/v1/traces", post(ingest))
+        .route("/api/overview", get(overview))
+        .route("/api/traces", get(traces))
+        .route("/api/traces/{id}", get(trace))
+        .route("/api/issues", get(issues))
+        .route("/api/issues/resolve", post(resolve))
+        .route("/api/meta", get(meta))
+        .route("/api/stream", get(stream))
+        .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
+        .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
+        .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .with_state(app)
+}
+
+fn asset(kind: &'static str, body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+fn problem(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// `15m`, `6h`, `7d` and the like, as nanoseconds. Anything unreadable is an hour.
+pub fn span_of(text: Option<&String>) -> u64 {
+    let text = text.map(String::as_str).unwrap_or("1h");
+    let (digits, unit) = text.split_at(text.len().saturating_sub(1));
+    let amount: u64 = digits.parse().unwrap_or(1).clamp(1, 10_000);
+    let seconds = match unit {
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return 3_600 * 1_000_000_000,
+    };
+    amount * seconds * 1_000_000_000
+}
+
+async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(key) = &app.key {
+        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        let given = bearer.or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
+        if given != Some(key.as_str()) {
+            return problem(StatusCode::UNAUTHORIZED, "missing or wrong ingest key");
+        }
+    }
+    let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if kind.contains("protobuf") {
+        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Vigil reads OTLP as JSON. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json on the exporter.");
+    }
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return problem(StatusCode::BAD_REQUEST, format!("the body is not JSON: {error}")),
+    };
+    let (spans, skipped) = match otlp::parse(&value) {
+        Ok(parsed) => parsed,
+        Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+    };
+    let engine = app.engine.clone();
+    match tokio::task::block_in_place(move || engine.ingest(spans)) {
+        // The OTLP success body; rejected spans are reported the way the protocol defines.
+        Ok(_) if skipped == 0 => Json(json!({})).into_response(),
+        Ok(_) => Json(json!({ "partialSuccess": { "rejectedSpans": skipped, "errorMessage": "spans without a trace id or span id were skipped" } })).into_response(),
+        Err(error) => problem(StatusCode::INSUFFICIENT_STORAGE, format!("could not write to the log: {error}")),
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    traces: u64,
+    errors: u64,
+    flagged: u64,
+    cost: f64,
+    tokens_in: u64,
+    tokens_out: u64,
+    llm_calls: u64,
+    latency: Histogram,
+}
+
+impl Tally {
+    fn add(&mut self, s: &Summary) {
+        self.traces += 1;
+        self.errors += s.error as u64;
+        self.flagged += (s.severity >= 2) as u64;
+        self.cost += s.cost;
+        self.tokens_in += s.input_tokens;
+        self.tokens_out += s.output_tokens;
+        self.llm_calls += s.llm_calls as u64;
+        self.latency.record((s.duration_ms * 1_000.0) as u64);
+    }
+    /// Folds another tally into this one; histograms merge exactly, so percentiles stay right.
+    fn absorb(&mut self, other: &Tally) {
+        self.traces += other.traces;
+        self.errors += other.errors;
+        self.flagged += other.flagged;
+        self.cost += other.cost;
+        self.tokens_in += other.tokens_in;
+        self.tokens_out += other.tokens_out;
+        self.llm_calls += other.llm_calls;
+        self.latency.merge(&other.latency);
+    }
+    fn json(&self) -> Value {
+        json!({
+            "traces": self.traces, "errors": self.errors, "flagged": self.flagged, "cost": self.cost,
+            "tokens_in": self.tokens_in, "tokens_out": self.tokens_out, "llm_calls": self.llm_calls,
+            "error_rate": if self.traces == 0 { 0.0 } else { self.errors as f64 / self.traces as f64 },
+            "p50_ms": self.latency.quantile(0.5) as f64 / 1_000.0, "p95_ms": self.latency.quantile(0.95) as f64 / 1_000.0,
+        })
+    }
+}
+
+fn matches_service(summary: &Summary, params: &HashMap<String, String>) -> bool {
+    params.get("service").filter(|s| !s.is_empty()).map(|s| &summary.service == s).unwrap_or(true)
+}
+
+async fn overview(State(app): Shared, Query(params): Params) -> Json<Value> {
+    let range = span_of(params.get("range"));
+    let now = now_ns();
+    let from = now.saturating_sub(range);
+    let buckets = 60usize;
+    let step = (range / buckets as u64).max(1);
+    let inner = app.engine.inner.read().unwrap();
+
+    let mut current = Tally::default();
+    let mut previous = Tally::default();
+    let mut series: Vec<Tally> = (0..buckets).map(|_| Tally::default()).collect();
+    #[derive(Default)]
+    struct Model { calls: u64, errors: u64, tokens_in: u64, tokens_out: u64, cost: f64, latency: Histogram }
+    let mut models: BTreeMap<String, Model> = BTreeMap::new();
+    let mut services: BTreeMap<String, Tally> = BTreeMap::new();
+
+    for (start, id) in inner.order.range((from.saturating_sub(range), String::new())..) {
+        let Some(trace) = inner.traces.get(id) else { continue };
+        let summary = &trace.summary;
+        if !matches_service(summary, &params) {
+            continue;
+        }
+        if *start < from {
+            previous.add(summary);
+            continue;
+        }
+        series[(((start - from) / step) as usize).min(buckets - 1)].add(summary);
+        services.entry(summary.service.clone()).or_default().add(summary);
+        for call in &summary.calls {
+            let model = models.entry(call.model.clone()).or_default();
+            model.calls += 1;
+            model.errors += call.error as u64;
+            model.tokens_in += call.input_tokens;
+            model.tokens_out += call.output_tokens;
+            model.cost += call.cost;
+            model.latency.record(call.duration_us);
+        }
+    }
+    // The headline figures are the buckets added together.
+    for bucket in &series {
+        current.absorb(bucket);
+    }
+    let mut open: Vec<&Issue> = inner.issues.values().filter(|i| !i.resolved && i.last_seen_ns >= from && matches_issue(i, &params)).collect();
+    open.sort_by(|a, b| b.severity.cmp(&a.severity).then(b.count.cmp(&a.count)));
+
+    let mut kpis = current.json();
+    kpis["previous"] = previous.json();
+    Json(json!({
+        "from_ns": from.to_string(), "step_ns": step.to_string(), "now_ns": now.to_string(), "kpis": kpis,
+        "series": series.iter().enumerate().map(|(i, t)| { let mut v = t.json(); v["t"] = json!(((from + i as u64 * step) / 1_000_000) as u64); v }).collect::<Vec<_>>(),
+        "models": models.iter().map(|(name, m)| json!({ "model": name, "calls": m.calls, "errors": m.errors, "tokens_in": m.tokens_in, "tokens_out": m.tokens_out, "cost": m.cost,
+            "priced": app.engine.prices.cost(name, 1, 1, 0).is_some(),
+            "p50_ms": m.latency.quantile(0.5) as f64 / 1_000.0, "p95_ms": m.latency.quantile(0.95) as f64 / 1_000.0 })).collect::<Vec<_>>(),
+        "services": services.iter().map(|(name, t)| { let mut v = t.json(); v["service"] = json!(name); v }).collect::<Vec<_>>(),
+        "open_issues": open.len(),
+        "issues": open.iter().take(5).map(|i| issue_json(i, now)).collect::<Vec<_>>(),
+    }))
+}
+
+fn matches_issue(issue: &Issue, params: &HashMap<String, String>) -> bool {
+    params.get("service").filter(|s| !s.is_empty()).map(|s| &issue.service == s).unwrap_or(true)
+}
+
+fn issue_json(issue: &Issue, now: u64) -> Value {
+    let mut value = serde_json::to_value(issue).unwrap_or_default();
+    // Nanosecond stamps do not fit a JavaScript number, so they travel as milliseconds.
+    value["first_seen_ms"] = json!(issue.first_seen_ns / 1_000_000);
+    value["last_seen_ms"] = json!(issue.last_seen_ns / 1_000_000);
+    value["trend"] = json!(issue.trend(now.saturating_sub(24 * 3_600 * 1_000_000_000), 3_600 * 1_000_000_000, 24));
+    value.as_object_mut().map(|o| { o.remove("first_seen_ns"); o.remove("last_seen_ns"); });
+    value
+}
+
+fn summary_json(summary: &Summary) -> Value {
+    let mut value = serde_json::to_value(summary).unwrap_or_default();
+    value["start_ms"] = json!(summary.start_ns / 1_000_000);
+    value.as_object_mut().map(|o| { o.remove("start_ns"); o.remove("end_ns"); });
+    value
+}
+
+async fn traces(State(app): Shared, Query(params): Params) -> Json<Value> {
+    let now = now_ns();
+    let from = now.saturating_sub(span_of(params.get("range")));
+    let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).clamp(1, 500);
+    let before = params.get("before").and_then(|v| v.parse::<u64>().ok()).map(|ms| ms * 1_000_000).unwrap_or(u64::MAX);
+    let needle = params.get("q").map(|q| q.to_lowercase()).filter(|q| !q.is_empty());
+    let model = params.get("model").filter(|m| !m.is_empty());
+    let status = params.get("status").map(String::as_str).unwrap_or("all");
+    let min_ms = params.get("min_ms").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let issue = params.get("issue").filter(|i| !i.is_empty());
+    let inner = app.engine.inner.read().unwrap();
+    let mut rows = Vec::new();
+    let mut matched = 0usize;
+    for (start, id) in inner.order.range((from, String::new())..).rev() {
+        if *start >= before {
+            continue;
+        }
+        let Some(trace) = inner.traces.get(id) else { continue };
+        let s = &trace.summary;
+        let keep = matches_service(s, &params)
+            && model.map(|m| s.models.contains(m)).unwrap_or(true)
+            && s.duration_ms >= min_ms
+            && match status { "error" => s.error, "flagged" => s.severity >= 2, "ok" => !s.error && s.severity < 2, _ => true }
+            && issue.map(|print| trace.findings.iter().any(|f| &f.fingerprint == print)).unwrap_or(true)
+            && needle.as_ref().map(|q| s.name.to_lowercase().contains(q) || s.trace_id.contains(q) || s.service.contains(q) || s.error_message.as_deref().map(|m| m.to_lowercase().contains(q)).unwrap_or(false)).unwrap_or(true);
+        if !keep {
+            continue;
+        }
+        matched += 1;
+        if rows.len() < limit {
+            rows.push(summary_json(s));
+        } else if matched > limit + 2_000 {
+            break; // enough to say "more than"
+        }
+    }
+    Json(json!({ "traces": rows, "matched": matched, "more": matched > limit }))
+}
+
+async fn trace(State(app): Shared, Path(id): Path<String>) -> Response {
+    let inner = app.engine.inner.read().unwrap();
+    let Some(trace) = inner.traces.get(&id.to_lowercase()) else {
+        return problem(StatusCode::NOT_FOUND, "no trace with that id is in memory");
+    };
+    let origin = trace.summary.start_ns;
+    let spans: Vec<Value> = trace.spans.iter().map(|span| {
+        let mut value = serde_json::to_value(span).unwrap_or_default();
+        // Offsets from the start of the trace in microseconds: small enough for the browser to hold exactly.
+        value["offset_us"] = json!((span.start_ns.saturating_sub(origin)) / 1_000);
+        value["duration_us"] = json!(span.duration_us());
+        value.as_object_mut().map(|o| { o.remove("start_ns"); o.remove("end_ns"); });
+        value
+    }).collect();
+    Json(json!({ "summary": summary_json(&trace.summary), "spans": spans, "findings": trace.findings })).into_response()
+}
+
+async fn issues(State(app): Shared, Query(params): Params) -> Json<Value> {
+    let now = now_ns();
+    let status = params.get("status").map(String::as_str).unwrap_or("open");
+    let inner = app.engine.inner.read().unwrap();
+    let mut list: Vec<&Issue> = inner.issues.values()
+        .filter(|i| match status { "open" => !i.resolved, "resolved" => i.resolved, _ => true })
+        .filter(|i| matches_issue(i, &params))
+        .collect();
+    list.sort_by(|a, b| b.severity.cmp(&a.severity).then(b.last_seen_ns.cmp(&a.last_seen_ns)));
+    let (open, resolved) = inner.issues.values().fold((0, 0), |(o, r), i| if i.resolved { (o, r + 1) } else { (o + 1, r) });
+    Json(json!({ "issues": list.iter().map(|i| issue_json(i, now)).collect::<Vec<_>>(), "open": open, "resolved": resolved }))
+}
+
+async fn resolve(State(app): Shared, Json(body): Json<Value>) -> Response {
+    let Some(fingerprint) = body.get("fingerprint").and_then(Value::as_str) else {
+        return problem(StatusCode::BAD_REQUEST, "expected {\"fingerprint\": \"…\", \"resolved\": true}");
+    };
+    let resolved = body.get("resolved").and_then(Value::as_bool).unwrap_or(true);
+    let engine = app.engine.clone();
+    let fingerprint = fingerprint.to_string();
+    if tokio::task::block_in_place(move || engine.resolve(&fingerprint, resolved)) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        problem(StatusCode::NOT_FOUND, "no such issue")
+    }
+}
+
+async fn meta(State(app): Shared) -> Json<Value> {
+    let (segments, bytes) = app.engine.disk();
+    let inner = app.engine.inner.read().unwrap();
+    let mut services: Vec<&str> = Vec::new();
+    let mut models: Vec<&str> = Vec::new();
+    for trace in inner.traces.values() {
+        if !services.contains(&trace.summary.service.as_str()) {
+            services.push(&trace.summary.service);
+        }
+        for model in &trace.summary.models {
+            if !models.contains(&model.as_str()) {
+                models.push(model);
+            }
+        }
+    }
+    services.sort_unstable();
+    models.sort_unstable();
+    let limits = &app.engine.config.limits;
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"), "demo": app.demo, "services": services, "models": models,
+        "traces": inner.traces.len(), "spans": inner.spans, "segments": segments, "disk_bytes": bytes,
+        "uptime_s": app.engine.started.elapsed().as_secs(),
+        "recovered": { "spans": app.engine.replay.spans, "torn_bytes": app.engine.replay.torn_bytes, "damaged_segments": app.engine.replay.damaged_segments },
+        "limits": { "loop_repeats": limits.loop_repeats, "slow_tool_ms": limits.slow_tool_ms, "cost_usd": limits.cost_usd, "model_calls": limits.model_calls, "context_tokens": limits.context_tokens },
+    }))
+}
+
+async fn stream(State(app): Shared) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    // A reader that falls behind skips ahead instead of holding everyone else back.
+    let events = BroadcastStream::new(app.engine.events.subscribe()).filter_map(|message| message.ok().map(|line| Ok(Event::default().event("trace").data(line))));
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_are_read_as_nanoseconds() {
+        assert_eq!(span_of(Some(&"15m".to_string())), 15 * 60 * 1_000_000_000);
+        assert_eq!(span_of(Some(&"7d".to_string())), 7 * 86_400 * 1_000_000_000);
+        assert_eq!(span_of(Some(&"nonsense".to_string())), 3_600 * 1_000_000_000);
+        assert_eq!(span_of(None), 3_600 * 1_000_000_000);
+    }
+
+    /// Starts the real server on a free port and talks to it over HTTP, the way an exporter and a browser would.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trace_sent_over_http_can_be_read_back_and_survives_a_restart() {
+        use crate::engine::{now_ns, Config};
+        let dir = std::env::temp_dir().join(format!("vigil-api-{}-{}", std::process::id(), now_ns()));
+        let config = || Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() };
+        let serve = |engine: Arc<Engine>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = Arc::new(App { engine, key: Some("secret".into()), demo: false });
+            tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+            base
+        };
+        let get = |url: String| async move { tokio::task::spawn_blocking(move || serde_json::from_str::<Value>(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()).await.unwrap() };
+
+        let engine = Arc::new(Engine::open(config()).unwrap());
+        let base = serve(engine.clone()).await;
+        // A run in which the same tool is called four times with the same arguments, ending a second ago.
+        let mut rng = crate::demo::Rng::new(11);
+        let end = now_ns() - 1_000_000_000;
+        let request = loop {
+            let candidate = crate::demo::trace(&mut rng, end, false);
+            let (spans, _) = crate::otlp::parse(&candidate).unwrap();
+            if crate::detect::detect(&spans, false, 0.0, &Default::default()).iter().any(|f| f.kind == "loop") {
+                break candidate;
+            }
+        };
+        let trace_id = request["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"].as_str().unwrap().to_string();
+        let body = request.to_string();
+
+        let (url, sent) = (format!("{base}/v1/traces"), body.clone());
+        let statuses = tokio::task::spawn_blocking(move || {
+            let code = |result: Result<ureq::Response, ureq::Error>| match result {
+                Ok(response) => response.status(),
+                Err(ureq::Error::Status(code, _)) => code,
+                Err(other) => panic!("{other}"),
+            };
+            let no_key = code(ureq::post(&url).set("content-type", "application/json").send_string(&sent));
+            let protobuf = code(ureq::post(&url).set("content-type", "application/x-protobuf").set("authorization", "Bearer secret").send_string("x"));
+            let garbage = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string("{not json"));
+            let good = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string(&sent));
+            (no_key, protobuf, garbage, good)
+        })
+        .await
+        .unwrap();
+        assert_eq!(statuses, (401, 415, 400, 200));
+
+        let list = get(format!("{base}/api/traces?range=1h&status=flagged")).await;
+        assert_eq!(list["matched"], 1);
+        assert_eq!(list["traces"][0]["trace_id"], trace_id.as_str());
+        let detail = get(format!("{base}/api/traces/{trace_id}")).await;
+        assert!(detail["spans"].as_array().unwrap().len() >= 9);
+        assert!(detail["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "loop"));
+        let overview = get(format!("{base}/api/overview?range=1h")).await;
+        assert_eq!(overview["kpis"]["traces"], 1);
+        assert!(overview["kpis"]["cost"].as_f64().unwrap() > 0.0);
+        let issues = get(format!("{base}/api/issues?status=open")).await;
+        assert!(issues["open"].as_u64().unwrap() >= 1);
+
+        // Stop, reopen the same folder, and the run is still there.
+        engine.maintain();
+        drop(engine);
+        let again = Arc::new(Engine::open(config()).unwrap());
+        assert!(again.replay.spans >= 9);
+        let base = serve(again).await;
+        let detail = get(format!("{base}/api/traces/{trace_id}")).await;
+        assert_eq!(detail["summary"]["trace_id"], trace_id.as_str());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

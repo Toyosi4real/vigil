@@ -1,0 +1,198 @@
+//! Vigil: observability for AI agents, in one binary.
+
+mod api;
+mod demo;
+mod detect;
+mod engine;
+mod hist;
+mod model;
+mod otlp;
+mod pricing;
+mod wal;
+
+use engine::{now_ns, Config, Engine};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+const HELP: &str = "\
+Vigil: observability for AI agents
+
+USAGE
+  vigil serve [options]      Run the collector and dashboard
+  vigil send  [options]      Send simulated agent traces to a running Vigil over HTTP
+
+SERVE OPTIONS
+  --port <n>           Port to listen on (default 4319)
+  --host <addr>        Address to bind (default 127.0.0.1)
+  --data <dir>         Where the log is kept (default ./vigil-data)
+  --demo               Fill with a day of simulated traffic and keep it flowing
+  --key <secret>       Require this key on ingest (Authorization: Bearer <secret>)
+  --max-traces <n>     Traces kept in memory (default 200000)
+  --max-disk-mb <n>    Size the log is pruned to (default 2048)
+
+SEND OPTIONS
+  --url <url>          Where Vigil is (default http://127.0.0.1:4319)
+  --count <n>          How many traces to send (default 50)
+  --key <secret>       Ingest key, if the server wants one
+
+Point any OpenTelemetry exporter at it:
+  OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
+";
+
+struct Args(Vec<String>);
+
+impl Args {
+    fn flag(&mut self, name: &str) -> bool {
+        match self.0.iter().position(|a| a == name) {
+            Some(index) => {
+                self.0.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+    fn value(&mut self, name: &str) -> Result<Option<String>, String> {
+        let Some(index) = self.0.iter().position(|a| a == name) else { return Ok(None) };
+        if index + 1 >= self.0.len() {
+            return Err(format!("{name} needs a value"));
+        }
+        self.0.remove(index);
+        Ok(Some(self.0.remove(index)))
+    }
+    fn number<T: std::str::FromStr>(&mut self, name: &str, default: T) -> Result<T, String> {
+        match self.value(name)? {
+            Some(text) => text.parse().map_err(|_| format!("{name} needs a number, got \"{text}\"")),
+            None => Ok(default),
+        }
+    }
+    fn done(self) -> Result<(), String> {
+        match self.0.first() {
+            Some(extra) => Err(format!("unknown option \"{extra}\". Run vigil --help.")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn main() {
+    let mut args = Args(std::env::args().skip(1).collect());
+    if args.0.is_empty() || args.flag("--help") || args.flag("-h") {
+        print!("{HELP}");
+        return;
+    }
+    if args.flag("--version") {
+        println!("vigil {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let command = args.0.remove(0);
+    let result = match command.as_str() {
+        "serve" => serve(args),
+        "send" => send(args),
+        other => Err(format!("unknown command \"{other}\". Run vigil --help.")),
+    };
+    if let Err(message) = result {
+        eprintln!("vigil: {message}");
+        std::process::exit(1);
+    }
+}
+
+fn serve(mut args: Args) -> Result<(), String> {
+    let port: u16 = args.number("--port", 4319)?;
+    let host = args.value("--host")?.unwrap_or_else(|| "127.0.0.1".into());
+    let dir = PathBuf::from(args.value("--data")?.unwrap_or_else(|| "vigil-data".into()));
+    let demo = args.flag("--demo");
+    let key = args.value("--key")?;
+    let max_traces: usize = args.number("--max-traces", 200_000)?;
+    let max_disk_mb: u64 = args.number("--max-disk-mb", 2_048)?;
+    args.done()?;
+
+    let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb * 1024 * 1024, limits: Default::default() })?);
+    let replay = engine.replay;
+    if replay.spans > 0 {
+        println!("vigil: loaded {} spans from {} segment(s) in {}", replay.spans, replay.segments, dir.display());
+    }
+    if replay.torn_bytes > 0 {
+        println!("vigil: the last write before shutdown was incomplete; dropped {} bytes", replay.torn_bytes);
+    }
+    if replay.damaged_segments > 0 {
+        println!("vigil: {} older segment(s) had damage; data after the damage in those files was skipped", replay.damaged_segments);
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| format!("could not listen on {host}:{port}: {e}"))?;
+        // Durability and pruning, off the request path.
+        let keeper = engine.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                tick.tick().await;
+                let engine = keeper.clone();
+                let _ = tokio::task::spawn_blocking(move || engine.maintain()).await;
+            }
+        });
+        if demo {
+            let simulated = engine.clone();
+            tokio::spawn(async move { simulate(simulated).await });
+        }
+        println!("vigil: dashboard at http://{host}:{port}   ingest at http://{host}:{port}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
+        let app = Arc::new(api::App { engine: engine.clone(), key, demo });
+        let stop = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).await.map_err(|e| e.to_string())?;
+        engine.maintain();
+        println!("vigil: stopped cleanly");
+        Ok(())
+    })
+}
+
+/// Fills an empty store with a day of simulated history, then keeps a trickle of new traces arriving.
+async fn simulate(engine: Arc<Engine>) {
+    let mut rng = demo::Rng::new(now_ns() | 1);
+    if engine.inner.read().unwrap().traces.is_empty() {
+        let filler = engine.clone();
+        let mut seeded = demo::Rng::new(rng.next());
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut batch = Vec::new();
+            demo::history(&mut seeded, now_ns(), 24, 3.2, |request| {
+                if let Ok((spans, _)) = otlp::parse(&request) {
+                    batch.extend(spans);
+                }
+                if batch.len() >= 2_000 {
+                    let _ = filler.ingest(std::mem::take(&mut batch));
+                }
+            });
+            let _ = filler.ingest(batch);
+        })
+        .await;
+    }
+    loop {
+        let wait = (60_000.0 / (3.2 * demo::load(now_ns())) * (0.3 + rng.unit() * 1.4)) as u64;
+        tokio::time::sleep(Duration::from_millis(wait.clamp(200, 60_000))).await;
+        if let Ok((spans, _)) = otlp::parse(&demo::trace(&mut rng, now_ns(), false)) {
+            let engine = engine.clone();
+            let _ = tokio::task::spawn_blocking(move || engine.ingest(spans)).await;
+        }
+    }
+}
+
+fn send(mut args: Args) -> Result<(), String> {
+    let url = args.value("--url")?.unwrap_or_else(|| "http://127.0.0.1:4319".into());
+    let count: u64 = args.number("--count", 50)?;
+    let key = args.value("--key")?;
+    args.done()?;
+    let endpoint = format!("{}/v1/traces", url.trim_end_matches('/'));
+    let mut rng = demo::Rng::new(now_ns() | 1);
+    for sent in 0..count {
+        let body = demo::trace(&mut rng, now_ns(), false).to_string();
+        let mut request = ureq::post(&endpoint).set("content-type", "application/json");
+        if let Some(key) = &key {
+            request = request.set("authorization", &format!("Bearer {key}"));
+        }
+        request.send_string(&body).map_err(|e| format!("after {sent} trace(s), {endpoint} answered: {e}"))?;
+    }
+    println!("vigil: sent {count} simulated trace(s) to {endpoint}");
+    Ok(())
+}

@@ -1,0 +1,104 @@
+//! The shapes everything else works with: a span, and the summary of a whole trace.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// What a span was doing. Derived from OpenTelemetry's `gen_ai.operation.name` where present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Agent,
+    Llm,
+    Tool,
+    Retrieval,
+    Other,
+}
+
+/// One timed step inside a trace.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Span {
+    pub trace_id: String,
+    pub span_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub kind: Kind,
+    pub service: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    /// The error message, when the span failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Input tokens that were read from the provider's prompt cache. A subset of `input_tokens`.
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<String>,
+    /// Why the model stopped: `stop`, `tool_calls`, `length`, and so on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Every other attribute the span carried, as text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attrs: BTreeMap<String, String>,
+    /// Worked out from the price table when the span is loaded; never written to disk, so a price change applies to history too.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+}
+
+impl Span {
+    pub fn duration_us(&self) -> u64 {
+        self.end_ns.saturating_sub(self.start_ns) / 1_000
+    }
+}
+
+/// One model call, kept on the trace summary so per-model figures need no second pass over spans.
+#[derive(Clone, Debug, Serialize)]
+pub struct Call {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost: f64,
+    pub duration_us: u64,
+    pub error: bool,
+    pub start_ns: u64,
+}
+
+/// Everything the lists and charts need to know about a trace.
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub trace_id: String,
+    pub name: String,
+    pub service: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub duration_ms: f64,
+    pub spans: usize,
+    pub llm_calls: usize,
+    pub tool_calls: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost: f64,
+    /// True when at least one model call used a model the price table does not know.
+    pub unpriced: bool,
+    pub error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub models: Vec<String>,
+    /// The worst finding on this trace: 0 none, 1 note, 2 warning, 3 critical.
+    pub severity: u8,
+    pub findings: usize,
+    #[serde(skip)]
+    pub calls: Vec<Call>,
+}

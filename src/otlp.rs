@@ -1,0 +1,229 @@
+//! Reads OpenTelemetry's OTLP/HTTP JSON trace export into spans.
+//!
+//! It understands the GenAI semantic conventions (`gen_ai.*`), which is what the common agent
+//! frameworks and SDK instrumentations emit, and keeps anything else as plain attributes.
+
+use crate::model::{Kind, Span};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const TEXT_LIMIT: usize = 32 * 1024;
+
+fn text(value: &Value) -> Option<String> {
+    // An OTLP attribute value is an object with exactly one typed field.
+    if let Some(s) = value.get("stringValue").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    for key in ["intValue", "doubleValue", "boolValue"] {
+        if let Some(v) = value.get(key) {
+            return Some(match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            });
+        }
+    }
+    if let Some(items) = value.get("arrayValue").and_then(|a| a.get("values")).and_then(Value::as_array) {
+        return Some(items.iter().filter_map(text).collect::<Vec<_>>().join(","));
+    }
+    if let Some(v) = value.get("kvlistValue") {
+        return Some(v.to_string());
+    }
+    None
+}
+
+fn attributes(value: Option<&Value>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for item in value.and_then(Value::as_array).into_iter().flatten() {
+        if let (Some(key), Some(v)) = (item.get("key").and_then(Value::as_str), item.get("value").and_then(text)) {
+            map.insert(key.to_string(), v);
+        }
+    }
+    map
+}
+
+/// OTLP writes 64-bit numbers as strings; some exporters send plain numbers anyway.
+fn number(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn clip(mut s: String) -> String {
+    if s.len() > TEXT_LIMIT {
+        let mut cut = TEXT_LIMIT;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str(" …[truncated]");
+    }
+    s
+}
+
+fn take(attrs: &mut BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| attrs.remove(*key))
+}
+
+/// Turns an `ExportTraceServiceRequest` into spans. Spans without a trace or span id are skipped and counted.
+pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
+    let resources = body.get("resourceSpans").and_then(Value::as_array).ok_or("expected an object with a \"resourceSpans\" array")?;
+    let (mut spans, mut skipped) = (Vec::new(), 0);
+    for resource in resources {
+        let resource_attrs = attributes(resource.get("resource").and_then(|r| r.get("attributes")));
+        let service = resource_attrs.get("service.name").cloned().unwrap_or_else(|| "unknown".into());
+        for scope in resource.get("scopeSpans").and_then(Value::as_array).into_iter().flatten() {
+            for raw in scope.get("spans").and_then(Value::as_array).into_iter().flatten() {
+                let trace_id = raw.get("traceId").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                let span_id = raw.get("spanId").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                if trace_id.is_empty() || span_id.is_empty() {
+                    skipped += 1;
+                    continue;
+                }
+                let mut attrs = attributes(raw.get("attributes"));
+                let name = raw.get("name").and_then(Value::as_str).unwrap_or("span").to_string();
+                let operation = take(&mut attrs, &["gen_ai.operation.name"]);
+                let tool = take(&mut attrs, &["gen_ai.tool.name"]);
+                let model = take(&mut attrs, &["gen_ai.response.model"]).or_else(|| attrs.get("gen_ai.request.model").cloned());
+                attrs.remove("gen_ai.request.model");
+                let kind = match operation.as_deref() {
+                    Some("chat" | "text_completion" | "generate_content") => Kind::Llm,
+                    Some("execute_tool") => Kind::Tool,
+                    Some("invoke_agent" | "create_agent") => Kind::Agent,
+                    Some("embeddings") => Kind::Retrieval,
+                    _ if tool.is_some() => Kind::Tool,
+                    _ if model.is_some() => Kind::Llm,
+                    _ => Kind::Other,
+                };
+                let status = raw.get("status");
+                let failed = match status.and_then(|s| s.get("code")) {
+                    Some(Value::Number(n)) => n.as_u64() == Some(2),
+                    Some(Value::String(s)) => s == "STATUS_CODE_ERROR" || s == "2",
+                    _ => false,
+                };
+                let error = failed.then(|| {
+                    status.and_then(|s| s.get("message")).and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_string)
+                        .or_else(|| attrs.get("error.type").cloned())
+                        .unwrap_or_else(|| "error".into())
+                });
+                let start_ns = number(raw.get("startTimeUnixNano"));
+                let end_ns = number(raw.get("endTimeUnixNano")).max(start_ns);
+                let parent_id = raw.get("parentSpanId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_lowercase);
+                let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.max(0.0) as u64).unwrap_or(0);
+                let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"]);
+                let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens"]);
+                let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens"]);
+                spans.push(Span {
+                    trace_id,
+                    span_id,
+                    parent_id,
+                    name,
+                    kind,
+                    service: service.clone(),
+                    start_ns,
+                    end_ns,
+                    error,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                    tool,
+                    tool_args: take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments"]).map(clip),
+                    finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]),
+                    input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value"]).map(clip),
+                    output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value"]).map(clip),
+                    attrs,
+                    cost: None,
+                });
+            }
+        }
+    }
+    Ok((spans, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn request(span: Value) -> Value {
+        json!({ "resourceSpans": [{ "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "support-agent" } }] },
+            "scopeSpans": [{ "spans": [span] }] }] })
+    }
+
+    #[test]
+    fn a_chat_span_with_genai_attributes_is_read_in_full() {
+        let body = request(json!({
+            "traceId": "5B8EFFF798038103D269B633813FC60C", "spanId": "EEE19B7EC3C1B174", "parentSpanId": "EEE19B7EC3C1B173",
+            "name": "chat claude-sonnet-5-6", "startTimeUnixNano": "1544712660000000000", "endTimeUnixNano": "1544712661500000000",
+            "attributes": [
+                { "key": "gen_ai.operation.name", "value": { "stringValue": "chat" } },
+                { "key": "gen_ai.request.model", "value": { "stringValue": "claude-sonnet-5-6" } },
+                { "key": "gen_ai.usage.input_tokens", "value": { "intValue": "1200" } },
+                { "key": "gen_ai.usage.output_tokens", "value": { "intValue": 85 } },
+                { "key": "gen_ai.response.finish_reasons", "value": { "arrayValue": { "values": [{ "stringValue": "tool_calls" }] } } },
+                { "key": "http.status_code", "value": { "intValue": "200" } }
+            ],
+            "status": { "code": 1 }
+        }));
+        let (spans, skipped) = parse(&body).unwrap();
+        assert_eq!(skipped, 0);
+        let span = &spans[0];
+        assert_eq!(span.trace_id, "5b8efff798038103d269b633813fc60c", "ids are lower-cased so they compare equal");
+        assert_eq!(span.kind, Kind::Llm);
+        assert_eq!(span.service, "support-agent");
+        assert_eq!(span.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!((span.input_tokens, span.output_tokens), (1200, 85));
+        assert_eq!(span.finish.as_deref(), Some("tool_calls"));
+        assert_eq!(span.duration_us(), 1_500_000);
+        assert_eq!(span.error, None);
+        assert_eq!(span.attrs.get("http.status_code").map(String::as_str), Some("200"), "unknown attributes are kept");
+        assert!(!span.attrs.contains_key("gen_ai.usage.input_tokens"), "recognised attributes are not stored twice");
+    }
+
+    #[test]
+    fn a_failed_tool_span_carries_its_message() {
+        let body = request(json!({
+            "traceId": "aa", "spanId": "bb", "name": "execute_tool lookup_order", "startTimeUnixNano": 10, "endTimeUnixNano": 20,
+            "attributes": [
+                { "key": "gen_ai.operation.name", "value": { "stringValue": "execute_tool" } },
+                { "key": "gen_ai.tool.name", "value": { "stringValue": "lookup_order" } },
+                { "key": "gen_ai.tool.call.arguments", "value": { "stringValue": "{\"id\":7}" } }
+            ],
+            "status": { "code": "STATUS_CODE_ERROR", "message": "upstream timed out" }
+        }));
+        let span = &parse(&body).unwrap().0[0];
+        assert_eq!(span.kind, Kind::Tool);
+        assert_eq!(span.tool.as_deref(), Some("lookup_order"));
+        assert_eq!(span.tool_args.as_deref(), Some("{\"id\":7}"));
+        assert_eq!(span.error.as_deref(), Some("upstream timed out"));
+        assert_eq!(span.parent_id, None);
+    }
+
+    #[test]
+    fn spans_without_ids_are_skipped_and_counted() {
+        let (spans, skipped) = parse(&request(json!({ "name": "orphan" }))).unwrap();
+        assert!(spans.is_empty());
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn a_body_that_is_not_a_trace_export_is_refused() {
+        assert!(parse(&json!({ "hello": 1 })).is_err());
+    }
+
+    #[test]
+    fn an_end_before_the_start_does_not_produce_a_negative_duration() {
+        let span = &parse(&request(json!({ "traceId": "a", "spanId": "b", "startTimeUnixNano": "50", "endTimeUnixNano": "10" }))).unwrap().0[0];
+        assert_eq!(span.duration_us(), 0);
+    }
+
+    #[test]
+    fn very_long_text_is_clipped_on_a_character_boundary() {
+        let long = "é".repeat(40_000);
+        let body = request(json!({ "traceId": "a", "spanId": "b", "attributes": [{ "key": "gen_ai.prompt", "value": { "stringValue": long } }] }));
+        let input = parse(&body).unwrap().0[0].input.clone().unwrap();
+        assert!(input.len() < 33_000 && input.ends_with("[truncated]"));
+    }
+}
