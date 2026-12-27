@@ -143,7 +143,7 @@ fn serve(mut args: Args) -> Result<(), String> {
         let (stopping, stop) = tokio::sync::watch::channel(false);
         let app = Arc::new(api::App { engine: engine.clone(), key, demo, stop });
         let stop = async move {
-            let _ = tokio::signal::ctrl_c().await;
+            stop_signal().await;
             let _ = stopping.send(true);
         };
         axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).await.map_err(|e| e.to_string())?;
@@ -151,6 +151,22 @@ fn serve(mut args: Args) -> Result<(), String> {
         println!("vigil: stopped cleanly");
         Ok(())
     })
+}
+
+/// Resolves on Ctrl-C, and on Unix also on SIGTERM, which is what `kill`, systemd and container runtimes send.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Fills an empty store with a day of simulated history, then keeps a trickle of new traces arriving.
