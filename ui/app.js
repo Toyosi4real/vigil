@@ -225,7 +225,7 @@ async function traces() {
   return [
     state.arg.startsWith("issue=") && h("div", { class: "crumbs" }, h("a", { href: "#/issues" }, "Issues"), h("span", null, "›"), h("span", null, "Runs with this issue"), h("a", { href: "#/traces" }, "Clear")),
     h("div", { class: "card" },
-      h("div", { class: "filters" }, search, h("div", { class: "seg" }, statuses.map(([value, label]) => h("button", { class: f.status === value ? "on" : "", onclick: () => { f.status = value; rerun(); } }, label))), model, slow,
+      h("div", { class: "filters" }, search, h("div", { class: "seg", role: "group", "aria-label": "Outcome" }, statuses.map(([value, label]) => h("button", { class: f.status === value ? "on" : "", "aria-pressed": String(f.status === value), onclick: () => { f.status = value; rerun(); } }, label))), model, slow,
         h("span", { class: "count num" }, data.more ? `first ${data.traces.length} of ${data.matched > 2000 ? "2,000+" : fmt.count(data.matched)}` : `${fmt.count(data.matched)} ${data.matched === 1 ? "run" : "runs"}`)),
       body,
       data.more && h("button", { class: "more", onclick: () => { state.limit = Math.min(500, state.limit + 100); render(); } }, state.limit >= 500 ? "Showing the first 500. Narrow the filters to see others." : "Show 100 more")),
@@ -298,7 +298,7 @@ async function issues() {
   const colour = (severity) => css(severity >= 3 ? "--bad" : severity === 2 ? "--warn" : "--ink-3");
   const act = async (issue) => { await fetch("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) }); render(); };
   return [h("div", { class: "card" },
-    h("div", { class: "tabs" }, [["open", "Open", data.open], ["resolved", "Resolved", data.resolved]].map(([key, label, count]) => h("button", { class: state.tab === key ? "on" : "", onclick: () => { state.tab = key; render(); } }, label, h("span", null, count)))),
+    h("div", { class: "tabs" }, [["open", "Open", data.open], ["resolved", "Resolved", data.resolved]].map(([key, label, count]) => h("button", { class: state.tab === key ? "on" : "", "aria-pressed": String(state.tab === key), onclick: () => { state.tab = key; render(); } }, label, h("span", null, count)))),
     data.issues.length ? data.issues.map((issue) => h("div", { class: "issue" },
       h("div", { style: "min-width:0" },
         h("h3", null, h("i", { class: `dot s${issue.severity}` }), h("span", null, issue.title)),
@@ -383,7 +383,7 @@ document.getElementById("range").addEventListener("click", (event) => {
   const range = event.target.dataset.range;
   if (!range) return;
   state.range = range; state.limit = 100;
-  for (const button of event.currentTarget.children) button.classList.toggle("on", button === event.target);
+  for (const button of event.currentTarget.children) { button.classList.toggle("on", button === event.target); button.setAttribute("aria-pressed", button === event.target); }
   render();
 });
 document.getElementById("service").addEventListener("change", (event) => { state.service = event.target.value; render(); });
