@@ -25,7 +25,7 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ```
 
-Protobuf-encoded requests are refused with a 415 and a message saying which setting to change. Start with `--key <secret>` to require `Authorization: Bearer <secret>` on ingest.
+Protobuf-encoded requests are refused with a 415 and a message saying which setting to change. Start with `--key <secret>` to require `Authorization: Bearer <secret>` on ingest; an `x-vigil-key: <secret>` header is accepted as well, for exporters that cannot set `Authorization`.
 
 ## What it finds
 
@@ -94,10 +94,11 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 |---|---|
 | `POST /v1/traces` | OTLP/HTTP JSON ingest |
 | `GET /api/overview?range=24h&service=` | Headline figures, time series, per-model and per-agent totals |
-| `GET /api/traces?range=&status=&model=&q=&min_ms=&issue=&limit=` | Runs, newest first |
+| `GET /api/traces?range=&service=&status=&model=&q=&min_ms=&issue=&before=&limit=` | Runs, newest first. `status` is `error`, `flagged` or `ok`; `before` is a start time in Unix milliseconds, for paging back; `limit` is at most 500 |
 | `GET /api/traces/{id}` | One run with its spans and findings |
-| `GET /api/issues?status=open` | Grouped findings |
+| `GET /api/issues?status=open&service=` | Grouped findings. `status` is `open`, `resolved` or `all` |
 | `POST /api/issues/resolve` | `{"fingerprint": "...", "resolved": true}` |
+| `GET /api/meta` | Version, agents and models seen, runs and spans held, disk use, and the detector limits |
 | `GET /api/stream` | Server-sent events, one per run that changes |
 
 ## Tests
