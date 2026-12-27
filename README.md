@@ -31,7 +31,7 @@ Protobuf-encoded requests are refused with a 415 and a message saying which sett
 
 | Finding | What happened |
 |---|---|
-| Loop | The same tool was called several times in a row with identical arguments |
+| Loop | The same tool was called several times in a row with identical arguments (needs the exporter to record tool arguments) |
 | Swallowed tool error | A tool never succeeded, and the run still ended as a success |
 | Tool retry / tool error | A tool failed and was retried, or failed outright |
 | Model retry / model error | The model provider returned an error (overloaded, rate limited) |
@@ -107,7 +107,7 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 cargo test
 ```
 
-42 tests cover the log (ordering, torn records, flipped bits, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+43 tests cover the log (ordering, torn records, flipped bits, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 ## Limits
 

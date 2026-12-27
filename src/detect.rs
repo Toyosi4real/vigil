@@ -62,11 +62,12 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     let tools: Vec<&Span> = spans.iter().filter(|s| s.kind == Kind::Tool).collect();
     let calls: Vec<&Span> = spans.iter().filter(|s| s.kind == Kind::Llm).collect();
 
-    // Loops: one tool, identical arguments, again and again.
+    // Loops: one tool, identical arguments, again and again. Arguments are an opt-in attribute, and when an exporter
+    // leaves them out there is no telling a loop from three different searches, so those calls are never counted.
     let mut i = 0;
     while i < tools.len() {
         let mut j = i + 1;
-        while j < tools.len() && tools[j].tool == tools[i].tool && tools[j].tool_args == tools[i].tool_args {
+        while j < tools.len() && tools[i].tool_args.is_some() && tools[j].tool == tools[i].tool && tools[j].tool_args == tools[i].tool_args {
             j += 1;
         }
         let run = j - i;
@@ -226,6 +227,12 @@ mod tests {
     #[test]
     fn the_same_tool_with_different_arguments_is_not_a_loop() {
         let spans: Vec<Span> = (0..5).map(|i| tool(&format!("t{i}"), "search", &format!("{{\"page\":{i}}}"), i, None)).collect();
+        assert!(detect(&spans, false, 0.0, &Limits::default()).is_empty());
+    }
+
+    #[test]
+    fn repeated_calls_whose_arguments_were_not_recorded_are_not_called_a_loop() {
+        let spans: Vec<Span> = (0..5).map(|i| Span { tool_args: None, ..tool(&format!("t{i}"), "search", "", i, None) }).collect();
         assert!(detect(&spans, false, 0.0, &Limits::default()).is_empty());
     }
 
