@@ -240,7 +240,7 @@ async fn traces(State(app): Shared, Query(params): Params) -> Json<Value> {
     let now = now_ns();
     let from = now.saturating_sub(span_of(params.get("range")));
     let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).clamp(1, 500);
-    let before = params.get("before").and_then(|v| v.parse::<u64>().ok()).map(|ms| ms * 1_000_000).unwrap_or(u64::MAX);
+    let before = params.get("before").and_then(|v| v.parse::<u64>().ok()).map(|ms| ms.saturating_mul(1_000_000)).unwrap_or(u64::MAX);
     let needle = params.get("q").map(|q| q.to_lowercase()).filter(|q| !q.is_empty());
     let model = params.get("model").filter(|m| !m.is_empty());
     let status = params.get("status").map(String::as_str).unwrap_or("all");
@@ -473,6 +473,11 @@ mod tests {
         let list = get(format!("{base}/api/traces?range=1h&status=flagged")).await;
         assert_eq!(list["matched"], 1);
         assert_eq!(list["traces"][0]["trace_id"], trace_id.as_str());
+        // Paging back: only runs that started before the given millisecond, however large the number sent.
+        let started = list["traces"][0]["start_ms"].as_u64().unwrap();
+        assert_eq!(get(format!("{base}/api/traces?range=1h&before={started}")).await["matched"], 0);
+        assert_eq!(get(format!("{base}/api/traces?range=1h&before={}", started + 1)).await["matched"], 1);
+        assert_eq!(get(format!("{base}/api/traces?range=1h&before={}", u64::MAX)).await["matched"], 1);
         let detail = get(format!("{base}/api/traces/{trace_id}")).await;
         assert!(detail["spans"].as_array().unwrap().len() >= 9);
         assert!(detail["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "loop"));
