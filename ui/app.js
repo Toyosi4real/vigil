@@ -193,7 +193,7 @@ async function traces() {
   const data = await api("traces", { range: state.range, service: state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, issue: state.arg.startsWith("issue=") ? decodeURIComponent(state.arg.slice(6)) : "", limit: state.limit });
   const longest = Math.max(1, ...data.traces.map((t) => t.duration_ms));
   const rerun = () => { state.limit = 100; render(); };
-  const search = h("input", { type: "search", placeholder: "Search by name, id or error", value: f.q, "aria-label": "Search runs" });
+  const search = h("input", { type: "search", placeholder: "Search by name, agent, id or error", value: f.q, "aria-label": "Search runs" });
   search.addEventListener("input", debounce(() => { f.q = search.value; rerun(); }, 250));
   const statuses = [["all", "All"], ["flagged", "Problem found"], ["error", "Failed"], ["ok", "Healthy"]];
   const model = h("select", { "aria-label": "Model", onchange: (e) => { f.model = e.target.value; rerun(); } }, h("option", { value: "" }, "Any model"), (state.meta?.models || []).map((m) => h("option", { value: m, selected: m === f.model }, m)));

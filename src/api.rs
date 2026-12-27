@@ -146,6 +146,14 @@ fn matches_service(summary: &Summary, params: &HashMap<String, String>) -> bool 
     params.get("service").filter(|s| !s.is_empty()).map(|s| &summary.service == s).unwrap_or(true)
 }
 
+/// The search box: `needle`, already lower-cased, anywhere in the run's name, id, agent or error, whatever their case.
+fn matches_text(summary: &Summary, needle: &str) -> bool {
+    summary.name.to_lowercase().contains(needle)
+        || summary.trace_id.contains(needle)
+        || summary.service.to_lowercase().contains(needle)
+        || summary.error_message.as_deref().map(|m| m.to_lowercase().contains(needle)).unwrap_or(false)
+}
+
 async fn overview(State(app): Shared, Query(params): Params) -> Json<Value> {
     let range = span_of(params.get("range"));
     let now = now_ns();
@@ -250,7 +258,7 @@ async fn traces(State(app): Shared, Query(params): Params) -> Json<Value> {
             && s.duration_ms >= min_ms
             && match status { "error" => s.error, "flagged" => s.severity >= 2, "ok" => !s.error && s.severity < 2, _ => true }
             && issue.map(|print| trace.findings.iter().any(|f| &f.fingerprint == print)).unwrap_or(true)
-            && needle.as_ref().map(|q| s.name.to_lowercase().contains(q) || s.trace_id.contains(q) || s.service.contains(q) || s.error_message.as_deref().map(|m| m.to_lowercase().contains(q)).unwrap_or(false)).unwrap_or(true);
+            && needle.as_ref().map(|q| matches_text(s, q)).unwrap_or(true);
         if !keep {
             continue;
         }
@@ -358,6 +366,24 @@ mod tests {
         for text in ["", "é", "24é", "日"] {
             assert_eq!(span_of(Some(&text.to_string())), 3_600 * 1_000_000_000, "{text:?}");
         }
+    }
+
+    #[test]
+    fn search_finds_a_run_by_name_agent_or_error_whatever_the_case() {
+        use crate::engine::tests::{config, scratch, span};
+        use crate::model::{Kind, Span};
+        let dir = scratch("search");
+        let engine = Engine::open(config(&dir)).unwrap();
+        let root = Span { name: "Refund Flow".into(), service: "Billing-Agent".into(), error: Some("Upstream Timed Out".into()), ..span("t1", "root", None, Kind::Agent, 1_000) };
+        engine.ingest(vec![root]).unwrap();
+        let inner = engine.inner.read().unwrap();
+        let summary = &inner.traces["t1"].summary;
+        for needle in ["refund", "billing-agent", "timed out", "t1"] {
+            assert!(matches_text(summary, needle), "{needle:?} should match");
+        }
+        assert!(!matches_text(summary, "checkout"));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Starts the real server on a free port and talks to it over HTTP, the way an exporter and a browser would.
