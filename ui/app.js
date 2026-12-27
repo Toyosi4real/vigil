@@ -377,7 +377,8 @@ document.getElementById("theme").addEventListener("click", () => {
   localStorage.setItem("vigil-theme", next);
   render(true);
 });
-document.documentElement.dataset.theme = localStorage.getItem("vigil-theme") || "dark";
+// Until someone picks a theme with the button, follow the system's light or dark setting.
+document.documentElement.dataset.theme = localStorage.getItem("vigil-theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
 addEventListener("hashchange", route);
 
 // Live updates: the server pushes a line for every run that changes; the page redraws at most every few seconds.
