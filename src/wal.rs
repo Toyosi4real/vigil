@@ -261,6 +261,30 @@ mod tests {
     }
 
     #[test]
+    fn damage_in_an_older_segment_costs_only_the_rest_of_that_segment() {
+        let dir = scratch("older");
+        {
+            // About 350 bytes a record and 1,000 a segment: two records to a segment.
+            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            for i in 0..6 {
+                wal.append(&[span("a", &i.to_string())]).unwrap();
+            }
+            assert_eq!(wal.usage().0, 3);
+        }
+        // Flip a bit in the second record of the first segment.
+        let path = dir.join(name(1));
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 20;
+        bytes[last] ^= 0x01;
+        fs::write(&path, &bytes).unwrap();
+        let (all, replay) = reopen(&dir);
+        assert_eq!(all.iter().map(|s| s.span_id.as_str()).collect::<Vec<_>>(), ["0", "2", "3", "4", "5"]);
+        assert_eq!((replay.damaged_segments, replay.torn_bytes), (1, 0));
+        assert_eq!(fs::read(&path).unwrap(), bytes, "a closed segment is left as it was found, not cut");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn segments_roll_over_and_old_ones_can_be_pruned() {
         let dir = scratch("roll");
         {
