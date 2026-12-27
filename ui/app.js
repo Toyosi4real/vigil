@@ -59,6 +59,13 @@ function showTip(event, title, rows) {
   tip.style.top = Math.max(8, event.clientY - box.height - 12) + "px";
 }
 const hideTip = () => { tip.hidden = true; };
+// For a row that is neither a link nor a button: reachable with Tab, and Enter or Space does what a click does.
+function pressable(el) {
+  el.tabIndex = 0;
+  el.setAttribute("role", "button");
+  el.addEventListener("keydown", (event) => { if (event.target === el && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); el.click(); } });
+  return el;
+}
 
 // ---------- charts ----------
 // One shared time axis and one value axis per chart. `bars` stack; `lines` overlay.
@@ -188,7 +195,7 @@ async function overview() {
             h("div", { style: "min-width:0" }, h("h3", null, h("i", { class: `dot s${issue.severity}` }), h("span", null, issue.title)), h("div", { class: "meta" }, h("span", null, issue.service), h("span", null, "last " + fmt.ago(issue.last_seen_ms)))),
             h("span", { class: "tag num" }, `${fmt.count(issue.count)} runs`)))) : empty("Nothing open", "No problems found in this period.")),
         h("div", { class: "card" }, h("header", null, h("h2", null, "Agents")), h("table", { style: "margin-top:6px" }, h("thead", null, h("tr", null, h("th", { style: "position:static" }, "Agent"), h("th", { class: "r", style: "position:static" }, "Runs"), h("th", { class: "r", style: "position:static" }, "Problems"), h("th", { class: "r", style: "position:static" }, "Spend"))),
-          h("tbody", null, data.services.map((row) => h("tr", { class: "link", onclick: () => { state.service = row.service; document.getElementById("service").value = row.service; go("traces"); } }, h("td", null, row.service), h("td", { class: "r num" }, fmt.count(row.traces)), h("td", { class: "r num" }, fmt.pct(row.flagged / row.traces)), h("td", { class: "r num" }, fmt.usd(row.cost))))))),
+          h("tbody", null, data.services.map((row) => h("tr", { class: "link", onclick: () => { state.service = row.service; document.getElementById("service").value = row.service; go("traces"); } }, h("td", null, h("a", { href: "#/traces" }, row.service)), h("td", { class: "r num" }, fmt.count(row.traces)), h("td", { class: "r num" }, fmt.pct(row.flagged / row.traces)), h("td", { class: "r num" }, fmt.usd(row.cost))))))),
         h("div", { class: "card" }, h("header", null, h("h2", null, "Spend by model")), h("table", { style: "margin-top:6px" }, h("tbody", null, data.models.sort((a, b) => b.cost - a.cost).map((m) => h("tr", null, h("td", null, m.model, h("span", { class: "sub num" }, `${fmt.count(m.calls)} calls`)), h("td", { class: "r", style: "width:45%" }, h("div", { class: "share" }, h("i", { style: `width:${Math.max(2, (m.cost / totalCost) * 100)}%` }), h("span", { class: "num" }, m.priced ? fmt.usd(m.cost) : "no price"))))))))),
     ),
   ];
@@ -206,8 +213,8 @@ async function traces() {
   const slow = h("select", { "aria-label": "Minimum duration", onchange: (e) => { f.min_ms = e.target.value; rerun(); } }, [["", "Any duration"], ["5000", "Over 5 s"], ["15000", "Over 15 s"], ["30000", "Over 30 s"], ["60000", "Over 1 min"]].map(([v, label]) => h("option", { value: v, selected: v === f.min_ms }, label)));
   const body = data.traces.length ? h("table", null,
     h("thead", null, h("tr", null, h("th", null, "Run"), h("th", null, "Started"), h("th", null, "Duration"), h("th", { class: "r" }, "Steps"), h("th", { class: "r" }, "Tokens"), h("th", { class: "r" }, "Cost"), h("th", null, "Found"))),
-    h("tbody", null, data.traces.map((t) => h("tr", { class: "link" + (state.fresh.has(t.trace_id) ? " fresh" : ""), onclick: () => go("traces", t.trace_id) },
-      h("td", { class: "name" }, statusDot(t), shortName(t.name), h("span", { class: "sub", style: "margin-left:18px" }, t.error_message || t.models.join(", ") || t.service)),
+    h("tbody", null, data.traces.map((t) => h("tr", { class: "link" + (state.fresh.has(t.trace_id) ? " fresh" : ""), onclick: (event) => { if (!event.target.closest("a")) go("traces", t.trace_id); } },
+      h("td", { class: "name" }, statusDot(t), h("a", { href: `#/traces/${t.trace_id}` }, shortName(t.name)), h("span", { class: "sub", style: "margin-left:18px" }, t.error_message || t.models.join(", ") || t.service)),
       h("td", { title: fmt.clock(t.start_ms, true) }, fmt.ago(t.start_ms)),
       h("td", null, h("i", { class: "bar", style: `width:${Math.max(2, (t.duration_ms / longest) * 70)}px;background:${t.error ? "var(--bad)" : "var(--accent)"}` }), h("span", { class: "num" }, fmt.ms(t.duration_ms))),
       h("td", { class: "r num", title: `${t.llm_calls} model calls, ${t.tool_calls} tool calls` }, `${t.llm_calls} · ${t.tool_calls}`),
@@ -262,9 +269,9 @@ async function traceDetail(id) {
     h("div", { class: "axis" }, h("div", null, `${data.spans.length} steps`), h("div", null, [0, 0.25, 0.5, 0.75, 1].map((q) => h("span", null, fmt.ms((total * q) / 1000))))),
     ordered.map(([span, depth]) => {
       const left = (span.offset_us / total) * 100, width = Math.max(0.35, (span.duration_us / total) * 100);
-      const row = h("div", { class: "row", onclick: () => select(span.span_id) },
+      const row = pressable(h("div", { class: "row", onclick: () => select(span.span_id) },
         h("div", { class: "label", style: `padding-left:${depth * 14}px` }, h("i", { class: `k ${span.kind}` }), h("span", null, shortName(span.name)), (span.error || flagged.get(span.span_id)?.severity >= 2) && h("em", null, span.error ? "failed" : "!")),
-        h("div", { class: "track" }, h("i", { class: `${span.kind}${span.error ? " err" : ""}`, style: `left:${left}%;width:${width}%` }), width < 82 && h("small", { style: left + width > 82 ? `right:${100 - left}%;padding:0 6px 0 0` : `left:${left + width}%` }, fmt.ms(span.duration_us / 1000))));
+        h("div", { class: "track" }, h("i", { class: `${span.kind}${span.error ? " err" : ""}`, style: `left:${left}%;width:${width}%` }), width < 82 && h("small", { style: left + width > 82 ? `right:${100 - left}%;padding:0 6px 0 0` : `left:${left + width}%` }, fmt.ms(span.duration_us / 1000)))));
       rows.set(span.span_id, row);
       return row;
     }));
@@ -278,7 +285,7 @@ async function traceDetail(id) {
       h("div", null, h("label", null, "Tool calls"), h("span", null, t.tool_calls)),
       h("div", null, h("label", null, "Tokens in / out"), h("span", null, `${fmt.count(t.input_tokens)} / ${fmt.count(t.output_tokens)}`)),
       h("div", null, h("label", null, "Cost"), h("span", null, t.unpriced && !t.cost ? "no price" : fmt.usd(t.cost)))),
-    data.findings.map((f) => h("div", { class: `finding s${f.severity}`, onclick: () => f.span_id && select(f.span_id, true) }, h("div", null, h("b", null, `${severityWord[f.severity]}: ${f.title}`), h("span", null, f.detail)))),
+    data.findings.map((f) => { const box = h("div", { class: `finding s${f.severity}`, style: !f.span_id && "cursor:default", onclick: () => f.span_id && select(f.span_id, true) }, h("div", null, h("b", null, `${severityWord[f.severity]}: ${f.title}`), h("span", null, f.detail))); return f.span_id ? pressable(box) : box; }),
     h("div", { class: "grid detail" }, h("div", { class: "card" }, h("header", null, h("h2", null, "Timeline"), h("div", { class: "legend" }, h("span", null, h("i", { style: "background:var(--accent)" }), "Model"), h("span", null, h("i", { style: "background:var(--tool)" }), "Tool"), h("span", null, h("i", { style: "background:var(--bad)" }), "Failed"))), fall), inspector),
   ];
 }
@@ -335,8 +342,11 @@ async function render(quiet) {
     const nodes = detail ? await traceDetail(state.arg) : await page();
     if (ticket !== drawing) return;
     const focused = document.activeElement?.getAttribute?.("type") === "search" ? [document.activeElement.selectionStart] : null;
+    // A live redraw replaces every row; whoever is tabbing through the links should not be thrown back to the top.
+    const link = view.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
     const top = scrollY;
     view.replaceChildren(...nodes.flat(Infinity).filter(Boolean));
+    if (link) [...view.querySelectorAll("a")].find((a) => a.getAttribute("href") === link)?.focus({ preventScroll: true });
     if (!quiet) view.classList.remove("fade"), void view.offsetWidth, view.classList.add("fade");
     if (focused) { const input = view.querySelector('input[type="search"]'); input?.focus(); input?.setSelectionRange(focused[0], focused[0]); }
     scrollTo(0, quiet ? top : scrollY);
