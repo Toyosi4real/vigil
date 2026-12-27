@@ -475,6 +475,23 @@ mod tests {
         .unwrap();
         assert_eq!(statuses, (401, 415, 415, 400, 200));
 
+        // The other way to send the key, and a batch in which one span has no ids: accepted, with the skipped span reported.
+        let url = format!("{base}/v1/traces");
+        let (wrong_key, partial) = tokio::task::spawn_blocking(move || {
+            let batch = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"no ids"},{"traceId":"ab","spanId":"cd","name":"kept"}]}]}]}"#;
+            let wrong_key = match ureq::post(&url).set("x-vigil-key", "guess").send_string(batch) {
+                Err(ureq::Error::Status(code, _)) => code,
+                other => panic!("{other:?}"),
+            };
+            let partial = ureq::post(&url).set("x-vigil-key", "secret").send_string(batch).unwrap().into_string().unwrap();
+            (wrong_key, serde_json::from_str::<Value>(&partial).unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(wrong_key, 401);
+        assert_eq!(partial["partialSuccess"]["rejectedSpans"], 1);
+        assert_eq!(get(format!("{base}/api/traces/ab")).await["summary"]["name"], "kept");
+
         let list = get(format!("{base}/api/traces?range=1h&status=flagged")).await;
         assert_eq!(list["matched"], 1);
         assert_eq!(list["traces"][0]["trace_id"], trace_id.as_str());
