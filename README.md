@@ -25,7 +25,7 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ```
 
-Protobuf-encoded requests are refused with a 415 and a message saying which setting to change. Start with `--key <secret>` to require `Authorization: Bearer <secret>` on ingest; an `x-vigil-key: <secret>` header is accepted as well, for exporters that cannot set `Authorization`.
+Protobuf-encoded and compressed requests are refused with a 415 and a message saying which setting to change. Start with `--key <secret>` to require `Authorization: Bearer <secret>` on ingest; an `x-vigil-key: <secret>` header is accepted as well, for exporters that cannot set `Authorization`.
 
 ## What it finds
 

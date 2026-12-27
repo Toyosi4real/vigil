@@ -83,6 +83,10 @@ async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response
     if kind.contains("protobuf") {
         return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Vigil reads OTLP as JSON. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json on the exporter.");
     }
+    let encoding = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("identity");
+    if !encoding.eq_ignore_ascii_case("identity") {
+        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("Vigil does not read {encoding}-compressed requests. Set OTEL_EXPORTER_OTLP_COMPRESSION=none on the exporter."));
+    }
     let value: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(error) => return problem(StatusCode::BAD_REQUEST, format!("the body is not JSON: {error}")),
@@ -462,13 +466,14 @@ mod tests {
             };
             let no_key = code(ureq::post(&url).set("content-type", "application/json").send_string(&sent));
             let protobuf = code(ureq::post(&url).set("content-type", "application/x-protobuf").set("authorization", "Bearer secret").send_string("x"));
+            let gzipped = code(ureq::post(&url).set("content-type", "application/json").set("content-encoding", "gzip").set("authorization", "Bearer secret").send_bytes(&[0x1f, 0x8b, 8, 0]));
             let garbage = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string("{not json"));
             let good = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string(&sent));
-            (no_key, protobuf, garbage, good)
+            (no_key, protobuf, gzipped, garbage, good)
         })
         .await
         .unwrap();
-        assert_eq!(statuses, (401, 415, 400, 200));
+        assert_eq!(statuses, (401, 415, 415, 400, 200));
 
         let list = get(format!("{base}/api/traces?range=1h&status=flagged")).await;
         assert_eq!(list["matched"], 1);
