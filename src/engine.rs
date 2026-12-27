@@ -143,8 +143,12 @@ impl Engine {
         let mut loaded: Vec<Vec<Span>> = Vec::new();
         let (wal, replay) = Wal::open(&config.dir.join("log"), |batch| loaded.push(batch)).map_err(|e| format!("could not open the log in {}: {e}", config.dir.display()))?;
         let mut inner = Inner::default();
-        if let Ok(text) = std::fs::read_to_string(config.dir.join("resolved.json")) {
-            inner.resolved = serde_json::from_str(&text).unwrap_or_default();
+        let resolved = config.dir.join("resolved.json");
+        if let Ok(text) = std::fs::read_to_string(&resolved) {
+            inner.resolved = serde_json::from_str(&text).unwrap_or_else(|error| {
+                eprintln!("vigil: could not read {}, so every issue starts open: {error}", resolved.display());
+                Default::default()
+            });
         }
         let (events, _) = broadcast::channel(256);
         let engine = Self { inner: RwLock::new(inner), wal: Mutex::new(wal), prices, config, events, replay, started: std::time::Instant::now() };
@@ -275,7 +279,11 @@ impl Engine {
         Self::refresh_issues(&mut inner);
         let text = serde_json::to_string(&inner.resolved).unwrap_or_default();
         drop(inner);
-        let _ = write_atomically(&self.config.dir.join("resolved.json"), &text);
+        // The change already holds in memory; if it cannot be saved it will not outlive a restart, and that should not pass unseen.
+        let path = self.config.dir.join("resolved.json");
+        if let Err(error) = write_atomically(&path, &text) {
+            eprintln!("vigil: could not save resolved issues to {}: {error}", path.display());
+        }
         true
     }
 
