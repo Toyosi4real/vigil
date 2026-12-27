@@ -85,12 +85,18 @@ pub fn now_ns() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
-fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
-    let root = spans.iter().find(|s| s.parent_id.is_none()).or_else(|| {
-        // No span without a parent has arrived yet: take one whose parent is not in this trace.
+/// The span that stands for the whole run. `spans` must not be empty.
+fn root(spans: &[Span]) -> &Span {
+    spans.iter().find(|s| s.parent_id.is_none()).or_else(|| {
+        // No span without a parent is here, either because it has not arrived yet or because the agent was called
+        // from a service that does not report to Vigil: take one whose parent is not in this trace.
         let ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
         spans.iter().find(|s| s.parent_id.as_deref().map(|p| !ids.contains(p)).unwrap_or(true))
-    }).unwrap_or(&spans[0]);
+    }).unwrap_or(&spans[0])
+}
+
+fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
+    let root = root(spans);
     let start_ns = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
     let end_ns = spans.iter().map(|s| s.end_ns).max().unwrap_or(start_ns);
     let mut models: Vec<String> = Vec::new();
@@ -185,7 +191,8 @@ impl Engine {
             added += spans.len() - before;
             inner.spans += spans.len() - before;
             spans.sort_by_key(|s| (s.start_ns, s.end_ns));
-            let failed = spans.iter().any(|s| s.parent_id.is_none() && s.error.is_some());
+            // The detectors and the summary must agree on whether the run failed, so both ask the same span.
+            let failed = root(&spans).error.is_some();
             let cost: f64 = spans.iter().filter_map(|s| s.cost).sum();
             let findings = detect(&spans, failed, cost, &self.config.limits);
             let summary = summarise(&spans, &findings);
@@ -411,6 +418,24 @@ pub mod tests {
         let inner = engine.inner.read().unwrap();
         let kinds: Vec<&str> = inner.issues.values().map(|i| i.kind).collect();
         assert_eq!(kinds, ["tool_retry"], "the swallowed-failure issue must be withdrawn");
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_run_whose_root_has_a_parent_elsewhere_is_not_taken_for_a_success() {
+        let dir = scratch("remote");
+        let engine = Engine::open(config(&dir)).unwrap();
+        // The agent was called by a service that does not report here, so its top span names a parent Vigil never sees.
+        let mut spans = failing_tool("t1", 100);
+        spans[0].parent_id = Some("caller".into());
+        spans[0].error = Some("gave up".into());
+        engine.ingest(spans).unwrap();
+        let inner = engine.inner.read().unwrap();
+        let trace = &inner.traces["t1"];
+        assert!(trace.summary.error);
+        let kinds: Vec<&str> = trace.findings.iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, ["tool_error"], "the run did report its failure, so nothing was swallowed");
         drop(inner);
         std::fs::remove_dir_all(dir).unwrap();
     }
