@@ -240,8 +240,11 @@ async function traceDetail(id) {
   const children = new Map();
   const ids = new Set(data.spans.map((x) => x.span_id));
   for (const span of data.spans) { const parent = ids.has(span.parent_id) ? span.parent_id : null; children.set(parent, [...(children.get(parent) || []), span]); }
-  const ordered = [];
-  (function walk(parent, depth) { for (const span of children.get(parent) || []) { ordered.push([span, depth]); walk(span.span_id, depth + 1); } })(null, 0);
+  const ordered = [], placed = new Set();
+  const walk = (parent, depth) => { for (const span of children.get(parent) || []) { if (placed.has(span.span_id)) continue; placed.add(span.span_id); ordered.push([span, depth]); walk(span.span_id, depth + 1); } };
+  walk(null, 0);
+  // Steps that name themselves or each other as parent hang from no root. Show them at the top level rather than lose them.
+  for (const span of data.spans) if (!placed.has(span.span_id)) { placed.add(span.span_id); ordered.push([span, 0]); walk(span.span_id, 1); }
   const flagged = new Map(data.findings.filter((f) => f.span_id).map((f) => [f.span_id, f]));
   if (!state.selected || !ids.has(state.selected)) state.selected = (data.findings.find((f) => f.span_id) || {}).span_id || ordered[0][0].span_id;
   const inspector = h("div", { class: "card inspect" });
