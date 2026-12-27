@@ -140,9 +140,11 @@ fn serve(mut args: Args) -> Result<(), String> {
             tokio::spawn(async move { simulate(simulated).await });
         }
         println!("vigil: dashboard at http://{host}:{port}   ingest at http://{host}:{port}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
-        let app = Arc::new(api::App { engine: engine.clone(), key, demo });
-        let stop = async {
+        let (stopping, stop) = tokio::sync::watch::channel(false);
+        let app = Arc::new(api::App { engine: engine.clone(), key, demo, stop });
+        let stop = async move {
             let _ = tokio::signal::ctrl_c().await;
+            let _ = stopping.send(true);
         };
         axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).await.map_err(|e| e.to_string())?;
         engine.maintain();

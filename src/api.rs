@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 
 pub struct App {
@@ -23,6 +23,8 @@ pub struct App {
     /// When set, ingest requests must carry it.
     pub key: Option<String>,
     pub demo: bool,
+    /// Turns true when the server is shutting down, so that open event streams end and let it.
+    pub stop: tokio::sync::watch::Receiver<bool>,
 }
 
 type Shared = State<Arc<App>>;
@@ -345,7 +347,10 @@ async fn meta(State(app): Shared) -> Json<Value> {
 
 async fn stream(State(app): Shared) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     // A reader that falls behind skips ahead instead of holding everyone else back.
-    let events = BroadcastStream::new(app.engine.events.subscribe()).filter_map(|message| message.ok().map(|line| Ok(Event::default().event("trace").data(line))));
+    let lines = BroadcastStream::new(app.engine.events.subscribe()).filter_map(|message| message.ok().map(Some));
+    // A stream never ends by itself, and a graceful shutdown waits for every open response: end it when the server stops.
+    let stopped = WatchStream::new(app.stop.clone()).filter_map(|stopping| stopping.then_some(None));
+    let events = lines.merge(stopped).map_while(|line| line.map(|line| Ok(Event::default().event("trace").data(line))));
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
@@ -386,6 +391,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_event_stream_does_not_hold_up_shutdown() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("vigil-stop-{}-{}", std::process::id(), now_ns()));
+        let engine = Arc::new(Engine::open(crate::engine::Config { dir: dir.clone(), max_traces: 10, max_disk_bytes: 1 << 20, limits: Default::default() }).unwrap());
+        let (stopping, stop) = tokio::sync::watch::channel(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Arc::new(App { engine, key: None, demo: false, stop: stop.clone() });
+        let mut asked = stop;
+        let server = tokio::spawn(async move { axum::serve(listener, router(app)).with_graceful_shutdown(async move { let _ = asked.wait_for(|s| *s).await; }).await.unwrap() });
+
+        // A dashboard tab: connected to the stream and waiting for events that may never come.
+        let mut tab = tokio::task::spawn_blocking(move || {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket.write_all(b"GET /api/stream HTTP/1.1\r\nhost: vigil\r\n\r\n").unwrap();
+            let mut head = [0u8; 12];
+            socket.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200");
+            socket
+        })
+        .await
+        .unwrap();
+
+        stopping.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await.expect("the server should stop while a stream is open").unwrap();
+        // The tab is told the stream is over rather than left hanging.
+        let rest = tokio::task::spawn_blocking(move || { let mut rest = Vec::new(); tab.read_to_end(&mut rest).map(|_| rest) }).await.unwrap();
+        assert!(rest.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Starts the real server on a free port and talks to it over HTTP, the way an exporter and a browser would.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_trace_sent_over_http_can_be_read_back_and_survives_a_restart() {
@@ -395,7 +432,7 @@ mod tests {
         let serve = |engine: Arc<Engine>| async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let app = Arc::new(App { engine, key: Some("secret".into()), demo: false });
+            let app = Arc::new(App { engine, key: Some("secret".into()), demo: false, stop: tokio::sync::watch::channel(false).1 });
             tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
             base
         };
