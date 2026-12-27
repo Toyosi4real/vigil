@@ -106,8 +106,11 @@ fn serve(mut args: Args) -> Result<(), String> {
     let max_traces: usize = args.number("--max-traces", 200_000)?;
     let max_disk_mb: u64 = args.number("--max-disk-mb", 2_048)?;
     args.done()?;
+    if max_traces == 0 {
+        return Err("--max-traces must be at least 1, or every run would be dropped as soon as it arrived".into());
+    }
 
-    let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb * 1024 * 1024, limits: Default::default() })?);
+    let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024), limits: Default::default() })?);
     let replay = engine.replay;
     if replay.spans > 0 {
         println!("vigil: loaded {} spans from {} segment(s) in {}", replay.spans, replay.segments, dir.display());
