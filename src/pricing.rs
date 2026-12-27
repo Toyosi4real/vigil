@@ -86,6 +86,22 @@ mod tests {
     }
 
     #[test]
+    fn a_prices_file_in_the_data_folder_replaces_the_built_in_table() {
+        let dir = std::env::temp_dir().join(format!("vigil-prices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prices.json"), r#"[{"prefix": "local-", "input": 1.0, "output": 2.0, "cache_read": 0.5}]"#).unwrap();
+        let prices = Prices::load(&dir).unwrap();
+        assert_eq!(prices.cost("local-llama", 1_000_000, 1_000_000, 0), Some(3.0));
+        assert_eq!(prices.cost("local-llama", 1_000_000, 0, 1_000_000), Some(0.5), "the file's own cache price is used, not a tenth of input");
+        assert_eq!(prices.cost("claude-sonnet-5-6", 10, 10, 0), None, "the built-in table is replaced, not added to");
+
+        std::fs::write(dir.join("prices.json"), "{not a table").unwrap();
+        let error = Prices::load(&dir).unwrap_err();
+        assert!(error.contains("prices.json"), "the error names the file: {error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn an_unknown_model_has_no_price_rather_than_a_guess() {
         assert_eq!(Prices::builtin().cost("some-local-model", 10, 10, 0), None);
     }
