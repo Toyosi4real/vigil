@@ -56,7 +56,9 @@ fn problem(status: StatusCode, message: impl Into<String>) -> Response {
 /// `15m`, `6h`, `7d` and the like, as nanoseconds. Anything unreadable is an hour.
 pub fn span_of(text: Option<&String>) -> u64 {
     let text = text.map(String::as_str).unwrap_or("1h");
-    let (digits, unit) = text.split_at(text.len().saturating_sub(1));
+    // Split before the last character, not the last byte: the text comes straight from the query string.
+    let Some((cut, _)) = text.char_indices().next_back() else { return 3_600 * 1_000_000_000 };
+    let (digits, unit) = text.split_at(cut);
     let amount: u64 = digits.parse().unwrap_or(1).clamp(1, 10_000);
     let seconds = match unit {
         "m" => 60,
@@ -349,6 +351,13 @@ mod tests {
         assert_eq!(span_of(Some(&"7d".to_string())), 7 * 86_400 * 1_000_000_000);
         assert_eq!(span_of(Some(&"nonsense".to_string())), 3_600 * 1_000_000_000);
         assert_eq!(span_of(None), 3_600 * 1_000_000_000);
+    }
+
+    #[test]
+    fn a_range_that_is_empty_or_not_ascii_falls_back_to_an_hour() {
+        for text in ["", "é", "24é", "日"] {
+            assert_eq!(span_of(Some(&text.to_string())), 3_600 * 1_000_000_000, "{text:?}");
+        }
     }
 
     /// Starts the real server on a free port and talks to it over HTTP, the way an exporter and a browser would.
