@@ -34,8 +34,14 @@ async function api(path, params) {
 }
 
 const fmt = {
-  count(n) { return n >= 1e9 ? (n / 1e9).toFixed(2) + "B" : n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + "M" : n >= 1e4 ? (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + "k" : Math.round(n).toLocaleString("en-US"); },
-  ms(ms) { return ms === 0 ? "0" : ms < 1 ? "<1 ms" : ms < 1000 ? Math.round(ms) + " ms" : ms < 60000 ? (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " s" : Math.floor(ms / 60000) + "m " + Math.round((ms % 60000) / 1000) + "s"; },
+  // The thresholds sit where the smaller unit would round up into the larger one, so 999,950 reads "1.00M" and not "1000k".
+  count(n) { return n >= 999.95e6 ? (n / 1e9).toFixed(2) + "B" : n >= 999.5e3 ? (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + "M" : n >= 1e4 ? (n / 1e3).toFixed(n >= 99950 ? 0 : 1) + "k" : Math.round(n).toLocaleString("en-US"); },
+  ms(ms) {
+    if (ms < 999.5) return ms === 0 ? "0" : ms < 1 ? "<1 ms" : Math.round(ms) + " ms";
+    if (ms < 59950) return (ms / 1000).toFixed(ms < 9995 ? 2 : 1) + " s";
+    const seconds = Math.round(ms / 1000); // rounded before splitting, so 119.6 s is "2m 0s" and never "1m 60s"
+    return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+  },
   usd(v) { return v === 0 ? "$0" : v < 0.01 ? "$" + v.toFixed(4) : v < 100 ? "$" + v.toFixed(2) : "$" + Math.round(v).toLocaleString("en-US"); },
   pct(v) { return (v * 100).toFixed(v < 0.1 ? 1 : 0) + "%"; },
   bytes(b) { return b < 1e6 ? (b / 1e3).toFixed(0) + " kB" : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(2) + " GB"; },
