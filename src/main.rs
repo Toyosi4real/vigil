@@ -55,11 +55,16 @@ impl Args {
     }
     fn value(&mut self, name: &str) -> Result<Option<String>, String> {
         let Some(index) = self.0.iter().position(|a| a == name) else { return Ok(None) };
-        if index + 1 >= self.0.len() {
+        // The next word is the value, unless it is another option: `--key --demo` is a forgotten key, not a key of "--demo".
+        if !self.0.get(index + 1).is_some_and(|next| !next.starts_with("--")) {
             return Err(format!("{name} needs a value"));
         }
         self.0.remove(index);
-        Ok(Some(self.0.remove(index)))
+        let value = self.0.remove(index);
+        if self.0.iter().any(|a| a == name) {
+            return Err(format!("{name} was given more than once"));
+        }
+        Ok(Some(value))
     }
     fn number<T: std::str::FromStr>(&mut self, name: &str, default: T) -> Result<T, String> {
         match self.value(name)? {
@@ -216,4 +221,32 @@ fn send(mut args: Args) -> Result<(), String> {
     }
     println!("vigil: sent {count} simulated trace(s) to {endpoint}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+
+    fn args(words: &[&str]) -> Args {
+        Args(words.iter().map(|w| w.to_string()).collect())
+    }
+
+    #[test]
+    fn options_are_read_in_any_order_and_leftovers_are_refused() {
+        let mut given = args(&["--demo", "--port", "5000", "--key", "s3cret"]);
+        assert_eq!(given.value("--key"), Ok(Some("s3cret".into())));
+        assert_eq!(given.number("--port", 4319u16), Ok(5000));
+        assert_eq!(given.number("--max-traces", 7usize), Ok(7), "an option left out takes its default");
+        assert!(given.flag("--demo"));
+        assert!(given.done().is_ok());
+        assert!(args(&["--prot", "5000"]).done().unwrap_err().contains("--prot"));
+        assert!(args(&["--port", "http"]).number("--port", 4319u16).unwrap_err().contains("needs a number"));
+    }
+
+    #[test]
+    fn an_option_without_its_value_or_given_twice_is_refused() {
+        assert_eq!(args(&["--key"]).value("--key"), Err("--key needs a value".into()));
+        assert_eq!(args(&["--key", "--demo"]).value("--key"), Err("--key needs a value".into()));
+        assert_eq!(args(&["--port", "1", "--port", "2"]).value("--port"), Err("--port was given more than once".into()));
+    }
 }
