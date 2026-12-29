@@ -25,7 +25,7 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ```
 
-Protobuf-encoded and compressed requests are refused with a 415 and a message saying which setting to change. Start with `--key <secret>` to require `Authorization: Bearer <secret>` on ingest; an `x-vigil-key: <secret>` header is accepted as well, for exporters that cannot set `Authorization`.
+Protobuf-encoded and compressed requests are refused with a 415 and a message saying which setting to change. Ingest is open until a key exists. Create keys on the Admin page, or start with `--key <secret>`, and from then on a request must carry one as `Authorization: Bearer <key>`; an `x-vigil-key: <key>` header is accepted as well, for exporters that cannot set `Authorization`.
 
 ## What it finds
 
@@ -62,6 +62,26 @@ A finding says what happened. The comparison shows where. Open it from any run o
 
 It does not guess. When no healthy run of that agent is held it says so instead of comparing with something unlike it, and when a run has no model or tool calls recorded it says there are no steps to line up. Where tool arguments were not recorded, it notes that a repeated call cannot be told from a new one.
 
+## Admin
+
+The Admin page in the sidebar changes how Vigil behaves while it runs. Every change is checked before it is accepted, saved in the data folder so it holds after a restart, and listed in an audit trail.
+
+- **Retention.** How long runs are kept, how many, and how large the log may grow, with the current disk use beside them. A preview says what a change would remove before you save it. "Prune now" removes runs once, older than a given age or all but the newest so many, and rewrites the log so they are gone from disk as well; it shows what it would remove first.
+- **Detectors.** Switch each detector on or off and set its limit: how many repeats make a loop, what a run may cost, how slow a tool may be, how many model calls, how many input tokens. Before saving, a preview judges the runs of the last 24 hours again and shows, detector by detector, how many it flags now and how many it would. Saving applies the settings to every run held, not only to new ones.
+- **Model prices.** The table used for cost, row by row. Change a price, add one for a model that showed up in traffic without a price, or go back to the built-in table. Runs already held are priced again on the spot.
+- **Ingest keys.** Create and revoke the keys `/v1/traces` asks for. A key is shown once, when it is made; Vigil keeps only its SHA-256 hash and last four characters, and compares keys without stopping at the first difference. With no keys, ingest is open, and the page says so.
+- **Status.** Version, uptime, what ingest took in over the last minute and how many requests it refused, storage size, and the format versions of the settings file and the log.
+- **Audit trail.** Each change with its time and what it changed, such as `loop_repeats: 3 → 2`. Keys never appear in it.
+
+**Who can reach it.** Set `VIGIL_ADMIN_KEY` (16 characters or more) and every admin request must carry it; the page asks for it and keeps it for that browser tab only. Without it Vigil refuses to start on anything but a loopback address, and the admin API answers only requests addressed to localhost from its own page, which keeps other sites and DNS tricks out.
+
+```bash
+export VIGIL_ADMIN_KEY="$(openssl rand -hex 24)"   # keep it: the Admin page asks for it
+vigil serve --host 0.0.0.0
+```
+
+The settings live beside the log: `settings.json` (retention, detectors, key hashes), `prices.json` and `audit.jsonl`. Each is written to a temporary file and renamed into place, so a crash leaves the old file or the new one, never half of each. A settings file that does not pass the checks stops Vigil from starting, with a message naming the file, instead of running on guessed values. Limits saved here take precedence over `--max-traces` and `--max-disk-mb`.
+
 ## How it works
 
 ```
@@ -72,12 +92,13 @@ OTLP/HTTP JSON ──> parser ──> write-ahead log (CRC per record, 32 MB seg
                           HTTP API + live event stream ──> dashboard
 ```
 
-- **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is replayed into memory. A record cut short by a crash is detected and trimmed, and the rest of the data is kept. Old segments are deleted once the log passes `--max-disk-mb`.
+- **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is replayed into memory. A record cut short by a crash is detected and trimmed, and the rest of the data is kept. Old segments are deleted once the log passes its size limit, or once everything in them is older than the age limit.
 - **Durability.** A batch is written before the request is answered and flushed to disk within 200 ms, so a power cut can lose at most that window. A killed process loses nothing that was acknowledged.
 - **Percentiles** (`src/hist.rs`). Latency goes into a log-linear histogram with 16 buckets per doubling, which keeps the median and 95th percentile within about 6% using 1,024 counters, and merges exactly across time buckets.
-- **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix. A model with no price is shown as unpriced and never guessed. Put a `prices.json` in the data folder to replace the table.
+- **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
 - **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
-- **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint.
+- **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint. Findings are never stored, so new limits apply to old runs as well.
+- **Settings** (`src/settings.rs`, `src/admin.rs`, `src/keys.rs`). The saved settings, the audit trail, the admin API and its access rule, and key hashing. SHA-256 is implemented in the binary and tested against the published vectors, so keys add no dependency.
 - **Dashboard** (`ui/`). Plain HTML, CSS and JavaScript compiled into the binary. Charts are drawn as SVG by hand. Text from traces is always inserted as text, never as HTML.
 
 ## Measured
@@ -101,6 +122,8 @@ vigil serve [--port 4319] [--host 127.0.0.1] [--data ./vigil-data] [--demo]
 vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 ```
 
+`VIGIL_ADMIN_KEY` in the environment protects the Admin page and `/api/admin`; it is required to listen on a non-loopback address.
+
 `vigil send` posts simulated runs to a running Vigil over HTTP, which is a quick way to check an installation end to end.
 
 ## API
@@ -117,20 +140,41 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 | `GET /api/meta` | Version, agents and models seen, runs and spans held, disk use, and the detector limits |
 | `GET /api/stream` | Server-sent events, one per run that changes |
 
+The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <key>` or `x-vigil-admin-key: <key>`. Bodies are JSON; a field Vigil does not know is refused, not ignored.
+
+| | |
+|---|---|
+| `GET /api/admin/state` | Everything the Admin page shows: status, retention, detectors, prices, ingest keys (never the keys themselves) and the latest audit entries |
+| `PUT /api/admin/retention` | `{"max_age_hours": 72, "max_runs": 200000, "max_disk_mb": 2048}`; `max_age_hours` may be `null` for no age limit |
+| `POST /api/admin/retention/preview` | The same body; answers with the runs and log segments it would remove, and removes nothing |
+| `POST /api/admin/prune` | `{"older_than_hours": 168}` or `{"keep_newest": 5000}`. Removes those runs for good and rewrites the log |
+| `POST /api/admin/prune/preview` | The same body; answers with what would be removed |
+| `PUT /api/admin/detectors` | Every detector's switch and limit, as `GET /api/admin/state` gives them under `detectors.limits` |
+| `POST /api/admin/detectors/preview?hours=24` | The same body; runs flagged now and under those settings, per detector |
+| `PUT /api/admin/prices` | `{"prices": [{"prefix": "claude-sonnet-5", "input": 2, "output": 10, "cache_read": 0.2}]}`, the whole table, in dollars per million tokens |
+| `DELETE /api/admin/prices` | Back to the built-in table |
+| `POST /api/admin/keys` | `{"name": "production exporter"}`. The answer holds the new key, the only time it is given |
+| `DELETE /api/admin/keys/{id}` | Revokes a key |
+| `GET /api/admin/audit?limit=100` | The audit trail, newest first |
+
 ## Tests
 
 ```bash
 cargo test
 ```
 
-63 tests cover the command line, the log (ordering, torn records, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+91 tests cover the command line, the log (ordering, torn records, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+
+The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, and a prune that leaves the log holding only what remains; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 against its published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
 
 ## Limits
 
 - All runs held are also kept in memory, so one node holds what fits in RAM (`--max-traces` caps it). There is no clustering.
 - Ingest is OTLP JSON only; protobuf and gRPC are not implemented.
-- The dashboard has no sign-in. Bind it to localhost or put it behind a proxy that does.
-- The built-in price table covers current Claude models; add others in `prices.json`.
+- Only the Admin page and its API are protected by a key. The rest of the dashboard has no sign-in and anyone who can reach it can read the runs, so bind it to localhost or put it behind a proxy that asks who is there.
+- There is one admin key and no user accounts, so the audit trail says what changed and when, not who changed it.
+- Pruning rewrites the whole log, and ingest waits while it does.
+- The built-in price table covers current Claude models; add others on the Admin page.
 
 ## License
 
