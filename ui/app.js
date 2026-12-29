@@ -459,11 +459,294 @@ async function models() {
         h("td", { style: "font-weight:550" }, r.service), h("td", { class: "r num" }, fmt.count(r.traces)), h("td", { class: "r num" }, fmt.pct(r.errors / r.traces)), h("td", { class: "r num" }, fmt.pct(r.flagged / r.traces)),
         h("td", { class: "r num" }, fmt.ms(r.p50_ms)), h("td", { class: "r num" }, fmt.ms(r.p95_ms)), h("td", { class: "r num" }, fmt.usd(r.cost / r.traces)),
         h("td", { class: "r" }, h("div", { class: "share" }, h("i", { style: `width:${Math.max(2, (r.cost / total) * 100)}%` }), h("span", { class: "num" }, fmt.usd(r.cost))))))))),
-    h("p", { style: "color:var(--ink-3);font-size:12.5px;margin-top:12px" }, "Costs use Vigil's price table. Models it has no price for are shown without a cost, never with a guess. Replace the table with a prices.json in the data folder.")];
+    h("p", { style: "color:var(--ink-3);font-size:12.5px;margin-top:12px" }, "Costs use Vigil's price table. Models it has no price for are shown without a cost, never with a guess. ", h("a", { href: "#/admin", style: "color:var(--accent);font-weight:600" }, "Change prices on the Admin page"), ".")];
+}
+
+// ---------- admin ----------
+// Settings that change how Vigil behaves. Every section saves by itself, so an edit in one is not lost when another is saved.
+const adminUi = { key: sessionStorage.getItem("vigil-admin-key") || "", timer: 0 };
+async function adminCall(method, path, body) {
+  const headers = {};
+  if (adminUi.key) headers.authorization = `Bearer ${adminUi.key}`;
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const response = await fetch(`/api/admin/${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(data.error || `${response.status} from the server`), { status: response.status });
+  return data;
+}
+const whole = (n) => Math.round(n).toLocaleString("en-US");
+const uptime = (sec) => sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : sec < 86400 ? `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m` : `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
+const note = (kind, ...content) => h("div", { class: `note ${kind}`, role: kind === "err" ? "alert" : "status" }, ...content);
+const field = (label, control, hint) => h("label", { class: "field" }, h("span", null, label), h("div", { class: "control" }, control), hint && h("small", null, hint));
+const numberBox = (value, props) => h("input", { type: "number", inputmode: "decimal", value: value == null ? "" : String(value), ...props });
+// Runs `work` while the button is disabled, and puts whatever goes wrong into `out` in words.
+async function during(button, out, work) {
+  button.disabled = true;
+  try { await work(); } catch (error) { out.replaceChildren(note("err", error.message)); } finally { button.disabled = false; }
+}
+// A button for something that cannot be undone: the first press asks, the second within a few seconds does it.
+function twice(label, sure, act, cls = "btn") {
+  const button = h("button", { class: cls, type: "button" }, label);
+  let armed = 0;
+  button.addEventListener("click", () => {
+    if (armed) { clearTimeout(armed); armed = 0; button.textContent = label; button.classList.remove("danger"); return void act(button); }
+    button.textContent = sure; button.classList.add("danger");
+    armed = setTimeout(() => { armed = 0; button.textContent = label; button.classList.remove("danger"); }, 4000);
+  });
+  return button;
+}
+function removalText(removal, verb) {
+  if (!removal.runs) return `No runs ${verb}.`;
+  const agents = Object.entries(removal.agents).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${name} ${whole(count)}`).join(" · ");
+  return `${several(removal.runs, "run", "runs")} (${several(removal.spans, "step", "steps")}) ${verb}, started between ${fmt.clock(removal.oldest_ms, true)} and ${fmt.clock(removal.newest_ms, true)}: ${agents}. ${several(removal.runs_left, "run", "runs")} would be left.`;
+}
+
+function adminLock(message) {
+  const key = h("input", { type: "password", placeholder: "Admin key", "aria-label": "Admin key", autocomplete: "off", spellcheck: "false" });
+  const unlock = () => { adminUi.key = key.value.trim(); sessionStorage.setItem("vigil-admin-key", adminUi.key); render(); };
+  key.addEventListener("keydown", (event) => { if (event.key === "Enter") unlock(); });
+  return h("div", { class: "card verdict quiet lock" },
+    h("div", { class: "eyebrow" }, "Admin key needed"),
+    h("h2", null, "This server was started with an admin key. Enter it to see and change the settings."),
+    h("div", { class: "basis" }, h("p", null, "The key is the value of VIGIL_ADMIN_KEY on the server. It is kept for this browser tab only and sent with each admin request."),
+      h("div", { class: "picker" }, key, h("button", { class: "btn primary", type: "button", onclick: unlock }, "Unlock"))),
+    adminUi.key && note("err", message));
+}
+
+function adminStatus(state) {
+  const st = state.status, intake = st.intake;
+  return [
+    h("div", { class: "facts flat" },
+      h("div", null, h("label", null, "Version"), h("span", null, st.version), h("small", null, st.demo ? "simulated traffic on" : "live traffic only")),
+      h("div", null, h("label", null, "Up for"), h("span", null, uptime(st.uptime_s)), h("small", null, `since ${fmt.clock(st.now_ms - st.uptime_s * 1000, true)}`)),
+      h("div", null, h("label", null, "Ingest, last minute"), h("span", null, `${fmt.count(intake.spans_last_minute)} steps`), h("small", null, `${several(intake.batches_last_minute, "batch", "batches")} · ${fmt.count(intake.spans_total)} steps since start`)),
+      h("div", null, h("label", null, "Storage"), h("span", null, fmt.bytes(st.disk_bytes)), h("small", null, `${several(st.segments, "log segment", "log segments")}`)),
+      h("div", null, h("label", null, "Held in memory"), h("span", null, `${fmt.count(st.runs)} runs`), h("small", null, `${fmt.count(st.spans)} steps`)),
+      h("div", null, h("label", null, "Formats"), h("span", null, `settings ${st.settings_format} · log ${st.log_format}`), h("small", null, "what this version reads and writes"))),
+    h("dl", { class: "plain" },
+      h("dt", null, "Data folder"), h("dd", { class: "num", title: st.data_dir }, st.data_dir),
+      h("dt", null, "Loaded at start"), h("dd", null, `${several(st.recovered.spans, "step", "steps")} read back from the log` + (st.recovered.torn_bytes ? `, ${whole(st.recovered.torn_bytes)} bytes of an unfinished write dropped` : "") + (st.recovered.damaged_segments ? `, ${several(st.recovered.damaged_segments, "damaged segment", "damaged segments")} partly skipped` : "")),
+      h("dt", null, "Ingest refused"), h("dd", null, intake.refused_total ? `${several(intake.refused_total, "request", "requests")} with a missing or wrong key since start` : "none since start"),
+      h("dt", null, "Admin access"), h("dd", null, state.access.admin_key ? ["Protected by the admin key. ", h("button", { class: "linkish", type: "button", onclick: () => { adminUi.key = ""; sessionStorage.removeItem("vigil-admin-key"); render(); } }, "Lock this tab")] : `Open to this machine only. Set ${state.access.key_variable} on the server to require a key; Vigil will not listen on a network address without one.`)),
+  ];
+}
+
+function diskMeter(state) {
+  const r = state.retention, limit = r.limits.max_disk_mb * 1024 * 1024, share = Math.min(1, r.disk_bytes / limit);
+  return [
+    h("div", { class: "usage" }, h("i", { class: share > 0.9 ? "hot" : "", style: `width:${Math.max(0.5, share * 100)}%` })),
+    h("div", { class: "usage-text" }, h("span", null, h("b", { class: "num" }, fmt.bytes(r.disk_bytes)), ` of ${whole(r.limits.max_disk_mb)} MB on disk in ${several(r.segments, "segment", "segments")}`),
+      h("span", null, r.oldest_run_ms ? `${fmt.count(r.runs)} runs held, the oldest from ${fmt.ago(r.oldest_run_ms)}` : "no runs held")),
+  ];
+}
+
+function adminRetention(state, apply, flash) {
+  const lim = state.retention.limits, source = state.retention.source;
+  const inDays = lim.max_age_hours != null && lim.max_age_hours % 24 === 0;
+  const ageValue = numberBox(lim.max_age_hours == null ? 30 : inDays ? lim.max_age_hours / 24 : lim.max_age_hours, { min: 1, step: 1, "aria-label": "Age limit" });
+  const ageUnit = h("select", { "aria-label": "Age limit unit" }, [["none", "No age limit"], ["hours", "hours"], ["days", "days"]].map(([value, label]) => h("option", { value, selected: value === (lim.max_age_hours == null ? "none" : inDays ? "days" : "hours") }, label)));
+  const sync = () => { ageValue.disabled = ageUnit.value === "none"; };
+  ageUnit.addEventListener("change", sync); sync();
+  const runs = numberBox(lim.max_runs, { min: 1, step: 1 }), disk = numberBox(lim.max_disk_mb, { min: 1, step: 1 });
+  const out = h("div", { class: "result" }, flash && note("ok", flash));
+  const read = () => {
+    const wanted = { max_age_hours: ageUnit.value === "none" ? null : Number(ageValue.value) * (ageUnit.value === "days" ? 24 : 1), max_runs: Number(runs.value), max_disk_mb: Number(disk.value) };
+    for (const [name, value] of [["The age limit", wanted.max_age_hours ?? 1], ["The number of runs", wanted.max_runs], ["The log size", wanted.max_disk_mb]]) if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a whole number, 1 or more.`);
+    return wanted;
+  };
+  const preview = h("button", { class: "btn", type: "button", onclick: () => during(preview, out, async () => {
+    const found = await adminCall("POST", "retention/preview", read());
+    out.replaceChildren(note("info", h("b", null, "If saved now"), removalText(found.removal, "would leave memory"),
+      found.segments_removed ? ` ${several(found.segments_removed, "log segment", "log segments")} (${fmt.bytes(found.bytes_removed)}) would be deleted from disk.` : " No log segment would be deleted yet."));
+  }) }, "Preview");
+  const save = h("button", { class: "btn primary", type: "button", onclick: () => during(save, out, async () => apply(await adminCall("PUT", "retention", read()), "retention", "Saved. These limits are in force now and after a restart.")) }, "Save");
+
+  // Prune now: a one-off removal, previewed first.
+  let mode = "older";
+  const pruneValue = numberBox(7, { min: 1, step: 1, "aria-label": "Amount" });
+  const pruneUnit = h("select", { "aria-label": "Unit" }, h("option", { value: "hours" }, "hours"), h("option", { value: "days", selected: true }, "days"));
+  const pruneOut = h("div", { class: "result" });
+  const spec = () => {
+    const amount = Number(pruneValue.value);
+    if (!Number.isInteger(amount) || amount < 1) throw new Error("Give a whole number, 1 or more.");
+    return mode === "older" ? { older_than_hours: amount * (pruneUnit.value === "days" ? 24 : 1) } : { keep_newest: amount };
+  };
+  const modes = h("div", { class: "seg", role: "group", "aria-label": "What to remove" }, [["older", "Runs older than"], ["keep", "All but the newest"]].map(([value, label]) => h("button", { type: "button", class: value === mode ? "on" : "", "aria-pressed": String(value === mode), onclick: (event) => {
+    mode = value; pruneUnit.hidden = mode !== "older"; runsWord.hidden = mode === "older"; pruneOut.replaceChildren();
+    for (const button of event.currentTarget.parentNode.children) { button.classList.toggle("on", button === event.currentTarget); button.setAttribute("aria-pressed", String(button === event.currentTarget)); }
+  } }, label)));
+  const runsWord = h("span", { class: "unit", hidden: true }, "runs");
+  const look = h("button", { class: "btn", type: "button", onclick: () => during(look, pruneOut, async () => {
+    const wanted = spec(), found = await adminCall("POST", "prune/preview", wanted);
+    const go = h("button", { class: "btn danger", type: "button", onclick: () => during(go, pruneOut, async () => {
+      const done = await adminCall("POST", "prune", wanted);
+      apply(done.state, "retention", null);
+      document.getElementById("prune-result")?.replaceChildren(note("ok", done.removal.runs ? `Removed ${several(done.removal.runs, "run", "runs")} (${several(done.removal.spans, "step", "steps")}). ` : "No runs were over the line. ", `The log went from ${fmt.bytes(done.disk_before)} to ${fmt.bytes(done.disk_after)}.`));
+    }) }, found.removal.runs ? `Remove ${several(found.removal.runs, "run", "runs")} for good` : "Rewrite the log anyway");
+    pruneOut.replaceChildren(note("warn", h("b", null, "Preview"), removalText(found.removal, "would be removed for good"), ` The log, ${fmt.bytes(found.disk_bytes)} now, is rewritten to hold only the runs that are left. This cannot be undone.`, h("div", { class: "actions" }, go)));
+  }) }, "Preview");
+  pruneOut.id = "prune-result";
+  return [
+    h("div", { id: "admin-disk" }, diskMeter(state)),
+    h("div", { class: "fields" },
+      field("Keep runs for", [ageValue, ageUnit], "Runs that started longer ago are dropped."),
+      field("Keep at most", [runs, h("span", { class: "unit" }, "runs")], source.max_runs === "saved" ? "Held in memory; the oldest go first." : "From --max-traces until saved here."),
+      field("Let the log grow to", [disk, h("span", { class: "unit" }, "MB")], source.max_disk_mb === "saved" ? "The oldest segments are deleted past this." : "From --max-disk-mb until saved here.")),
+    h("p", { class: "hint" }, `Runs over a limit leave memory at once. Disk space comes back a segment (${Math.round(state.retention.segment_bytes / 1048576)} MB) at a time: a segment is deleted once everything in it is older than the age limit, or when the log passes its size limit. To free the space now, prune.`),
+    h("div", { class: "actions" }, preview, save), out,
+    h("div", { class: "sub" }, h("h3", null, "Prune now"), h("p", { class: "hint" }, "Removes runs once, from memory and from the log, without changing the limits above."),
+      h("div", { class: "inline" }, modes, pruneValue, pruneUnit, runsWord, look), pruneOut),
+  ];
+}
+
+function adminDetectors(state, apply, flash) {
+  const d = state.detectors, draft = { ...d.limits }, inputs = new Map();
+  const out = h("div", { class: "result" }, flash && note("ok", flash));
+  const rows = d.list.map((detector) => {
+    const on = h("input", { type: "checkbox", class: "switch", role: "switch", checked: draft[detector.switch], "aria-label": `${detector.name} detector` });
+    const limit = detector.limit && numberBox(draft[detector.limit.field], { min: detector.limit.min, max: detector.limit.max, step: detector.limit.field === "cost_usd" ? "any" : 1, "aria-label": `${detector.name} limit` });
+    const row = h("div", { class: "setting" + (draft[detector.switch] ? "" : " off") }, on,
+      h("div", { class: "what" }, h("b", null, detector.name), h("span", null, detector.about)),
+      limit ? h("div", { class: "control" }, limit, h("span", { class: "unit" }, detector.limit.unit)) : h("div", { class: "control quiet" }, "no limit to set"));
+    on.addEventListener("change", () => row.classList.toggle("off", !on.checked));
+    inputs.set(detector.id, { on, limit, detector });
+    return row;
+  });
+  const read = () => {
+    const wanted = { ...draft };
+    for (const { on, limit, detector } of inputs.values()) {
+      wanted[detector.switch] = on.checked;
+      if (!limit) continue;
+      const value = Number(limit.value);
+      if (limit.value.trim() === "" || !Number.isFinite(value)) throw new Error(`${detector.name}: give a number.`);
+      if (detector.limit.field !== "cost_usd" && !Number.isInteger(value)) throw new Error(`${detector.name}: the limit must be a whole number of ${detector.limit.unit}.`);
+      wanted[detector.limit.field] = value;
+    }
+    return wanted;
+  };
+  const fill = (values) => { for (const { on, limit, detector } of inputs.values()) { on.checked = values[detector.switch]; on.dispatchEvent(new Event("change")); if (limit) limit.value = values[detector.limit.field]; } };
+  const preview = h("button", { class: "btn", type: "button", onclick: () => during(preview, out, async () => {
+    const found = await adminCall("POST", "detectors/preview", read());
+    const change = (now, then) => now === then ? h("span", { class: "quiet" }, "no change") : h("b", { class: then > now ? "rise" : "ebb" }, `${then > now ? "+" : "−"}${whole(Math.abs(then - now))}`);
+    const runLinks = (ids) => ids.map((id) => h("a", { class: "num", href: `#/traces/${id}` }, id.slice(0, 8)));
+    out.replaceChildren(h("div", { class: "preview" },
+      h("header", null, h("b", null, `What this would have flagged in the last ${found.hours} hours`), h("span", null, `${several(found.runs, "run", "runs")} held from that time, judged again with these settings. Nothing is saved yet.`)),
+      h("table", { class: "small" },
+        h("thead", null, h("tr", null, h("th", null, "Detector"), h("th", { class: "r" }, "Runs flagged now"), h("th", { class: "r" }, "With these settings"), h("th", { class: "r" }, "Change"))),
+        h("tbody", null, found.detectors.map((row) => h("tr", null, h("td", null, d.list.find((x) => x.id === row.id).name), h("td", { class: "r num" }, whole(row.now)), h("td", { class: "r num" }, whole(row.proposed)), h("td", { class: "r num" }, change(row.now, row.proposed)))),
+          h("tr", { class: "total" }, h("td", null, "Runs with a warning or worse"), h("td", { class: "r num" }, whole(found.flagged_now)), h("td", { class: "r num" }, whole(found.flagged_proposed)), h("td", { class: "r num" }, change(found.flagged_now, found.flagged_proposed))))),
+      found.newly_flagged.length > 0 && h("p", { class: "samples" }, "Would be flagged for the first time: ", runLinks(found.newly_flagged)),
+      found.no_longer_flagged.length > 0 && h("p", { class: "samples" }, "Would no longer be flagged: ", runLinks(found.no_longer_flagged))));
+  }) }, "Preview the last 24 hours");
+  const save = h("button", { class: "btn primary", type: "button", onclick: () => during(save, out, async () => apply(await adminCall("PUT", "detectors", read()), "detectors", "Saved. Every run held was judged again with these settings, and new runs will be too.")) }, "Save");
+  const defaults = h("button", { class: "btn", type: "button", onclick: () => { fill(d.defaults); out.replaceChildren(note("info", "The defaults are filled in above. Preview or save to apply them.")); } }, "Fill in the defaults");
+  return [h("div", { class: "settings" }, rows), h("div", { class: "actions" }, preview, save, defaults), out];
+}
+
+function adminPrices(state, apply, flash) {
+  const p = state.prices;
+  const rows = p.table.map((row) => ({ ...row }));
+  const out = h("div", { class: "result" }, flash && note("ok", flash));
+  const body = h("tbody");
+  const originWord = { "built-in": "built in", changed: "changed", added: "added", new: "new" };
+  const money = (row, name, label, placeholder) => { const box = numberBox(row[name], { min: 0, step: "any", placeholder, "aria-label": `${label} price` }); box.addEventListener("input", () => { row[name] = box.value; }); return box; };
+  const draw = (focus) => {
+    body.replaceChildren(...rows.map((row, index) => {
+      const prefix = h("input", { type: "text", class: "num", value: row.prefix, spellcheck: "false", placeholder: "model name or prefix", "aria-label": "Model prefix" });
+      prefix.addEventListener("input", () => { row.prefix = prefix.value; });
+      if (focus === index) queueMicrotask(() => prefix.value ? prefix.closest("tr").querySelector('input[type="number"]').focus() : prefix.focus());
+      return h("tr", null, h("td", null, prefix), h("td", { class: "r" }, money(row, "input", "Input")), h("td", { class: "r" }, money(row, "output", "Output")), h("td", { class: "r" }, money(row, "cache_read", "Cached input", "10% of input")),
+        h("td", null, h("span", { class: `tag ${row.origin === "built-in" ? "" : "s2"}` }, originWord[row.origin])),
+        h("td", { class: "r" }, h("button", { class: "linkish", type: "button", "aria-label": `Remove ${row.prefix || "this row"}`, onclick: () => { rows.splice(index, 1); draw(); } }, "Remove")));
+    }));
+  };
+  const add = (prefix = "") => { rows.push({ prefix, input: "", output: "", cache_read: null, origin: "new" }); draw(rows.length - 1); };
+  const read = () => rows.map((row) => {
+    const prefix = String(row.prefix).trim();
+    const amount = (value, what) => { const n = Number(value); if (String(value ?? "").trim() === "" || !Number.isFinite(n) || n < 0) throw new Error(`${prefix || "A row"}: give the ${what} price as a number, 0 or more.`); return n; };
+    if (!prefix) throw new Error("Every row needs a model name or prefix.");
+    const price = { prefix, input: amount(row.input, "input"), output: amount(row.output, "output") };
+    if (row.cache_read != null && String(row.cache_read).trim() !== "") price.cache_read = amount(row.cache_read, "cached input");
+    return price;
+  });
+  draw();
+  const save = h("button", { class: "btn primary", type: "button", onclick: () => during(save, out, async () => apply(await adminCall("PUT", "prices", { prices: read() }), "prices", "Saved. Every run held was priced again from this table.")) }, "Save prices");
+  const reset = twice("Reset to the built-in table", "Press again to reset", (button) => during(button, out, async () => apply(await adminCall("DELETE", "prices"), "prices", "Back to the built-in table. Every run held was priced again.")));
+  return [
+    h("p", { class: "hint" }, "US dollars per million tokens. A model is priced by the longest prefix its name starts with; a model no row matches is shown as unpriced, never guessed. ", p.custom ? "This table is saved as prices.json in the data folder." : "This is the built-in table."),
+    p.unpriced.length > 0 && note("warn", h("b", null, "Seen in traffic without a price"), h("div", { class: "unpriced" }, p.unpriced.map((m) => h("div", null, h("span", { class: "num" }, m.model), h("span", { class: "quiet" }, `${several(m.calls, "call", "calls")} · ${fmt.count(m.tokens_in)} tokens in · ${fmt.count(m.tokens_out)} out`), h("button", { class: "btn", type: "button", onclick: () => add(m.model) }, "Add a price"))))),
+    h("div", { class: "scroll" }, h("table", { class: "small prices" }, h("thead", null, h("tr", null, h("th", null, "Model name starts with"), h("th", { class: "r" }, "Input"), h("th", { class: "r" }, "Output"), h("th", { class: "r" }, "Cached input"), h("th", null, ""), h("th", null, ""))), body)),
+    h("div", { class: "actions" }, h("button", { class: "btn", type: "button", onclick: () => add() }, "Add a model"), save, p.custom && reset), out,
+  ];
+}
+
+function adminKeys(state, apply, flash) {
+  const ingest = state.ingest;
+  const out = h("div", { class: "result" }, flash);
+  const name = h("input", { type: "text", placeholder: "What will use this key, e.g. production exporter", maxlength: 60, "aria-label": "Name for the new key" });
+  const create = h("button", { class: "btn primary", type: "button", onclick: () => during(create, out, async () => {
+    if (!name.value.trim()) throw new Error("Give the key a name, so you can tell it from the others later.");
+    const made = await adminCall("POST", "keys", { name: name.value.trim() });
+    const secret = h("code", { class: "secret num", tabindex: 0 }, made.key);
+    const copy = h("button", { class: "btn", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(made.key); copy.textContent = "Copied"; } catch { getSelection().selectAllChildren(secret); copy.textContent = "Selected: copy it now"; } } }, "Copy");
+    apply(made.state, "keys", h("div", { class: "note ok keybox", role: "status" }, h("b", null, `Key for ${made.name}`), h("div", { class: "inline" }, secret, copy),
+      h("span", null, "This is the only time the key is shown. Vigil keeps a hash of it, not the key. Send it as "), h("code", null, "Authorization: Bearer <key>"), h("span", null, " or "), h("code", null, "x-vigil-key: <key>"), h("span", null, ".")));
+  }) }, "Create key");
+  name.addEventListener("keydown", (event) => { if (event.key === "Enter") create.click(); });
+  return [
+    ingest.open
+      ? note("warn", h("b", null, "Ingest is open"), "No ingest key exists, so anyone who can reach /v1/traces can send traces. Create a key and ingest will require one from then on.")
+      : note("info", h("b", null, "Ingest requires a key"), ingest.keys.length ? `Requests to /v1/traces must carry ${ingest.keys.length === 1 ? "the key" : `one of the ${ingest.keys.length} keys`} below` + (ingest.flag_key ? ", or the key given with --key." : ".") : "Requests to /v1/traces must carry the key given with --key. Keys created here work beside it."),
+    ingest.keys.length > 0 && h("div", { class: "scroll" }, h("table", { class: "small" }, h("thead", null, h("tr", null, h("th", null, "Name"), h("th", null, "Key"), h("th", null, "Created"), h("th", null, "Last used"), h("th", null, ""))),
+      h("tbody", null, ingest.keys.map((key) => h("tr", null, h("td", { style: "font-weight:550" }, key.name), h("td", { class: "num" }, `vgl_…${key.hint}`), h("td", { title: fmt.clock(key.created_ms, true) }, fmt.ago(key.created_ms)), h("td", null, key.last_used_ms ? fmt.ago(key.last_used_ms) : "not since start"),
+        h("td", { class: "r" }, twice("Revoke", "Press again to revoke", (button) => during(button, out, async () => apply(await adminCall("DELETE", `keys/${key.id}`), "keys", note("ok", `Revoked ${key.name}. Requests that carry it are refused from now on.`))), "linkish"))))))),
+    h("div", { class: "inline grow" }, name, create), out,
+  ];
+}
+
+function adminAudit(state) {
+  const words = { "detectors.update": "Detectors changed", "retention.update": "Retention changed", "retention.prune": "Pruned", "prices.update": "Prices changed", "prices.reset": "Prices reset", "key.create": "Ingest key created", "key.revoke": "Ingest key revoked" };
+  if (!state.audit.length) return [h("div", { class: "empty" }, h("b", null, "No changes yet"), "Every change made on this page is listed here, and kept in audit.jsonl in the data folder.")];
+  return [h("div", { class: "scroll" }, h("table", { class: "small audit" }, h("thead", null, h("tr", null, h("th", null, "When"), h("th", null, "Change"), h("th", null, "Detail"))),
+    h("tbody", null, state.audit.map((entry) => h("tr", null, h("td", { class: "num", title: new Date(entry.at_ms).toISOString() }, fmt.clock(entry.at_ms, true)), h("td", { style: "font-weight:550" }, words[entry.action] || entry.action), h("td", { class: "wrap" }, entry.detail))))))];
+}
+
+async function admin() {
+  clearInterval(adminUi.timer);
+  let state;
+  try { state = await adminCall("GET", "state"); } catch (error) {
+    if (error.status === 401) return [adminLock(error.message)];
+    if (error.status === 403) return [empty("The admin page cannot be used from this address", error.message)];
+    throw error;
+  }
+  const parts = {};
+  // Redraws the sections a change touched, with what the server now says. The others keep whatever is being typed in them.
+  const apply = (next, name, flash) => { state = next; for (const part of new Set(["status", "audit", name])) parts[part].draw(next, part === name ? flash : null); refreshMeta(); };
+  const section = (key, title, sub, build) => {
+    const body = h("div", { class: "body" });
+    const draw = (now, flash) => body.replaceChildren(...[build(now, apply, flash)].flat(Infinity).filter(Boolean));
+    parts[key] = { draw, body };
+    draw(state);
+    return h("section", { class: "card admin-card", "aria-label": title }, h("header", null, h("h2", null, title), h("small", null, sub)), body);
+  };
+  const nodes = [
+    section("status", "Status", "refreshed every few seconds", adminStatus),
+    section("retention", "Retention", "how long and how much is kept", adminRetention),
+    section("detectors", "Detectors", "what counts as a problem", adminDetectors),
+    section("prices", "Model prices", "what a model call costs", adminPrices),
+    section("keys", "Ingest keys", "who may send traces", adminKeys),
+    section("audit", "Audit trail", "the latest 50 changes", adminAudit),
+  ];
+  adminUi.timer = setInterval(async () => {
+    if (!parts.status.body.isConnected) return clearInterval(adminUi.timer);
+    if (document.hidden) return;
+    try { const now = await adminCall("GET", "state"); parts.status.draw(now); parts.audit.draw(now); document.getElementById("admin-disk")?.replaceChildren(...diskMeter(now)); } catch { /* the live indicator already says the server is away */ }
+  }, 5000);
+  return [h("div", { class: "stack admin" }, nodes)];
 }
 
 // ---------- shell ----------
-const pages = { overview: ["Overview", overview], traces: ["Runs", traces], issues: ["Issues", issues], models: ["Models", models] };
+const pages = { overview: ["Overview", overview], traces: ["Runs", traces], issues: ["Issues", issues], models: ["Models", models], admin: ["Admin", admin] };
 let drawing = 0;
 async function render(quiet) {
   const ticket = ++drawing;
@@ -471,6 +754,7 @@ async function render(quiet) {
   const detail = state.page === "traces" && state.arg && !state.arg.startsWith("issue=");
   const comparing = state.page === "compare" && state.arg;
   if (!detail && !comparing) document.getElementById("title").textContent = title;
+  document.body.dataset.page = pages[state.page] ? state.page : "overview";
   for (const link of document.querySelectorAll("#nav a")) link.classList.toggle("on", link.dataset.page === (comparing ? "traces" : state.page));
   try {
     const nodes = detail ? await traceDetail(state.arg) : comparing ? await comparison(state.arg) : await page();
@@ -533,7 +817,7 @@ addEventListener("hashchange", route);
 
 // Live updates: the server pushes a line for every run that changes; the page redraws at most every few seconds.
 const live = document.getElementById("live");
-const redraw = debounce(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && state.page !== "compare" && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
+const redraw = debounce(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && state.page !== "compare" && state.page !== "admin" && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
 function connect() {
   const source = new EventSource("/api/stream");
   source.onopen = () => { live.classList.add("on"); live.lastElementChild.textContent = "Live"; };
@@ -541,6 +825,6 @@ function connect() {
   source.onerror = () => { live.classList.remove("on"); live.lastElementChild.textContent = "Reconnecting"; };
 }
 connect();
-setInterval(() => { if (!document.hidden && state.page !== "traces" && state.page !== "compare") render(true); }, 30000);
+setInterval(() => { if (!document.hidden && state.page !== "traces" && state.page !== "compare" && state.page !== "admin") render(true); }, 30000);
 refreshMeta();
 route();
