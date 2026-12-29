@@ -1,6 +1,7 @@
 //! Vigil: observability for AI agents, in one binary.
 
 mod api;
+mod compare;
 mod demo;
 mod detect;
 mod engine;

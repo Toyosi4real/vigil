@@ -1,6 +1,7 @@
 //! The HTTP surface: OTLP ingest, the query API the dashboard reads, a live event stream, and the dashboard itself.
 
-use crate::engine::{now_ns, Engine, Issue};
+use crate::compare;
+use crate::engine::{now_ns, Engine, Issue, Trace};
 use crate::hist::Histogram;
 use crate::model::Summary;
 use crate::otlp;
@@ -36,6 +37,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/overview", get(overview))
         .route("/api/traces", get(traces))
         .route("/api/traces/{id}", get(trace))
+        .route("/api/compare/{id}", get(compare_runs))
         .route("/api/issues", get(issues))
         .route("/api/issues/resolve", post(resolve))
         .route("/api/meta", get(meta))
@@ -295,6 +297,112 @@ async fn trace(State(app): Shared, Path(id): Path<String>) -> Response {
     Json(json!({ "summary": summary_json(&trace.summary), "spans": spans, "findings": trace.findings })).into_response()
 }
 
+/// One side of a comparison: the run's summary and its steps.
+fn side(trace: &Trace, steps: &[compare::Step]) -> Value {
+    json!({ "summary": summary_json(&trace.summary), "steps": steps, "healthy": compare::is_healthy(trace) })
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// "Where did it go wrong?": lines a run up against the most comparable healthy run of the same agent, or against
+/// the run named in `with`, and reports the first step at which they part ways.
+async fn compare_runs(State(app): Shared, Path(id): Path<String>, Query(params): Params) -> Response {
+    let id = id.to_lowercase();
+    let picked = params.get("with").filter(|w| !w.is_empty()).map(|w| w.to_lowercase());
+    if picked.as_deref() == Some(id.as_str()) {
+        return problem(StatusCode::BAD_REQUEST, "a run cannot be compared with itself");
+    }
+    let inner = app.engine.inner.read().unwrap();
+    let Some(subject) = inner.traces.get(&id) else {
+        return problem(StatusCode::NOT_FOUND, "no trace with that id is in memory");
+    };
+    let mut notes: Vec<String> = Vec::new();
+    let mut a = compare::steps(&subject.spans, &subject.findings);
+    let chosen = if picked.is_some() { "picked" } else { "auto" };
+    let unrecorded = |which: &str, trace: &Trace| format!(
+        "{which} has no model call, tool call or retrieval recorded ({} held, none marked as one), so there are no steps to line up. Vigil tells them apart by gen_ai.operation.name on each span.",
+        plural(trace.spans.len(), "span is", "spans are"));
+    if a.is_empty() {
+        return Json(json!({ "status": "not_enough", "chosen": chosen, "message": unrecorded("This run", subject), "subject": side(subject, &a) })).into_response();
+    }
+    if a.len() > compare::MAX_STEPS {
+        notes.push(format!("This run has {} steps; only the first {} are compared.", a.len(), compare::MAX_STEPS));
+        a.truncate(compare::MAX_STEPS);
+    }
+
+    let mut selection = json!(null);
+    let mut alternatives: Vec<Value> = Vec::new();
+    let other = match &picked {
+        Some(other_id) => match inner.traces.get(other_id) {
+            Some(trace) => trace,
+            None => return problem(StatusCode::NOT_FOUND, "no trace with the id given in `with` is in memory"),
+        },
+        None => {
+            let choice = compare::baseline(&inner, subject, &a);
+            let Some(best) = choice.ranked.first() else {
+                let s = &subject.summary;
+                let message = if choice.peers == 0 {
+                    format!("No other run of {} doing the same job ({}) is held, so there is nothing to compare this one with.", s.service, s.name)
+                } else if choice.healthy == 0 {
+                    format!("{} of {} doing the same job, and none of them is healthy, so there is no good run to compare this one with. Any two runs can still be compared by id.", plural(choice.peers, "other run is held", "other runs are held"), s.service)
+                } else {
+                    format!("{} of {} held, but none has a model or tool call recorded, so there are no steps to line up.", plural(choice.healthy, "healthy run is", "healthy runs are"), s.service)
+                };
+                return Json(json!({ "status": "no_baseline", "chosen": chosen, "message": message, "subject": side(subject, &a), "selection": { "peers": choice.peers, "healthy": choice.healthy, "unusable": choice.unusable } })).into_response();
+            };
+            selection = json!({ "peers": choice.peers, "healthy": choice.healthy, "unusable": choice.unusable, "considered": choice.ranked.len(),
+                "shared_prefix": best.shared_prefix, "apart_ms": best.apart_ms, "earlier": best.start_ns <= subject.summary.start_ns });
+            alternatives = choice.ranked.iter().take(8).map(|c| { let mut v = serde_json::to_value(c).unwrap_or_default(); v["start_ms"] = json!(c.start_ns / 1_000_000); v }).collect();
+            &inner.traces[&best.trace_id]
+        }
+    };
+    let mut b = compare::steps(&other.spans, &other.findings);
+    if b.is_empty() {
+        return Json(json!({ "status": "not_enough", "chosen": chosen, "message": unrecorded("The run to compare with", other), "subject": side(subject, &a), "baseline": side(other, &b) })).into_response();
+    }
+    if b.len() > compare::MAX_STEPS {
+        notes.push(format!("The run compared with has {} steps; only the first {} are compared.", b.len(), compare::MAX_STEPS));
+        b.truncate(compare::MAX_STEPS);
+    }
+    let healthy = compare::is_healthy(other);
+    if picked.is_some() {
+        if other.summary.service != subject.summary.service {
+            notes.push(format!("These runs come from different agents ({} and {}), so expect them to differ throughout.", subject.summary.service, other.summary.service));
+        }
+        if !healthy {
+            notes.push("The run compared with has a problem of its own, so a difference is not necessarily where this run went wrong.".into());
+        }
+    }
+    if a.iter().chain(&b).any(|s| s.kind == crate::model::Kind::Tool && s.args.is_none()) {
+        notes.push("Some tool calls were recorded without their arguments, so a repeated call cannot be told from a new one there.".into());
+    }
+    if subject.summary.unpriced || other.summary.unpriced {
+        notes.push("At least one model here has no price in the table, so the cost difference leaves its calls out.".into());
+    }
+
+    let rows = compare::rows(&a, &b);
+    let name = if healthy { "the healthy run" } else { "the other run" };
+    let divergence = compare::divergence(&rows).map(|at| {
+        let (from_a, from_b) = compare::from_row(&rows, at);
+        json!({
+            "row": at, "kind": rows[at].kind, "why": rows[at].why, "headline": compare::explain(&rows[at], &a, &b, name),
+            "after": { "subject": compare::tail(&a, from_a.unwrap_or(a.len())), "baseline": compare::tail(&b, from_b.unwrap_or(b.len())) },
+        })
+    });
+    // Where the two spent the most different amount of time on the same step: the answer when nothing else differs.
+    let widest = rows.iter().enumerate()
+        .filter_map(|(at, row)| Some((at, a[row.a?].duration_us, b[row.b?].duration_us)))
+        .max_by_key(|(_, x, y)| x.abs_diff(*y))
+        .map(|(at, x, y)| json!({ "row": at, "subject_us": x, "baseline_us": y }));
+    Json(json!({
+        "status": "ok", "chosen": chosen, "subject": side(subject, &a), "baseline": side(other, &b), "rows": rows,
+        "same": rows.iter().filter(|r| r.kind == "same").count(), "divergence": divergence, "widest": widest,
+        "selection": selection, "alternatives": alternatives, "notes": notes,
+    })).into_response()
+}
+
 async fn issues(State(app): Shared, Query(params): Params) -> Json<Value> {
     let now = now_ns();
     let status = params.get("status").map(String::as_str).unwrap_or("open");
@@ -424,6 +532,87 @@ mod tests {
         // The tab is told the stream is over rather than left hanging.
         let rest = tokio::task::spawn_blocking(move || { let mut rest = Vec::new(); tab.read_to_end(&mut rest).map(|_| rest) }).await.unwrap();
         assert!(rest.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two runs of one agent, one of them with a tool that failed: asked over HTTP where the bad one went wrong.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_is_compared_with_a_healthy_one_over_http_and_says_so_when_it_cannot_be() {
+        use crate::engine::tests::span;
+        use crate::model::{Kind, Span};
+        let dir = std::env::temp_dir().join(format!("vigil-compare-{}-{}", std::process::id(), now_ns()));
+        let engine = Arc::new(Engine::open(crate::engine::Config { dir: dir.clone(), max_traces: 100, max_disk_bytes: 1 << 20, limits: Default::default() }).unwrap());
+        let run = |trace: &str, service: &str, at: u64, tools: &[&str], broken: bool| {
+            let mut spans = vec![Span { service: service.into(), name: "invoke_agent".into(), end_ns: at + 900_000_000, ..span(trace, "root", None, Kind::Agent, at) }];
+            for (i, name) in tools.iter().enumerate() {
+                let mut call = Span { tool: Some(name.to_string()), tool_args: Some(format!("{{\"order\":{i}}}")), ..span(trace, &format!("tool{i}"), Some("root"), Kind::Tool, at + 1_000 + i as u64 * 2_000_000) };
+                call.error = (broken && i == 1).then(|| "connection refused".to_string());
+                spans.push(call);
+            }
+            spans
+        };
+        let now = now_ns();
+        engine.ingest(run("bad", "support-agent", now - 5_000_000_000, &["lookup_order", "issue_refund", "send_email"], true)).unwrap();
+        engine.ingest(run("good", "support-agent", now - 9_000_000_000, &["lookup_order", "issue_refund", "send_email"], false)).unwrap();
+        engine.ingest(run("short", "support-agent", now - 7_000_000_000, &["lookup_order"], false)).unwrap();
+        engine.ingest(run("alone", "billing-agent", now - 6_000_000_000, &["get_invoice", "apply_credit"], true)).unwrap();
+        engine.ingest(vec![span("bare", "root", None, Kind::Agent, now - 4_000_000_000)]).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Arc::new(App { engine, key: None, demo: false, stop: tokio::sync::watch::channel(false).1 });
+        tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+        let get = |path: &str| {
+            let url = format!("{base}{path}");
+            async move {
+                tokio::task::spawn_blocking(move || match ureq::get(&url).call() {
+                    Ok(response) => (response.status(), serde_json::from_str::<Value>(&response.into_string().unwrap()).unwrap()),
+                    Err(ureq::Error::Status(code, response)) => (code, serde_json::from_str::<Value>(&response.into_string().unwrap()).unwrap()),
+                    Err(other) => panic!("{other}"),
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        // Left to choose, Vigil takes the healthy run that made the same calls over the nearer one that did not.
+        let (code, found) = get("/api/compare/bad").await;
+        assert_eq!((code, found["status"].as_str(), found["chosen"].as_str()), (200, Some("ok"), Some("auto")));
+        assert_eq!(found["baseline"]["summary"]["trace_id"], "good");
+        assert_eq!(found["baseline"]["healthy"], true);
+        assert_eq!((found["selection"]["healthy"].as_u64(), found["selection"]["shared_prefix"].as_u64()), (Some(2), Some(3)));
+        assert_eq!(found["selection"]["earlier"], true);
+        assert_eq!(found["alternatives"].as_array().unwrap().len(), 2);
+        let divergence = &found["divergence"];
+        assert_eq!((divergence["row"].as_u64(), divergence["kind"].as_str(), divergence["why"].as_str()), (Some(1), Some("differs"), Some("outcome")));
+        assert_eq!(divergence["headline"], "The call to issue_refund failed (connection refused) here. In the healthy run the same step succeeded.");
+        assert_eq!((divergence["after"]["subject"]["failed"].as_u64(), divergence["after"]["baseline"]["failed"].as_u64()), (Some(1), Some(0)));
+        let rows = found["rows"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r| r["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["same", "differs", "same"]);
+        let failed = &found["subject"]["steps"][rows[1]["a"].as_u64().unwrap() as usize];
+        assert_eq!((failed["name"].as_str(), failed["outcome"].as_str(), failed["args"].as_str()), (Some("issue_refund"), Some("failed"), Some("{\"order\":1}")));
+
+        // Any two runs can be compared by naming the second; a shorter one leaves the rest as extra steps.
+        let (code, picked) = get("/api/compare/bad?with=SHORT").await;
+        assert_eq!((code, picked["chosen"].as_str()), (200, Some("picked")));
+        assert_eq!(picked["rows"].as_array().unwrap().iter().map(|r| r["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["same", "extra", "extra"]);
+        let (_, crossed) = get("/api/compare/bad?with=alone").await;
+        assert!(crossed["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("different agents")));
+        assert!(crossed["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("problem of its own")));
+
+        // And it says so plainly when there is nothing to compare with, or nothing recorded to compare.
+        let (code, lonely) = get("/api/compare/alone").await;
+        assert_eq!((code, lonely["status"].as_str()), (200, Some("no_baseline")));
+        assert!(lonely["message"].as_str().unwrap().starts_with("No other run of billing-agent"));
+        assert!(lonely.get("rows").is_none());
+        let (_, bare) = get("/api/compare/bare").await;
+        assert_eq!(bare["status"], "not_enough");
+        assert!(bare["message"].as_str().unwrap().contains("1 span is held"));
+        let (_, against_bare) = get("/api/compare/bad?with=bare").await;
+        assert_eq!(against_bare["status"], "not_enough");
+        assert_eq!(get("/api/compare/bad?with=bad").await.0, 400);
+        assert_eq!(get("/api/compare/bad?with=nowhere").await.0, 404);
+        assert_eq!(get("/api/compare/nowhere").await.0, 404);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
