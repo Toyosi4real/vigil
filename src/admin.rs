@@ -11,11 +11,11 @@ use crate::keys::{same, sha256};
 use crate::pricing::{Price, Prices};
 use crate::settings::Retention;
 use axum::body::Bytes;
-use axum::extract::{Query, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -100,6 +100,8 @@ pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/api/admin/detectors", put(set_detectors))
         .route("/api/admin/detectors/preview", post(preview_detectors))
         .route("/api/admin/prices", put(set_prices).delete(reset_prices))
+        .route("/api/admin/keys", post(create_key))
+        .route("/api/admin/keys/{id}", delete(revoke_key))
         .route_layer(middleware::from_fn_with_state(app, guard))
 }
 
@@ -119,6 +121,7 @@ fn snapshot(app: &App) -> Value {
         let inner = engine.inner.read().unwrap();
         (inner.traces.len(), inner.spans, inner.order.first().map(|(start, _)| start / 1_000_000))
     };
+    let keys = engine.ingest_keys();
     let saved = engine.saved();
     let source = |saved: bool| if saved { "saved" } else { "command line" };
     let limits = engine.limits();
@@ -150,6 +153,10 @@ fn snapshot(app: &App) -> Value {
             })).collect::<Vec<_>>(),
         },
         "prices": { "custom": prices != Prices::builtin(), "table": table(&prices), "builtin": table(&Prices::builtin()), "unpriced": unpriced },
+        "ingest": {
+            "open": keys.is_empty() && app.key.is_none(), "flag_key": app.key.is_some(), "most": crate::settings::MOST_KEYS,
+            "keys": keys.iter().map(|(key, used)| json!({ "id": key.id, "name": key.name, "hint": key.hint, "created_ms": key.created_ms, "last_used_ms": used })).collect::<Vec<_>>(),
+        },
         "audit": engine.audit(50),
     })
 }
@@ -268,6 +275,41 @@ async fn reset_prices(State(app): State<Arc<App>>) -> Response {
 fn replace_prices(app: &App, prices: Prices) -> Response {
     match tokio::task::block_in_place(|| app.engine.set_prices(prices)) {
         Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app))).into_response(),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewKey {
+    name: String,
+}
+
+/// Makes an ingest key. The answer is the only place the key itself ever appears.
+async fn create_key(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let wanted: NewKey = match read(&headers, &body) {
+        Ok(wanted) => wanted,
+        Err(refusal) => return refusal,
+    };
+    let name = wanted.name.trim();
+    if let Err(error) = crate::settings::key_name(name) {
+        return problem(StatusCode::BAD_REQUEST, error);
+    }
+    match tokio::task::block_in_place(|| app.engine.create_key(name)) {
+        Ok((key, secret)) => (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "key": secret, "id": key.id, "name": key.name, "hint": key.hint, "state": tokio::task::block_in_place(|| snapshot(&app)) })),
+        ).into_response(),
+        Err(error) if error.contains("exist already") => problem(StatusCode::CONFLICT, error),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn revoke_key(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    match tokio::task::block_in_place(|| app.engine.revoke_key(&id)) {
+        Ok(true) => Json(tokio::task::block_in_place(|| snapshot(&app))).into_response(),
+        Ok(false) => problem(StatusCode::NOT_FOUND, "no ingest key with that id"),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
@@ -544,6 +586,96 @@ pub mod tests {
         assert_eq!((state["status"]["runs"].as_u64(), state["detectors"]["limits"]["loop_repeats"].as_u64(), state["detectors"]["limits"]["tool_errors_enabled"].as_bool()), (Some(1), Some(2), Some(false)));
         assert_eq!(state["retention"]["limits"]["max_age_hours"], 12);
         assert_eq!(state["audit"].as_array().unwrap().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An exporter's request: one small run, with whatever key header is given.
+    async fn export(base: &str, trace: &str, key: &[(&str, &str)]) -> u16 {
+        let body = json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [{ "traceId": trace, "spanId": "01", "name": "invoke_agent", "startTimeUnixNano": now_ns().to_string(), "endTimeUnixNano": (now_ns() + 1_000_000).to_string() }] }] }] });
+        call("POST", format!("{base}/v1/traces"), key, Some(body)).await.0
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ingest_asks_for_a_key_once_one_is_made_and_not_before() {
+        let (base, dir, engine) = serve("ingest", None, None).await;
+        let state = |base: String| async move { call("GET", format!("{base}/api/admin/state"), &[], None).await.1 };
+
+        // No keys: ingest is open, and the page is told so.
+        assert_eq!(state(base.clone()).await["ingest"], json!({ "open": true, "flag_key": false, "most": 100, "keys": [] }));
+        assert_eq!(export(&base, "aa01", &[]).await, 200);
+
+        for bad in [json!({}), json!({ "name": "" }), json!({ "name": "   " }), json!({ "name": "x".repeat(61) }), json!({ "name": "ok", "hash": "mine" })] {
+            assert_eq!(call("POST", format!("{base}/api/admin/keys"), &[], Some(bad)).await.0, 400);
+        }
+        let (status, made) = call("POST", format!("{base}/api/admin/keys"), &[], Some(json!({ "name": "production exporter" }))).await;
+        let key = made["key"].as_str().unwrap().to_string();
+        assert_eq!((status, key.starts_with("vgl_"), key.len()), (201, true, 52));
+        assert_eq!((made["name"].as_str(), made["hint"].as_str()), (Some("production exporter"), Some(&key[48..])));
+        assert_eq!(made["state"]["ingest"]["open"], false);
+
+        // From here on a request needs the key, in either header, exactly.
+        assert_eq!(export(&base, "aa02", &[]).await, 401);
+        assert_eq!(export(&base, "aa03", &[("authorization", "Bearer vgl_guess")]).await, 401);
+        assert_eq!(export(&base, "aa04", &[("x-vigil-key", &key[..51])]).await, 401);
+        assert_eq!(export(&base, "aa05", &[("authorization", &key)]).await, 401, "the key without the Bearer scheme");
+        assert_eq!(export(&base, "aa06", &[("authorization", &format!("Bearer {key}"))]).await, 200);
+        assert_eq!(export(&base, "aa07", &[("x-vigil-key", &key)]).await, 200);
+        let held = |base: String, id: &'static str| async move { call("GET", format!("{base}/api/traces/{id}"), &[], None).await.0 };
+        assert_eq!((held(base.clone(), "aa02").await, held(base.clone(), "aa04").await, held(base.clone(), "aa06").await, held(base.clone(), "aa07").await), (404, 404, 200, 200));
+
+        // The key appears nowhere afterwards: not in the state, not in the audit trail, not on disk.
+        let now = state(base.clone()).await;
+        let listed = &now["ingest"]["keys"][0];
+        assert_eq!((listed["name"].as_str(), listed["hint"].as_str(), listed["last_used_ms"].is_u64()), (Some("production exporter"), Some(&key[48..]), true));
+        assert!(listed.get("hash").is_none() && listed.get("key").is_none());
+        assert_eq!(now["status"]["intake"]["refused_total"], 4);
+        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        let trail = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(!now.to_string().contains(&key) && !saved.contains(&key) && !trail.contains(&key));
+        assert!(saved.contains(&crate::keys::hex(&sha256(key.as_bytes()))));
+
+        // A restart keeps the key working, and a second key works beside it.
+        engine.maintain();
+        let again = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }).unwrap());
+        let base = listen(again, None, None).await;
+        assert_eq!((export(&base, "bb01", &[]).await, export(&base, "bb02", &[("x-vigil-key", &key)]).await), (401, 200));
+        let (_, second) = call("POST", format!("{base}/api/admin/keys"), &[], Some(json!({ "name": "staging" }))).await;
+        let other = second["key"].as_str().unwrap().to_string();
+        assert_eq!(export(&base, "bb03", &[("x-vigil-key", &other)]).await, 200);
+
+        // Revoked, a key is refused at once; with the last one gone, ingest is open again.
+        let id = listed["id"].as_str().unwrap();
+        let (status, after) = call("DELETE", format!("{base}/api/admin/keys/{id}"), &[], None).await;
+        assert_eq!((status, after["ingest"]["keys"].as_array().unwrap().len(), after["ingest"]["open"].as_bool()), (200, 1, Some(false)));
+        assert_eq!(call("DELETE", format!("{base}/api/admin/keys/{id}"), &[], None).await.0, 404);
+        assert_eq!((export(&base, "bb04", &[("x-vigil-key", &key)]).await, export(&base, "bb05", &[("x-vigil-key", &other)]).await), (401, 200));
+        let id = second["id"].as_str().unwrap();
+        assert_eq!(call("DELETE", format!("{base}/api/admin/keys/{id}"), &[], None).await.1["ingest"]["open"], true);
+        assert_eq!(export(&base, "bb06", &[]).await, 200);
+        assert_eq!(state(base.clone()).await["audit"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect::<Vec<_>>(), ["key.revoke", "key.revoke", "key.create", "key.create"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_from_the_command_line_and_keys_from_the_page_are_both_accepted_and_only_the_admin_makes_keys() {
+        let (base, dir, _engine) = serve("both", Some("a-long-enough-secret"), Some("from-the-flag")).await;
+        let admin = [("authorization", "Bearer a-long-enough-secret")];
+        assert_eq!(call("POST", format!("{base}/api/admin/keys"), &[], Some(json!({ "name": "mine" }))).await.0, 401);
+        assert_eq!(call("POST", format!("{base}/api/admin/keys"), &[("authorization", "Bearer from-the-flag")], Some(json!({ "name": "mine" }))).await.0, 401, "an ingest key is not an admin key");
+        let (status, state) = call("GET", format!("{base}/api/admin/state"), &admin, None).await;
+        assert_eq!((status, state["ingest"]["open"].as_bool(), state["ingest"]["flag_key"].as_bool()), (200, Some(false), Some(true)));
+        let (status, made) = call("POST", format!("{base}/api/admin/keys"), &admin, Some(json!({ "name": "  mine  " }))).await;
+        assert_eq!((status, made["name"].as_str()), (201, Some("mine")));
+        let key = made["key"].as_str().unwrap().to_string();
+        assert_eq!(export(&base, "cc01", &[]).await, 401);
+        assert_eq!(export(&base, "cc02", &[("x-vigil-key", "from-the-flag")]).await, 200);
+        assert_eq!(export(&base, "cc03", &[("x-vigil-key", &key)]).await, 200);
+        assert_eq!(export(&base, "cc04", &[("x-vigil-key", "a-long-enough-secret")]).await, 401, "the admin key is not an ingest key");
+        let id = made["id"].as_str().unwrap();
+        assert_eq!(call("DELETE", format!("{base}/api/admin/keys/{id}"), &[], None).await.0, 401);
+        assert_eq!(export(&base, "cc05", &[("x-vigil-key", &key)]).await, 200);
+        assert_eq!(call("DELETE", format!("{base}/api/admin/keys/{id}"), &admin, None).await.0, 200);
+        assert_eq!((export(&base, "cc06", &[("x-vigil-key", &key)]).await, export(&base, "cc07", &[("x-vigil-key", "from-the-flag")]).await), (401, 200));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

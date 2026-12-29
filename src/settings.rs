@@ -32,6 +32,30 @@ impl Retention {
     }
 }
 
+/// A key the ingest endpoint accepts. The key itself is shown once, when it is made, and is not kept: what is stored
+/// is its SHA-256 digest and its last four characters, enough to tell keys apart on the Admin page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestKey {
+    pub id: String,
+    pub name: String,
+    /// SHA-256 of the key, as 64 hexadecimal characters.
+    pub hash: String,
+    pub hint: String,
+    pub created_ms: u64,
+}
+
+/// The most ingest keys one server keeps.
+pub const MOST_KEYS: usize = 100;
+
+/// A name someone can tell a key by: 1 to 60 characters, none of them control characters, with no space around it.
+pub fn key_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().count() > 60 || name != name.trim() || name.chars().any(char::is_control) {
+        return Err("a key needs a name of 1 to 60 characters".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -40,11 +64,14 @@ pub struct Settings {
     /// Absent until someone saves the detectors, so that the defaults of a newer version still reach an older folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detectors: Option<Limits>,
+    /// While this is empty, and no `--key` was given, ingest is open.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ingest_keys: Vec<IngestKey>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { format: FORMAT, retention: Retention::default(), detectors: None }
+        Self { format: FORMAT, retention: Retention::default(), detectors: None, ingest_keys: Vec::new() }
     }
 }
 
@@ -54,6 +81,18 @@ impl Settings {
             return Err(format!("it is settings format {}, and this Vigil reads format {FORMAT}", self.format));
         }
         self.retention.validate()?;
+        if self.ingest_keys.len() > MOST_KEYS {
+            return Err(format!("at most {MOST_KEYS} ingest keys are kept, and this holds {}", self.ingest_keys.len()));
+        }
+        for (index, key) in self.ingest_keys.iter().enumerate() {
+            key_name(&key.name)?;
+            if key.id.is_empty() || self.ingest_keys[..index].iter().any(|earlier| earlier.id == key.id) {
+                return Err(format!("ingest key \"{}\" has no id of its own", key.name));
+            }
+            if crate::keys::digest(&key.hash).is_none() {
+                return Err(format!("ingest key \"{}\" has no usable hash", key.name));
+            }
+        }
         self.detectors.as_ref().map(Limits::validate).unwrap_or(Ok(()))
     }
 
@@ -233,6 +272,30 @@ mod tests {
         let partial = Settings::load(&dir).unwrap();
         assert_eq!(partial.detectors, Some(Limits { slow_tool_ms: 5_000, ..Limits::default() }));
         assert_eq!((partial.format, partial.retention), (FORMAT, Retention::default()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ingest_keys_are_kept_as_hashes_and_a_damaged_entry_is_refused() {
+        let dir = scratch("keys");
+        let key = |id: &str, name: &str, hash: &str| IngestKey { id: id.into(), name: name.into(), hash: hash.into(), hint: "9f3c".into(), created_ms: 7 };
+        let hash = crate::keys::hex(&crate::keys::sha256(b"vgl_secret"));
+        let settings = Settings { ingest_keys: vec![key("k1", "production exporter", &hash)], ..Settings::default() };
+        settings.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).unwrap(), settings);
+        assert!(!std::fs::read_to_string(dir.join("settings.json")).unwrap().contains("vgl_secret"));
+        for bad in [
+            vec![key("k1", "a", &hash), key("k1", "b", &hash)],
+            vec![key("", "a", &hash)],
+            vec![key("k1", "", &hash)],
+            vec![key("k1", " padded ", &hash)],
+            vec![key("k1", "a", "not a hash")],
+            vec![key("k1", "a", &hash[..60])],
+            (0..=MOST_KEYS).map(|i| key(&format!("k{i}"), "a", &hash)).collect(),
+        ] {
+            assert!(Settings { ingest_keys: bad, ..Settings::default() }.save(&dir).is_err());
+        }
+        assert_eq!(Settings::load(&dir).unwrap(), settings);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

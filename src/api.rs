@@ -21,7 +21,7 @@ use tokio_stream::{Stream, StreamExt};
 
 pub struct App {
     pub engine: Arc<Engine>,
-    /// When set, ingest requests must carry it.
+    /// The key given with `--key`. Ingest accepts it beside the keys made on the Admin page.
     pub key: Option<String>,
     pub demo: bool,
     /// The digest of the admin key, when the server was started with one. Admin routes then require it.
@@ -77,12 +77,11 @@ pub fn span_of(text: Option<&String>) -> u64 {
 }
 
 async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some(key) = &app.key {
-        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-        let given = bearer.or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
-        if given != Some(key.as_str()) {
-            return problem(StatusCode::UNAUTHORIZED, "missing or wrong ingest key");
-        }
+    // A key is wanted once one exists: given with --key, or made on the Admin page. Until then ingest is open.
+    let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let given = bearer.or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
+    if !app.engine.admits(given, app.key.as_deref()) {
+        return problem(StatusCode::UNAUTHORIZED, "missing or wrong ingest key");
     }
     let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     if kind.contains("protobuf") {

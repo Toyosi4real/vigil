@@ -1,4 +1,4 @@
-//! Secrets: how a key is hashed, and how a key that was sent is compared with the one expected.
+//! Secrets: how a key is made and hashed, and how a key that was sent is compared with the one expected.
 //!
 //! A key is never compared as text. Both sides are hashed with SHA-256 and the digests are compared without stopping
 //! at the first difference, so neither the time taken nor the length of the right key tells a guesser anything.
@@ -61,12 +61,66 @@ pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(difference) == 0
 }
 
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reads a digest back from the 64 hexadecimal characters `hex` wrote.
+pub fn digest(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// What every ingest key Vigil makes starts with, so one found in a log or a config file can be recognised.
+pub const PREFIX: &str = "vgl_";
+
+/// A new ingest key: the prefix and 192 random bits as hexadecimal.
+pub fn generate() -> String {
+    format!("{PREFIX}{}", hex(&random()))
+}
+
+fn random() -> [u8; 24] {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    if std::fs::File::open("/dev/urandom").and_then(|mut source| source.read_exact(&mut bytes)).is_ok() {
+        return bytes;
+    }
+    // No such device on this system. The standard library seeds every `RandomState` from the operating system's
+    // random source, so hashing through fresh ones, with the clock mixed in, still gives a key that cannot be guessed.
+    use std::hash::{BuildHasher, Hasher};
+    let mut pool = Vec::new();
+    for round in 0..8u64 {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(round);
+        hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        pool.extend_from_slice(&hasher.finish().to_le_bytes());
+    }
+    bytes.copy_from_slice(&sha256(&pool)[..24]);
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    #[test]
+    fn a_new_key_is_long_unlike_the_last_one_and_its_digest_reads_back() {
+        let (first, second) = (generate(), generate());
+        assert!(first.starts_with(PREFIX) && first.len() == PREFIX.len() + 48, "{first}");
+        assert!(first[PREFIX.len()..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+        let stored = hex(&sha256(first.as_bytes()));
+        assert_eq!(digest(&stored), Some(sha256(first.as_bytes())));
+        assert!(!stored.contains(&first[PREFIX.len()..]), "what is stored does not contain the key");
+        for bad in ["", "abc", &stored[1..], &format!("{}zz", &stored[2..]), &"é".repeat(32)] {
+            assert_eq!(digest(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

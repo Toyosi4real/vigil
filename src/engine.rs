@@ -3,11 +3,13 @@
 use crate::detect::{detect, Finding, Limits, DETECTORS};
 use crate::model::{Call, Kind, Span, Summary};
 use crate::pricing::{Price, Prices};
-use crate::settings::{changes, write_atomically, Audit, Entry, Retention, Settings};
+use crate::keys::{digest, generate, hex, same, sha256};
+use crate::settings::{changes, key_name, write_atomically, Audit, Entry, IngestKey, Retention, Settings, MOST_KEYS};
 use crate::wal::{Replay, Wal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use tokio::sync::broadcast;
 
@@ -81,6 +83,8 @@ pub struct Tuning {
     pub max_disk_bytes: u64,
     /// Runs that started longer ago than this are dropped. `None` keeps them until another limit is reached.
     pub max_age_ns: Option<u64>,
+    /// The digest of every saved ingest key, with the key's id.
+    ingest: Vec<(String, [u8; 32])>,
 }
 
 impl Tuning {
@@ -91,6 +95,7 @@ impl Tuning {
             max_traces: settings.retention.max_runs.unwrap_or(config.max_traces),
             max_disk_bytes: settings.retention.max_disk_mb.map(|mb| mb.saturating_mul(1024 * 1024)).unwrap_or(config.max_disk_bytes),
             max_age_ns: settings.retention.max_age_hours.map(|hours| hours.saturating_mul(HOUR_NS)),
+            ingest: settings.ingest_keys.iter().filter_map(|key| Some((key.id.clone(), digest(&key.hash)?))).collect(),
         }
     }
 }
@@ -134,6 +139,8 @@ pub struct Intake {
     pub batches_last_minute: u64,
     pub spans_total: u64,
     pub batches_total: u64,
+    /// Ingest requests turned away for a missing or wrong key since the start.
+    pub refused_total: u64,
 }
 
 /// The runs a retention change or a prune would remove.
@@ -195,6 +202,9 @@ pub struct Engine {
     settings: Mutex<Settings>,
     audit: Mutex<Audit>,
     rate: Mutex<Rate>,
+    refused: AtomicU64,
+    /// When each saved ingest key last let a request in, in Unix milliseconds. Not kept across restarts.
+    used: Mutex<HashMap<String, u64>>,
     pub config: Config,
     pub events: broadcast::Sender<String>,
     pub replay: Replay,
@@ -348,7 +358,7 @@ impl Engine {
         let (events, _) = broadcast::channel(256);
         let engine = Self {
             inner: RwLock::new(inner), wal: Mutex::new(wal), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
-            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), config, events, replay, started: std::time::Instant::now(),
+            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), used: Mutex::new(HashMap::new()), config, events, replay, started: std::time::Instant::now(),
         };
         for batch in loaded {
             engine.apply(batch, false);
@@ -523,12 +533,83 @@ impl Engine {
     pub fn intake(&self) -> Intake {
         let rate = self.rate.lock().unwrap();
         let (spans_last_minute, batches_last_minute) = rate.last_minute(now_ns() / 1_000_000_000);
-        Intake { spans_last_minute, batches_last_minute, spans_total: rate.spans, batches_total: rate.batches }
+        Intake { spans_last_minute, batches_last_minute, spans_total: rate.spans, batches_total: rate.batches, refused_total: self.refused.load(Ordering::Relaxed) }
     }
 
     /// The settings as last saved from the Admin page.
     pub fn saved(&self) -> Settings {
         self.settings.lock().unwrap().clone()
+    }
+
+    /// Whether an ingest request may come in. With no saved key and no `--key`, ingest is open to anyone who can
+    /// reach it. Otherwise the request must carry a key that is one of them: `given` is hashed and compared with
+    /// every digest, all of them every time, so the time taken says nothing about which key was near.
+    pub fn admits(&self, given: Option<&str>, flag: Option<&str>) -> bool {
+        let tuning = self.tuning.read().unwrap();
+        if tuning.ingest.is_empty() && flag.is_none() {
+            return true;
+        }
+        let sent = sha256(given.unwrap_or("").as_bytes());
+        let mut matched = flag.is_some_and(|flag| same(&sent, &sha256(flag.as_bytes())));
+        let mut by = None;
+        for (id, expected) in &tuning.ingest {
+            if same(&sent, expected) {
+                matched = true;
+                by = Some(id.clone());
+            }
+        }
+        drop(tuning);
+        let matched = matched && given.is_some();
+        match by {
+            Some(id) if matched => { self.used.lock().unwrap().insert(id, now_ns() / 1_000_000); }
+            _ if !matched => { self.refused.fetch_add(1, Ordering::Relaxed); }
+            _ => {}
+        }
+        matched
+    }
+
+    /// The saved ingest keys, each with when it last let a request in since this server started.
+    pub fn ingest_keys(&self) -> Vec<(IngestKey, Option<u64>)> {
+        let keys = self.settings.lock().unwrap().ingest_keys.clone();
+        let used = self.used.lock().unwrap();
+        keys.into_iter().map(|key| { let last = used.get(&key.id).copied(); (key, last) }).collect()
+    }
+
+    /// Makes an ingest key and saves its digest. The key itself is returned this once and kept nowhere.
+    pub fn create_key(&self, name: &str) -> Result<(IngestKey, String), String> {
+        key_name(name)?;
+        let mut settings = self.settings.lock().unwrap();
+        if settings.ingest_keys.len() >= MOST_KEYS {
+            return Err(format!("{MOST_KEYS} ingest keys exist already; revoke one first"));
+        }
+        let secret = generate();
+        let hash = sha256(secret.as_bytes());
+        let key = IngestKey { id: hex(&hash[..6]), name: name.to_string(), hash: hex(&hash), hint: secret[secret.len() - 4..].to_string(), created_ms: now_ns() / 1_000_000 };
+        let mut next = settings.clone();
+        next.ingest_keys.push(key.clone());
+        next.save(&self.config.dir)?;
+        *settings = next;
+        self.tuning.write().unwrap().ingest.push((key.id.clone(), hash));
+        let first = settings.ingest_keys.len() == 1;
+        drop(settings);
+        self.record("key.create", format!("{} (ends in {}){}", key.name, key.hint, if first { "; ingest now requires a key" } else { "" }));
+        Ok((key, secret))
+    }
+
+    /// Revokes an ingest key: requests carrying it are refused from now on. `Ok(false)` when there is no such key.
+    pub fn revoke_key(&self, id: &str) -> Result<bool, String> {
+        let mut settings = self.settings.lock().unwrap();
+        let Some(key) = settings.ingest_keys.iter().find(|key| key.id == id).cloned() else { return Ok(false) };
+        let mut next = settings.clone();
+        next.ingest_keys.retain(|key| key.id != id);
+        next.save(&self.config.dir)?;
+        *settings = next;
+        self.tuning.write().unwrap().ingest.retain(|(known, _)| known != id);
+        self.used.lock().unwrap().remove(id);
+        let last = settings.ingest_keys.is_empty();
+        drop(settings);
+        self.record("key.revoke", format!("{} (ends in {}){}", key.name, key.hint, if last { "; no saved keys are left" } else { "" }));
+        Ok(true)
     }
 
     /// The most recent admin changes, newest first.
@@ -1096,5 +1177,50 @@ pub mod tests {
         rate.record(1_060, 1);
         assert_eq!(rate.last_minute(1_060), (5, 2));
         assert_eq!((rate.spans, rate.batches), (12, 4));
+    }
+
+    #[test]
+    fn ingest_is_open_until_a_key_exists_and_a_revoked_key_stops_working() {
+        let dir = scratch("keys");
+        let (first, second) = {
+            let engine = Engine::open(config(&dir)).unwrap();
+            assert!(engine.admits(None, None) && engine.admits(Some("anything"), None), "with no keys, ingest is open");
+            assert!(engine.create_key("").is_err() && engine.create_key(&"n".repeat(61)).is_err());
+            let (first, first_secret) = engine.create_key("production exporter").unwrap();
+            let (_, second_secret) = engine.create_key("staging").unwrap();
+            assert_ne!(first_secret, second_secret);
+            assert_eq!(first.hint, first_secret[first_secret.len() - 4..]);
+            let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+            assert!(saved.contains(&first.hash) && !saved.contains(&first_secret), "only the hash is saved");
+            assert!(!engine.audit(10).iter().any(|e| e.detail.contains(&first_secret) || e.detail.contains(&first.hash)));
+
+            assert!(engine.admits(Some(&first_secret), None) && engine.admits(Some(&second_secret), None));
+            assert!(!engine.admits(None, None) && !engine.admits(Some(""), None) && !engine.admits(Some("guess"), None));
+            assert!(!engine.admits(Some(&first_secret[..first_secret.len() - 1]), None));
+            assert!(!engine.admits(Some(&first.hash), None), "the stored hash is not a key");
+            assert_eq!(engine.intake().refused_total, 5);
+            let listed = engine.ingest_keys();
+            assert_eq!(listed.iter().map(|(key, used)| (key.name.as_str(), used.is_some())).collect::<Vec<_>>(), [("production exporter", true), ("staging", true)]);
+
+            assert_eq!(engine.revoke_key(&first.id), Ok(true));
+            assert_eq!(engine.revoke_key(&first.id), Ok(false));
+            assert!(!engine.admits(Some(&first_secret), None) && engine.admits(Some(&second_secret), None));
+            (first_secret, second_secret)
+        };
+        {
+            // Keys hold across a restart, and a key from the command line works beside them.
+            let engine = Engine::open(config(&dir)).unwrap();
+            assert!(!engine.admits(Some(&first), None) && engine.admits(Some(&second), None) && !engine.admits(None, None));
+            assert!(engine.admits(Some("from-the-flag"), Some("from-the-flag")) && engine.admits(Some(&second), Some("from-the-flag")));
+            assert!(!engine.admits(Some("from-the-fla"), Some("from-the-flag")));
+            let id = engine.ingest_keys()[0].0.id.clone();
+            assert_eq!(engine.revoke_key(&id), Ok(true));
+            assert!(engine.admits(None, None), "with the last key revoked, ingest is open again");
+            assert!(!engine.admits(None, Some("from-the-flag")), "unless the command line asked for a key");
+            assert_eq!(engine.audit(10).iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["key.revoke", "key.revoke", "key.create", "key.create"]);
+            assert!(engine.audit(1)[0].detail.ends_with("no saved keys are left"));
+        }
+        assert!(Engine::open(config(&dir)).unwrap().ingest_keys().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
