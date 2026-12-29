@@ -522,7 +522,7 @@ function adminStatus(state) {
       h("div", null, h("label", null, "Ingest, last minute"), h("span", null, `${fmt.count(intake.spans_last_minute)} steps`), h("small", null, `${several(intake.batches_last_minute, "batch", "batches")} · ${fmt.count(intake.spans_total)} steps since start`)),
       h("div", null, h("label", null, "Storage"), h("span", null, fmt.bytes(st.disk_bytes)), h("small", null, `${several(st.segments, "log segment", "log segments")}`)),
       h("div", null, h("label", null, "Held in memory"), h("span", null, `${fmt.count(st.runs)} runs`), h("small", null, `${fmt.count(st.spans)} steps`)),
-      h("div", null, h("label", null, "Formats"), h("span", null, `settings ${st.settings_format} · log ${st.log_format}`), h("small", null, "what this version reads and writes"))),
+      h("div", null, h("label", null, "Formats"), h("span", null, `v${st.settings_format} · v${st.log_format}`), h("small", null, "settings file · log file"))),
     h("dl", { class: "plain" },
       h("dt", null, "Data folder"), h("dd", { class: "num", title: st.data_dir }, st.data_dir),
       h("dt", null, "Loaded at start"), h("dd", null, `${several(st.recovered.spans, "step", "steps")} read back from the log` + (st.recovered.torn_bytes ? `, ${whole(st.recovered.torn_bytes)} bytes of an unfinished write dropped` : "") + (st.recovered.damaged_segments ? `, ${several(st.recovered.damaged_segments, "damaged segment", "damaged segments")} partly skipped` : "")),
