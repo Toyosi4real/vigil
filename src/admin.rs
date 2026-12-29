@@ -1,0 +1,549 @@
+//! The admin API behind the Admin page: retention, detectors, the price table, status and the audit trail.
+//!
+//! Who may call it. With `VIGIL_ADMIN_KEY` set, every admin request must carry that key. Without it the server only
+//! starts on a loopback address, and the admin API answers only requests that were addressed to this machine by a
+//! loopback name and did not come from another site's page.
+
+use crate::api::{problem, App};
+use crate::detect::{Limits, DETECTORS};
+use crate::engine::{now_ns, Prune};
+use crate::keys::{same, sha256};
+use crate::pricing::{Price, Prices};
+use crate::settings::Retention;
+use axum::body::Bytes;
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The environment variable that holds the admin key, and the shortest key accepted.
+pub const KEY_VARIABLE: &str = "VIGIL_ADMIN_KEY";
+pub const KEY_LENGTH: usize = 16;
+
+/// Whether `host`, with any port already removed, names this machine only.
+pub fn is_loopback(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Decides, at start, how the admin API is protected. Returns the digest of the admin key when there is one, and an
+/// error when the key is too short to be worth having or when the server would be reachable from the network without one.
+pub fn access(host: &str, key: Option<&str>) -> Result<Option<[u8; 32]>, String> {
+    match key.filter(|key| !key.is_empty()) {
+        Some(key) if key.chars().count() < KEY_LENGTH => Err(format!("{KEY_VARIABLE} must be at least {KEY_LENGTH} characters long; it is {}", key.chars().count())),
+        Some(key) => Ok(Some(sha256(key.as_bytes()))),
+        None if is_loopback(host) => Ok(None),
+        None => Err(format!(
+            "refusing to listen on {host}: the admin API would be open to the network. Set {KEY_VARIABLE} to a secret of at least {KEY_LENGTH} characters, or bind a loopback address such as 127.0.0.1"
+        )),
+    }
+}
+
+/// The host part of a `Host` header or of an origin's authority: `127.0.0.1:4319` gives `127.0.0.1`, `[::1]:4319` gives `[::1]`.
+fn host_of(authority: &str) -> &str {
+    if let Some(end) = authority.find(']') {
+        return &authority[..=end];
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+fn text<'a>(headers: &'a HeaderMap, name: impl header::AsHeaderName) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// Lets a request through to an admin route, or says why not.
+pub fn allowed(admin: Option<&[u8; 32]>, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    if let Some(expected) = admin {
+        let given = text(headers, header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer ")).or_else(|| text(headers, "x-vigil-admin-key"));
+        return match given {
+            Some(given) if same(&sha256(given.as_bytes()), expected) => Ok(()),
+            Some(_) => Err((StatusCode::UNAUTHORIZED, "wrong admin key")),
+            None => Err((StatusCode::UNAUTHORIZED, "this server needs its admin key: send it as Authorization: Bearer <key>")),
+        };
+    }
+    // No key, so the server is on a loopback address. A request that names some other host got here through a proxy
+    // or a DNS name pointed at this machine, and one with another site's origin was sent by that site's page.
+    let host = text(headers, header::HOST).unwrap_or("");
+    if !is_loopback(host_of(host)) {
+        return Err((StatusCode::FORBIDDEN, "without VIGIL_ADMIN_KEY the admin API only answers requests addressed to localhost"));
+    }
+    match text(headers, header::ORIGIN) {
+        Some(origin) if origin.split_once("://").map(|(_, authority)| authority) != Some(host) => Err((StatusCode::FORBIDDEN, "admin requests from another site are refused")),
+        _ => Ok(()),
+    }
+}
+
+async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    match allowed(app.admin.as_ref(), request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err((status, message)) => (status, Json(json!({ "error": message, "admin_key": app.admin.is_some() }))).into_response(),
+    }
+}
+
+pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
+    Router::new()
+        .route("/api/admin/state", get(state))
+        .route("/api/admin/audit", get(audit))
+        .route("/api/admin/retention", put(set_retention))
+        .route("/api/admin/retention/preview", post(preview_retention))
+        .route("/api/admin/prune", post(prune))
+        .route("/api/admin/prune/preview", post(preview_prune))
+        .route("/api/admin/detectors", put(set_detectors))
+        .route("/api/admin/detectors/preview", post(preview_detectors))
+        .route("/api/admin/prices", put(set_prices).delete(reset_prices))
+        .route_layer(middleware::from_fn_with_state(app, guard))
+}
+
+/// Reads a JSON body into what the endpoint takes. Anything else is refused with a message, not half applied.
+fn read<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T, Response> {
+    if !text(headers, header::CONTENT_TYPE).is_some_and(|kind| kind.starts_with("application/json")) {
+        return Err(problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send the body as application/json"));
+    }
+    serde_json::from_slice(body).map_err(|error| problem(StatusCode::BAD_REQUEST, format!("the body is not what this endpoint takes: {error}")))
+}
+
+/// Everything the Admin page shows, in one answer.
+fn snapshot(app: &App) -> Value {
+    let engine = &app.engine;
+    let (segments, disk_bytes) = engine.disk();
+    let (runs, spans, oldest_ms) = {
+        let inner = engine.inner.read().unwrap();
+        (inner.traces.len(), inner.spans, inner.order.first().map(|(start, _)| start / 1_000_000))
+    };
+    let saved = engine.saved();
+    let source = |saved: bool| if saved { "saved" } else { "command line" };
+    let limits = engine.limits();
+    let prices = engine.prices();
+    let unpriced: Vec<Value> = engine.unpriced().into_iter().map(|(model, (calls, tokens_in, tokens_out))| json!({ "model": model, "calls": calls, "tokens_in": tokens_in, "tokens_out": tokens_out })).collect();
+    let table = |prices: &Prices| prices.table().iter().map(|price| {
+        let mut row = serde_json::to_value(price).unwrap_or_default();
+        row["origin"] = json!(Prices::origin(price));
+        row
+    }).collect::<Vec<_>>();
+    json!({
+        "access": { "admin_key": app.admin.is_some(), "key_variable": KEY_VARIABLE },
+        "status": {
+            "version": env!("CARGO_PKG_VERSION"), "uptime_s": engine.started.elapsed().as_secs(), "now_ms": now_ns() / 1_000_000, "demo": app.demo,
+            "intake": engine.intake(), "runs": runs, "spans": spans, "segments": segments, "disk_bytes": disk_bytes,
+            "data_dir": std::fs::canonicalize(&engine.config.dir).unwrap_or_else(|_| engine.config.dir.clone()).display().to_string(),
+            "settings_format": crate::settings::FORMAT, "log_format": crate::wal::FORMAT,
+            "recovered": { "spans": engine.replay.spans, "torn_bytes": engine.replay.torn_bytes, "damaged_segments": engine.replay.damaged_segments },
+        },
+        "retention": {
+            "limits": engine.retention(), "oldest_run_ms": oldest_ms, "runs": runs, "disk_bytes": disk_bytes, "segments": segments, "segment_bytes": crate::wal::SEGMENT_BYTES,
+            "source": { "max_runs": source(saved.retention.max_runs.is_some()), "max_disk_mb": source(saved.retention.max_disk_mb.is_some()) },
+        },
+        "detectors": {
+            "limits": limits, "defaults": Limits::default(), "saved": saved.detectors.is_some(),
+            "list": DETECTORS.iter().map(|d| json!({
+                "id": d.id, "name": d.name, "about": d.about, "kinds": d.kinds, "switch": format!("{}_enabled", d.id),
+                "limit": d.limit.map(|(field, unit, low, high)| json!({ "field": field, "unit": unit, "min": low, "max": high })),
+            })).collect::<Vec<_>>(),
+        },
+        "prices": { "custom": prices != Prices::builtin(), "table": table(&prices), "builtin": table(&Prices::builtin()), "unpriced": unpriced },
+        "audit": engine.audit(50),
+    })
+}
+
+async fn state(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(tokio::task::block_in_place(|| snapshot(&app)))
+}
+
+async fn audit(State(app): State<Arc<App>>, Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+    let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).clamp(1, 1_000);
+    Json(json!({ "audit": app.engine.audit(limit) }))
+}
+
+fn removal_json(removal: crate::engine::Removal, segments: usize, bytes: u64) -> Value {
+    json!({ "removal": removal, "segments_removed": segments, "bytes_removed": bytes })
+}
+
+async fn preview_retention(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let retention: Retention = match read(&headers, &body) {
+        Ok(retention) => retention,
+        Err(refusal) => return refusal,
+    };
+    match tokio::task::block_in_place(|| app.engine.preview_retention(&retention)) {
+        Ok((removal, segments, bytes)) => Json(removal_json(removal, segments, bytes)).into_response(),
+        Err(error) => problem(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn set_retention(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let retention: Retention = match read(&headers, &body) {
+        Ok(retention) => retention,
+        Err(refusal) => return refusal,
+    };
+    if let Err(error) = retention.validate() {
+        return problem(StatusCode::BAD_REQUEST, error);
+    }
+    match tokio::task::block_in_place(|| app.engine.set_retention(&retention)) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(&app))).into_response(),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn preview_prune(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let prune: Prune = match read(&headers, &body) {
+        Ok(prune) => prune,
+        Err(refusal) => return refusal,
+    };
+    match app.engine.preview_prune(&prune) {
+        Ok(removal) => Json(json!({ "removal": removal, "disk_bytes": app.engine.disk().1 })).into_response(),
+        Err(error) => problem(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn prune(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let prune: Prune = match read(&headers, &body) {
+        Ok(prune) => prune,
+        Err(refusal) => return refusal,
+    };
+    if let Err(error) = app.engine.preview_prune(&prune) {
+        return problem(StatusCode::BAD_REQUEST, error);
+    }
+    match tokio::task::block_in_place(|| app.engine.prune(&prune)) {
+        Ok((removal, before, after)) => Json(json!({ "removal": removal, "disk_before": before, "disk_after": after, "state": tokio::task::block_in_place(|| snapshot(&app)) })).into_response(),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn preview_detectors(State(app): State<Arc<App>>, Query(params): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
+    let limits: Limits = match read(&headers, &body) {
+        Ok(limits) => limits,
+        Err(refusal) => return refusal,
+    };
+    let hours = params.get("hours").and_then(|v| v.parse().ok()).unwrap_or(24u64).clamp(1, 720);
+    match tokio::task::block_in_place(|| app.engine.preview_detectors(&limits, hours)) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(error) => problem(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn set_detectors(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let limits: Limits = match read(&headers, &body) {
+        Ok(limits) => limits,
+        Err(refusal) => return refusal,
+    };
+    if let Err(error) = limits.validate() {
+        return problem(StatusCode::BAD_REQUEST, error);
+    }
+    match tokio::task::block_in_place(|| app.engine.set_detectors(limits)) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(&app))).into_response(),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PriceTable {
+    prices: Vec<Price>,
+}
+
+async fn set_prices(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let table: PriceTable = match read(&headers, &body) {
+        Ok(table) => table,
+        Err(refusal) => return refusal,
+    };
+    let prices = match Prices::from_table(table.prices) {
+        Ok(prices) => prices,
+        Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+    };
+    replace_prices(&app, prices)
+}
+
+async fn reset_prices(State(app): State<Arc<App>>) -> Response {
+    replace_prices(&app, Prices::builtin())
+}
+
+fn replace_prices(app: &App, prices: Prices) -> Response {
+    match tokio::task::block_in_place(|| app.engine.set_prices(prices)) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app))).into_response(),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::engine::tests::span;
+    use crate::engine::{Config, Engine};
+    use crate::model::{Kind, Span};
+
+    /// Starts the real server on a free port over a fresh data folder. Returns its address and the folder.
+    pub async fn serve(label: &str, admin: Option<&str>, key: Option<&str>) -> (String, std::path::PathBuf, Arc<Engine>) {
+        let dir = std::env::temp_dir().join(format!("vigil-admin-{label}-{}-{}", std::process::id(), now_ns()));
+        let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }).unwrap());
+        (listen(engine.clone(), admin, key).await, dir, engine)
+    }
+
+    pub async fn listen(engine: Arc<Engine>, admin: Option<&str>, key: Option<&str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Arc::new(App { engine, key: key.map(str::to_string), demo: false, admin: admin.map(|k| sha256(k.as_bytes())), stop: tokio::sync::watch::channel(false).1 });
+        tokio::spawn(async move { axum::serve(listener, crate::api::router(app)).await.unwrap() });
+        base
+    }
+
+    /// One request, the way a browser or a script would make it: the status and the JSON that came back.
+    pub async fn call(method: &str, url: String, headers: &[(&str, &str)], body: Option<Value>) -> (u16, Value) {
+        let (method, headers) = (method.to_string(), headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>());
+        tokio::task::spawn_blocking(move || {
+            let mut request = ureq::request(&method, &url);
+            for (name, value) in &headers {
+                request = request.set(name, value);
+            }
+            let result = match body {
+                Some(body) => request.set("content-type", "application/json").send_string(&body.to_string()),
+                None => request.call(),
+            };
+            let response = match result {
+                Ok(response) => response,
+                Err(ureq::Error::Status(_, response)) => response,
+                Err(other) => panic!("{other}"),
+            };
+            let status = response.status();
+            (status, serde_json::from_str(&response.into_string().unwrap()).unwrap_or(Value::Null))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn a_network_address_needs_an_admin_key_and_a_short_key_is_refused_anywhere() {
+        for host in ["127.0.0.1", "localhost", "::1", "127.0.0.2"] {
+            assert_eq!(access(host, None), Ok(None), "{host}");
+            assert_eq!(access(host, Some("")), Ok(None), "an empty variable is the same as none");
+        }
+        for host in ["0.0.0.0", "::", "192.168.1.20", "vigil.internal"] {
+            let error = access(host, None).unwrap_err();
+            assert!(error.contains(host) && error.contains(KEY_VARIABLE), "{error}");
+            assert_eq!(access(host, Some("a-long-enough-secret")), Ok(Some(sha256(b"a-long-enough-secret"))));
+        }
+        assert!(access("127.0.0.1", Some("fifteen-chars-x")).unwrap_err().contains("at least 16"));
+        assert!(access("0.0.0.0", Some("short")).is_err());
+        assert!(access("127.0.0.1", Some("sixteen-chars-xy")).unwrap().is_some());
+    }
+
+    #[test]
+    fn without_a_key_only_requests_addressed_to_this_machine_from_its_own_page_get_in() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(header::HeaderName::from_bytes(name.as_bytes()).unwrap(), value.parse().unwrap());
+            }
+            headers
+        };
+        for host in ["127.0.0.1:4319", "localhost:4319", "[::1]:4319", "localhost", "vigil.localhost:80"] {
+            assert!(allowed(None, &with(&[("host", host)])).is_ok(), "{host}");
+        }
+        // A name that merely resolves to this machine, as in a DNS rebinding attack, and a request with no host at all.
+        for host in ["evil.example:4319", "192.168.1.20:4319", "localhost.evil.example", ""] {
+            assert_eq!(allowed(None, &with(&[("host", host)])).unwrap_err().0, StatusCode::FORBIDDEN, "{host}");
+        }
+        assert!(allowed(None, &with(&[("host", "127.0.0.1:4319"), ("origin", "http://127.0.0.1:4319")])).is_ok());
+        for origin in ["https://evil.example", "http://127.0.0.1:9000", "http://localhost:4319", "null"] {
+            assert_eq!(allowed(None, &with(&[("host", "127.0.0.1:4319"), ("origin", origin)])).unwrap_err().0, StatusCode::FORBIDDEN, "{origin}");
+        }
+        // With a key, the key is what counts, wherever the request was addressed.
+        let key = sha256(b"a-long-enough-secret");
+        assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("authorization", "Bearer a-long-enough-secret")])).is_ok());
+        assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("x-vigil-admin-key", "a-long-enough-secret")])).is_ok());
+        for pairs in [&[("host", "127.0.0.1:4319")][..], &[("host", "127.0.0.1"), ("authorization", "Bearer a-long-enough-secre")], &[("host", "127.0.0.1"), ("authorization", "a-long-enough-secret")]] {
+            assert_eq!(allowed(Some(&key), &with(pairs)).unwrap_err().0, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_routes_want_the_admin_key_when_there_is_one_and_the_rest_stay_as_they_were() {
+        let (base, dir, _engine) = serve("locked", Some("a-long-enough-secret"), None).await;
+        let limits = serde_json::to_value(Limits { loop_repeats: 4, ..Limits::default() }).unwrap();
+        let (status, refused) = call("GET", format!("{base}/api/admin/state"), &[], None).await;
+        assert_eq!((status, refused["admin_key"].as_bool()), (401, Some(true)));
+        assert!(refused["error"].as_str().unwrap().contains("admin key"));
+        assert_eq!(call("GET", format!("{base}/api/admin/state"), &[("authorization", "Bearer a-long-enough-secreT")], None).await.0, 401);
+        assert_eq!(call("PUT", format!("{base}/api/admin/detectors"), &[], Some(limits.clone())).await.0, 401);
+        assert_eq!(call("DELETE", format!("{base}/api/admin/prices"), &[("x-vigil-admin-key", "guess")], None).await.0, 401);
+        assert_eq!(call("POST", format!("{base}/api/admin/prune"), &[], Some(json!({ "keep_newest": 1 }))).await.0, 401);
+        assert_eq!(call("GET", format!("{base}/api/meta"), &[], None).await.1["limits"]["loop_repeats"], 3, "nothing got through");
+
+        let (status, state) = call("GET", format!("{base}/api/admin/state"), &[("authorization", "Bearer a-long-enough-secret")], None).await;
+        assert_eq!((status, state["access"]["admin_key"].as_bool()), (200, Some(true)));
+        assert_eq!(call("PUT", format!("{base}/api/admin/detectors"), &[("x-vigil-admin-key", "a-long-enough-secret")], Some(limits)).await.0, 200);
+        // The dashboard's own API has no sign-in, as before.
+        let (status, meta) = call("GET", format!("{base}/api/meta"), &[], None).await;
+        assert_eq!((status, meta["limits"]["loop_repeats"].as_u64()), (200, Some(4)));
+        assert_eq!(call("GET", format!("{base}/api/overview"), &[], None).await.0, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_addressed_to_another_name_is_refused_over_http_when_there_is_no_key() {
+        use std::io::{Read, Write};
+        let (base, dir, _engine) = serve("rebind", None, None).await;
+        let address = base.trim_start_matches("http://").to_string();
+        let status = |host: &'static str, origin: Option<&'static str>| {
+            let address = address.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut socket = std::net::TcpStream::connect(&address).unwrap();
+                    let origin = origin.map(|o| format!("origin: {o}\r\n")).unwrap_or_default();
+                    socket.write_all(format!("GET /api/admin/state HTTP/1.1\r\nhost: {host}\r\n{origin}connection: close\r\n\r\n").as_bytes()).unwrap();
+                    let mut reply = String::new();
+                    socket.read_to_string(&mut reply).unwrap();
+                    reply[9..12].to_string()
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(status("localhost:4319", None).await, "200");
+        assert_eq!(status("evil.example", None).await, "403");
+        assert_eq!(status("localhost:4319", Some("https://evil.example")).await, "403");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_admin_api_previews_saves_and_reports_every_setting_over_http() {
+        let (base, dir, engine) = serve("api", None, None).await;
+        let now = now_ns();
+        // Four runs of one agent over the last day and a half. Each calls a model the built-in table has no price for
+        // and repeats one search twice; the newest also has a tool that fails.
+        for (id, hours_ago) in [("h30", 30u64), ("h20", 20), ("h10", 10), ("h1", 1)] {
+            let at = now - hours_ago * 3_600_000_000_000;
+            let tool = |n: u64| Span { tool: Some("search".into()), tool_args: Some("{\"q\":\"refund\"}".into()), ..span(id, &format!("tool{n}"), Some("root"), Kind::Tool, at + n * 1_000) };
+            let chat = Span { model: Some("local-llama-3".into()), input_tokens: 100_000, output_tokens: 50_000, finish: Some("stop".into()), ..span(id, "chat", Some("root"), Kind::Llm, at + 500) };
+            let mut spans = vec![span(id, "root", None, Kind::Agent, at), chat, tool(1), tool(2)];
+            if id == "h1" {
+                spans.push(Span { tool: Some("lookup".into()), error: Some("not found".into()), ..span(id, "lookup", Some("root"), Kind::Tool, at + 9_000) });
+            }
+            engine.ingest(spans).unwrap();
+        }
+        let get = |path: &str| call("GET", format!("{base}{path}"), &[], None);
+        let send = |method: &'static str, path: &str, body: Value| call(method, format!("{base}{path}"), &[], Some(body));
+
+        let (status, state) = get("/api/admin/state").await;
+        assert_eq!(status, 200);
+        assert_eq!((state["access"]["admin_key"].as_bool(), state["status"]["version"].as_str()), (Some(false), Some(env!("CARGO_PKG_VERSION"))));
+        assert_eq!((state["status"]["runs"].as_u64(), state["status"]["spans"].as_u64()), (Some(4), Some(17)));
+        assert_eq!((state["status"]["intake"]["spans_last_minute"].as_u64(), state["status"]["intake"]["batches_total"].as_u64()), (Some(17), Some(4)));
+        assert_eq!((state["status"]["settings_format"].as_u64(), state["status"]["log_format"].as_u64()), (Some(1), Some(1)));
+        assert!(state["status"]["disk_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(state["retention"]["limits"], json!({ "max_age_hours": null, "max_runs": 1000, "max_disk_mb": 1024 }));
+        assert_eq!(state["retention"]["source"]["max_runs"], "command line");
+        assert_eq!((state["detectors"]["limits"]["loop_repeats"].as_u64(), state["detectors"]["saved"].as_bool(), state["detectors"]["list"].as_array().unwrap().len()), (Some(3), Some(false), 9));
+        assert_eq!((state["prices"]["custom"].as_bool(), state["prices"]["table"].as_array().unwrap().len()), (Some(false), 10));
+        assert_eq!(state["prices"]["unpriced"], json!([{ "model": "local-llama-3", "calls": 4, "tokens_in": 400_000, "tokens_out": 200_000 }]));
+        assert_eq!(state["audit"], json!([]));
+
+        // Detectors: refused when out of range or misspelt, previewed without effect, then saved and applied.
+        let mut limits = state["detectors"]["limits"].clone();
+        limits["loop_repeats"] = json!(1);
+        let (status, refused) = send("PUT", "/api/admin/detectors", limits.clone()).await;
+        assert_eq!(status, 400);
+        assert!(refused["error"].as_str().unwrap().starts_with("loop_repeats must be between 2 and 1000"));
+        assert_eq!(send("POST", "/api/admin/detectors/preview", limits.clone()).await.0, 400);
+        assert_eq!(send("PUT", "/api/admin/detectors", json!({ "loop_repeat": 2 })).await.0, 400, "a field Vigil does not know is not ignored");
+        assert_eq!(send("PUT", "/api/admin/detectors", json!({ "loop_repeats": "two" })).await.0, 400);
+        limits["loop_repeats"] = json!(2);
+        limits["tool_errors_enabled"] = json!(false);
+        let (status, preview) = send("POST", "/api/admin/detectors/preview", limits.clone()).await;
+        assert_eq!((status, preview["hours"].as_u64(), preview["runs"].as_u64()), (200, Some(24), Some(3)), "the run from thirty hours ago is outside the day");
+        assert_eq!((preview["flagged_now"].as_u64(), preview["flagged_proposed"].as_u64()), (Some(1), Some(3)));
+        let row = |id: &str| preview["detectors"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap().clone();
+        assert_eq!((row("loop")["now"].as_u64(), row("loop")["proposed"].as_u64()), (Some(0), Some(3)));
+        assert_eq!((row("tool_errors")["now"].as_u64(), row("tool_errors")["proposed"].as_u64()), (Some(1), Some(0)));
+        assert_eq!(preview["newly_flagged"], json!(["h10", "h20"]));
+        assert_eq!(send("POST", "/api/admin/detectors/preview?hours=48", limits.clone()).await.1["runs"], 4);
+        assert_eq!(get("/api/traces/h10").await.1["findings"], json!([]), "a preview saves nothing");
+        let (status, state) = send("PUT", "/api/admin/detectors", limits).await;
+        assert_eq!((status, state["detectors"]["saved"].as_bool(), state["detectors"]["limits"]["loop_repeats"].as_u64()), (200, Some(true), Some(2)));
+        assert_eq!(get("/api/traces/h10").await.1["findings"][0]["kind"], "loop");
+        assert_eq!(get("/api/traces/h1").await.1["findings"].as_array().unwrap().len(), 1, "the tool failure is no longer reported");
+        assert_eq!(get("/api/meta").await.1["limits"]["loop_repeats"], 2);
+        assert_eq!(get("/api/issues?status=open").await.1["issues"].as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["loop"]);
+
+        // Prices: a price for the model seen in traffic, a changed built-in price, then back to the defaults.
+        assert_eq!(get("/api/traces/h1").await.1["summary"]["unpriced"], true);
+        let mut table: Vec<Value> = state["prices"]["table"].as_array().unwrap().iter().map(|row| json!({ "prefix": row["prefix"], "input": row["input"], "output": row["output"] })).collect();
+        table.push(json!({ "prefix": "local-", "input": 1.0, "output": 2.0, "cache_read": 0.5 }));
+        let bad = json!({ "prices": [{ "prefix": "local-", "input": -1.0, "output": 2.0 }] });
+        let (status, refused) = send("PUT", "/api/admin/prices", bad).await;
+        assert_eq!(status, 400);
+        assert!(refused["error"].as_str().unwrap().contains("input price"));
+        assert_eq!(send("PUT", "/api/admin/prices", json!({ "prices": [{ "prefix": "a", "input": 1, "output": 1 }, { "prefix": "a", "input": 2, "output": 2 }] })).await.0, 400);
+        assert_eq!(send("PUT", "/api/admin/prices", json!([])).await.0, 400);
+        let (status, state) = send("PUT", "/api/admin/prices", json!({ "prices": table })).await;
+        assert_eq!((status, state["prices"]["custom"].as_bool(), state["prices"]["unpriced"].as_array().unwrap().len()), (200, Some(true), 0));
+        assert_eq!(state["prices"]["table"][10], json!({ "prefix": "local-", "input": 1.0, "output": 2.0, "cache_read": 0.5, "origin": "added" }));
+        // 100k tokens in at $1 and 50k out at $2 per million.
+        let run = get("/api/traces/h1").await.1;
+        assert_eq!((run["summary"]["unpriced"].as_bool(), (run["summary"]["cost"].as_f64().unwrap() * 1e6).round()), (Some(false), 200_000.0));
+        assert!((get("/api/overview?range=24h").await.1["kpis"]["cost"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+        assert!(dir.join("prices.json").exists());
+        let (status, state) = call("DELETE", format!("{base}/api/admin/prices"), &[], None).await;
+        assert_eq!((status, state["prices"]["custom"].as_bool(), state["prices"]["unpriced"][0]["model"].as_str()), (200, Some(false), Some("local-llama-3")));
+        assert_eq!(get("/api/traces/h1").await.1["summary"]["cost"], 0.0);
+        assert!(!dir.join("prices.json").exists());
+
+        // Retention: previewed, refused when out of range, saved, applied.
+        let twelve = json!({ "max_age_hours": 12, "max_runs": 1000, "max_disk_mb": 512 });
+        let (status, preview) = send("POST", "/api/admin/retention/preview", twelve.clone()).await;
+        assert_eq!((status, preview["removal"]["runs"].as_u64(), preview["removal"]["spans"].as_u64(), preview["removal"]["runs_left"].as_u64()), (200, Some(2), Some(8), Some(2)));
+        assert_eq!(preview["removal"]["agents"], json!({ "support-agent": 2 }));
+        assert_eq!(get("/api/admin/state").await.1["status"]["runs"], 4);
+        assert_eq!(send("PUT", "/api/admin/retention", json!({ "max_age_hours": 0 })).await.0, 400);
+        assert_eq!(send("POST", "/api/admin/retention/preview", json!({ "max_runs": 0 })).await.0, 400);
+        assert_eq!(send("PUT", "/api/admin/retention", json!({ "max_age": 12 })).await.0, 400);
+        let (status, state) = send("PUT", "/api/admin/retention", twelve.clone()).await;
+        assert_eq!((status, state["status"]["runs"].as_u64()), (200, Some(2)));
+        assert_eq!((state["retention"]["limits"].clone(), state["retention"]["source"]["max_runs"].as_str()), (twelve, Some("saved")));
+        assert_eq!(get("/api/traces/h20").await.0, 404);
+
+        // Prune now: previewed, then done, and the log is smaller for it.
+        assert_eq!(send("POST", "/api/admin/prune/preview", json!({})).await.0, 400);
+        assert_eq!(send("POST", "/api/admin/prune", json!({ "keep_newest": 0 })).await.0, 400);
+        let (status, preview) = send("POST", "/api/admin/prune/preview", json!({ "keep_newest": 1 })).await;
+        assert_eq!((status, preview["removal"]["runs"].as_u64(), preview["removal"]["runs_left"].as_u64()), (200, Some(1), Some(1)));
+        let (status, pruned) = send("POST", "/api/admin/prune", json!({ "keep_newest": 1 })).await;
+        assert_eq!((status, pruned["removal"]["runs"].as_u64(), pruned["state"]["status"]["runs"].as_u64()), (200, Some(1), Some(1)));
+        assert!(pruned["disk_after"].as_u64().unwrap() < pruned["disk_before"].as_u64().unwrap() / 2);
+        assert_eq!((get("/api/traces/h10").await.0, get("/api/traces/h1").await.0), (404, 200));
+
+        // A body that is not JSON, or not sent as JSON, changes nothing.
+        let url = format!("{base}/api/admin/detectors");
+        let plain = tokio::task::spawn_blocking(move || match ureq::put(&url).set("content-type", "text/plain").send_string("{}") {
+            Err(ureq::Error::Status(code, _)) => code,
+            other => panic!("{other:?}"),
+        })
+        .await
+        .unwrap();
+        assert_eq!(plain, 415);
+
+        // Every change that was made, newest first, and none of the ones that were refused.
+        let (status, trail) = get("/api/admin/audit?limit=10").await;
+        assert_eq!(status, 200);
+        assert_eq!(trail["audit"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect::<Vec<_>>(), ["retention.prune", "retention.update", "prices.reset", "prices.update", "detectors.update"]);
+        assert_eq!(trail["audit"][1]["detail"], "max_age_hours: none → 12, max_disk_mb: 1024 → 512");
+        assert_eq!(get("/api/admin/audit?limit=2").await.1["audit"].as_array().unwrap().len(), 2);
+
+        // A restart keeps the detectors, the retention and the audit trail; the pruned runs stay gone.
+        engine.maintain();
+        let again = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }).unwrap());
+        let base = listen(again, None, None).await;
+        let (_, state) = call("GET", format!("{base}/api/admin/state"), &[], None).await;
+        assert_eq!((state["status"]["runs"].as_u64(), state["detectors"]["limits"]["loop_repeats"].as_u64(), state["detectors"]["limits"]["tool_errors_enabled"].as_bool()), (Some(1), Some(2), Some(false)));
+        assert_eq!(state["retention"]["limits"]["max_age_hours"], 12);
+        assert_eq!(state["audit"].as_array().unwrap().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -3,7 +3,7 @@
 //! Every finding has a fingerprint, so the same problem on a thousand traces is one issue with a count.
 
 use crate::model::{Kind, Span};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Finding {
@@ -17,24 +17,78 @@ pub struct Finding {
     pub fingerprint: String,
 }
 
-/// Where each detector draws its line.
-#[derive(Clone, Debug)]
+/// Which detectors run, and where each one draws its line. Kept in `settings.json` once changed from the Admin page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
+    pub loop_enabled: bool,
     /// The same tool called with the same arguments this many times in a row is a loop.
     pub loop_repeats: usize,
+    /// Tool calls that failed: swallowed, retried, or ending the run.
+    pub tool_errors_enabled: bool,
+    /// Model calls the provider refused.
+    pub model_errors_enabled: bool,
+    pub truncated_enabled: bool,
+    pub empty_enabled: bool,
+    pub slow_tool_enabled: bool,
     pub slow_tool_ms: u64,
+    pub cost_enabled: bool,
     /// A single trace costing more than this is flagged.
     pub cost_usd: f64,
+    pub runaway_enabled: bool,
     /// A single trace making this many model calls is flagged.
     pub model_calls: usize,
+    pub context_enabled: bool,
     /// A prompt of this many tokens is close enough to the window to be worth knowing about.
     pub context_tokens: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { loop_repeats: 3, slow_tool_ms: 20_000, cost_usd: 1.0, model_calls: 25, context_tokens: 150_000 }
+        Self {
+            loop_enabled: true, loop_repeats: 3, tool_errors_enabled: true, model_errors_enabled: true, truncated_enabled: true, empty_enabled: true,
+            slow_tool_enabled: true, slow_tool_ms: 20_000, cost_enabled: true, cost_usd: 1.0, runaway_enabled: true, model_calls: 25,
+            context_enabled: true, context_tokens: 150_000,
+        }
     }
+}
+
+/// One detector as the Admin page lists it: the finding kinds it produces and, where it has one, its limit.
+pub struct Detector {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    pub kinds: &'static [&'static str],
+    /// The limit's field name, its unit, and the smallest and largest value accepted.
+    pub limit: Option<(&'static str, &'static str, f64, f64)>,
+}
+
+pub const DETECTORS: &[Detector] = &[
+    Detector { id: "loop", name: "Loop", about: "The same tool called in a row with identical arguments.", kinds: &["loop"], limit: Some(("loop_repeats", "calls in a row", 2.0, 1_000.0)) },
+    Detector { id: "tool_errors", name: "Tool failures", about: "A tool failed: swallowed by a run that reported success, retried, or ending the run.", kinds: &["tool_swallowed", "tool_retry", "tool_error"], limit: None },
+    Detector { id: "model_errors", name: "Model failures", about: "The model provider returned an error, whether or not a retry succeeded.", kinds: &["model_retry", "model_error"], limit: None },
+    Detector { id: "truncated", name: "Truncated answer", about: "The model stopped because it hit its output limit.", kinds: &["truncated"], limit: None },
+    Detector { id: "empty", name: "Empty answer", about: "The model returned nothing and asked for no tool.", kinds: &["empty"], limit: None },
+    Detector { id: "slow_tool", name: "Slow tool", about: "One tool call took at least this long.", kinds: &["slow_tool"], limit: Some(("slow_tool_ms", "ms", 1.0, 86_400_000.0)) },
+    Detector { id: "cost", name: "Expensive run", about: "One run cost more than this.", kinds: &["cost"], limit: Some(("cost_usd", "US dollars", 0.0001, 1_000_000.0)) },
+    Detector { id: "runaway", name: "Runaway run", about: "One run made at least this many model calls.", kinds: &["runaway"], limit: Some(("model_calls", "model calls", 2.0, 100_000.0)) },
+    Detector { id: "context", name: "Context pressure", about: "A single call sent at least this many input tokens.", kinds: &["context"], limit: Some(("context_tokens", "tokens", 1.0, 100_000_000.0)) },
+];
+
+impl Limits {
+    /// Refuses limits a detector could not sensibly work to, naming the field and the range it accepts.
+    pub fn validate(&self) -> Result<(), String> {
+        let values = [("loop_repeats", self.loop_repeats as f64), ("slow_tool_ms", self.slow_tool_ms as f64), ("cost_usd", self.cost_usd), ("model_calls", self.model_calls as f64), ("context_tokens", self.context_tokens as f64)];
+        for detector in DETECTORS {
+            let Some((field, unit, low, high)) = detector.limit else { continue };
+            let value = values.iter().find(|(name, _)| *name == field).map(|(_, v)| *v).unwrap_or(f64::NAN);
+            if !(value >= low && value <= high) {
+                return Err(format!("{field} must be between {low} and {high} {unit}, got {value}"));
+            }
+        }
+        Ok(())
+    }
+
 }
 
 /// Reduces an error message to its shape, so "order 1182 not found" and "order 97 not found" group together.
@@ -71,7 +125,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
             j += 1;
         }
         let run = j - i;
-        if run >= limits.loop_repeats {
+        if limits.loop_enabled && run >= limits.loop_repeats {
             let tool = tools[i].tool.as_deref().unwrap_or(&tools[i].name);
             found.push(Finding {
                 kind: "loop",
@@ -86,7 +140,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     }
 
     // Tool failures, and what became of them.
-    for (index, span) in tools.iter().enumerate() {
+    for (index, span) in tools.iter().enumerate().filter(|_| limits.tool_errors_enabled) {
         let Some(message) = &span.error else { continue };
         let tool = span.tool.as_deref().unwrap_or(&span.name);
         let recovered = tools[index + 1..].iter().any(|later| later.tool == span.tool && later.error.is_none());
@@ -101,7 +155,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     }
 
     // Model calls that failed outright.
-    for (index, span) in calls.iter().enumerate() {
+    for (index, span) in calls.iter().enumerate().filter(|_| limits.model_errors_enabled) {
         let Some(message) = &span.error else { continue };
         let model = span.model.as_deref().unwrap_or("model");
         let recovered = calls[index + 1..].iter().any(|later| later.error.is_none());
@@ -120,7 +174,8 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
             continue;
         }
         let finish = span.finish.as_deref().unwrap_or("");
-        if finish.contains("length") || finish.contains("max_tokens") {
+        let cut_off = finish.contains("length") || finish.contains("max_tokens");
+        if cut_off && limits.truncated_enabled {
             found.push(Finding {
                 kind: "truncated",
                 severity: 2,
@@ -129,7 +184,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
                 span_id: Some(span.span_id.clone()),
                 fingerprint: format!("truncated|{service}|{}", span.name),
             });
-        } else if span.output_tokens == 0 && !finish.contains("tool") && span.input_tokens > 0 {
+        } else if !cut_off && limits.empty_enabled && span.output_tokens == 0 && !finish.contains("tool") && span.input_tokens > 0 {
             found.push(Finding {
                 kind: "empty",
                 severity: 2,
@@ -139,7 +194,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
                 fingerprint: format!("empty|{service}|{}", span.name),
             });
         }
-        if span.input_tokens >= limits.context_tokens {
+        if limits.context_enabled && span.input_tokens >= limits.context_tokens {
             found.push(Finding {
                 kind: "context",
                 severity: 2,
@@ -152,7 +207,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
         }
     }
 
-    if calls.len() >= limits.model_calls {
+    if limits.runaway_enabled && calls.len() >= limits.model_calls {
         found.push(Finding {
             kind: "runaway",
             severity: 3,
@@ -162,7 +217,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
             fingerprint: format!("runaway|{service}"),
         });
     }
-    if cost > limits.cost_usd {
+    if limits.cost_enabled && cost > limits.cost_usd {
         found.push(Finding {
             kind: "cost",
             severity: 3,
@@ -173,7 +228,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
         });
     }
     for span in &tools {
-        if span.error.is_none() && span.duration_us() / 1_000 >= limits.slow_tool_ms {
+        if limits.slow_tool_enabled && span.error.is_none() && span.duration_us() / 1_000 >= limits.slow_tool_ms {
             let tool = span.tool.as_deref().unwrap_or(&span.name);
             found.push(Finding {
                 kind: "slow_tool",
@@ -287,5 +342,78 @@ mod tests {
         assert_eq!((found[0].kind, found[0].severity), ("model_retry", 1));
         let found = detect(&[bad], true, 0.0, &Limits::default());
         assert_eq!((found[0].kind, found[0].severity), ("model_error", 2));
+    }
+
+    #[test]
+    fn a_detector_that_is_switched_off_reports_nothing_and_the_others_carry_on() {
+        let repeat = |id: &str, at: u64| tool(id, "search", "{\"q\":\"refund\"}", at, None);
+        let mut failing = tool("f", "lookup", "{}", 5, Some("not found"));
+        failing.end_ns = failing.start_ns + 1_000;
+        let mut slow = tool("s", "crawl", "{}", 6, None);
+        slow.end_ns = slow.start_ns + 25_000_000_000;
+        let mut refused = chat("m", 7, 100, 0, "");
+        refused.error = Some("529 overloaded".into());
+        let spans = [repeat("a", 0), repeat("b", 1), repeat("c", 2), failing, slow, refused, chat("blank", 8, 100, 0, "stop"), chat("cut", 9, 160_000, 4_096, "length")];
+        let all = detect(&spans, false, 2.0, &Limits { model_calls: 3, ..Limits::default() });
+        let mut every: Vec<&str> = kinds(&all);
+        every.sort_unstable();
+        assert_eq!(every, ["context", "cost", "empty", "loop", "model_retry", "runaway", "slow_tool", "tool_swallowed", "truncated"]);
+        for detector in DETECTORS {
+            let mut limits = Limits { model_calls: 3, ..Limits::default() };
+            match detector.id {
+                "loop" => limits.loop_enabled = false,
+                "tool_errors" => limits.tool_errors_enabled = false,
+                "model_errors" => limits.model_errors_enabled = false,
+                "truncated" => limits.truncated_enabled = false,
+                "empty" => limits.empty_enabled = false,
+                "slow_tool" => limits.slow_tool_enabled = false,
+                "cost" => limits.cost_enabled = false,
+                "runaway" => limits.runaway_enabled = false,
+                "context" => limits.context_enabled = false,
+                other => panic!("no switch for {other}"),
+            }
+            let found = detect(&spans, false, 2.0, &limits);
+            let left = kinds(&found);
+            assert!(detector.kinds.iter().all(|kind| !left.contains(kind)), "{} still reported: {left:?}", detector.id);
+            assert_eq!(left.len(), all.len() - 1, "switching {} off must not silence anything else", detector.id);
+        }
+    }
+
+    #[test]
+    fn a_moved_limit_moves_the_line() {
+        let call = |id: &str, at: u64| tool(id, "search", "{\"q\":\"refund\"}", at, None);
+        let twice = [call("a", 0), call("b", 1)];
+        assert_eq!(kinds(&detect(&twice, false, 0.0, &Limits { loop_repeats: 2, ..Limits::default() })), ["loop"]);
+        assert!(detect(&twice, false, 0.0, &Limits::default()).is_empty());
+        let mut slow = tool("t", "crawl", "{}", 0, None);
+        slow.end_ns = slow.start_ns + 25_000_000_000;
+        assert!(detect(&[slow.clone()], false, 0.0, &Limits { slow_tool_ms: 30_000, ..Limits::default() }).is_empty());
+        assert_eq!(kinds(&detect(&[slow], false, 0.0, &Limits { slow_tool_ms: 25_000, ..Limits::default() })), ["slow_tool"]);
+        let one = [chat("c", 0, 10, 10, "stop")];
+        assert!(detect(&one, false, 0.4, &Limits::default()).is_empty());
+        assert_eq!(kinds(&detect(&one, false, 0.4, &Limits { cost_usd: 0.25, ..Limits::default() })), ["cost"]);
+    }
+
+    #[test]
+    fn limits_outside_their_range_are_refused_by_name() {
+        assert!(Limits::default().validate().is_ok());
+        for (limits, field) in [
+            (Limits { loop_repeats: 1, ..Limits::default() }, "loop_repeats"),
+            (Limits { slow_tool_ms: 0, ..Limits::default() }, "slow_tool_ms"),
+            (Limits { cost_usd: 0.0, ..Limits::default() }, "cost_usd"),
+            (Limits { cost_usd: f64::NAN, ..Limits::default() }, "cost_usd"),
+            (Limits { cost_usd: -3.0, ..Limits::default() }, "cost_usd"),
+            (Limits { model_calls: 1, ..Limits::default() }, "model_calls"),
+            (Limits { context_tokens: 0, ..Limits::default() }, "context_tokens"),
+        ] {
+            let error = limits.validate().unwrap_err();
+            assert!(error.starts_with(field), "{error}");
+        }
+        // Every detector has a switch in the settings, named after it, and every limit is a field of them.
+        let fields = serde_json::to_value(Limits::default()).unwrap();
+        for detector in DETECTORS {
+            assert_eq!(fields[format!("{}_enabled", detector.id)], true, "{}", detector.id);
+            assert!(detector.limit.is_none_or(|(field, ..)| fields[field].is_number()), "{}", detector.id);
+        }
     }
 }

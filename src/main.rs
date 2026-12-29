@@ -1,14 +1,17 @@
 //! Vigil: observability for AI agents, in one binary.
 
+mod admin;
 mod api;
 mod compare;
 mod demo;
 mod detect;
 mod engine;
 mod hist;
+mod keys;
 mod model;
 mod otlp;
 mod pricing;
+mod settings;
 mod wal;
 
 use engine::{now_ns, Config, Engine};
@@ -36,6 +39,10 @@ SEND OPTIONS
   --url <url>          Where Vigil is (default http://127.0.0.1:4319)
   --count <n>          How many traces to send (default 50)
   --key <secret>       Ingest key, if the server wants one
+
+ENVIRONMENT
+  VIGIL_ADMIN_KEY      Key the Admin page and /api/admin must present (at least 16 characters).
+                       Needed to listen on anything but a loopback address.
 
 Point any OpenTelemetry exporter at it:
   OTEL_EXPORTER_OTLP_PROTOCOL=http/json
@@ -108,6 +115,8 @@ fn serve(mut args: Args) -> Result<(), String> {
     let host = args.value("--host")?.unwrap_or_else(|| "127.0.0.1".into());
     let dir = PathBuf::from(args.value("--data")?.unwrap_or_else(|| "vigil-data".into()));
     let demo = args.flag("--demo");
+    let flagged = |name: &str| args.0.iter().any(|a| a == name);
+    let (runs_given, disk_given) = (flagged("--max-traces"), flagged("--max-disk-mb"));
     let key = args.value("--key")?;
     let max_traces: usize = args.number("--max-traces", 200_000)?;
     let max_disk_mb: u64 = args.number("--max-disk-mb", 2_048)?;
@@ -115,6 +124,8 @@ fn serve(mut args: Args) -> Result<(), String> {
     if max_traces == 0 {
         return Err("--max-traces must be at least 1, or every run would be dropped as soon as it arrived".into());
     }
+
+    let admin = admin::access(&host, std::env::var(admin::KEY_VARIABLE).ok().as_deref())?;
 
     let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024), limits: Default::default() })?);
     let replay = engine.replay;
@@ -126,6 +137,15 @@ fn serve(mut args: Args) -> Result<(), String> {
     }
     if replay.damaged_segments > 0 {
         println!("vigil: {} older segment(s) had damage; data after the damage in those files was skipped", replay.damaged_segments);
+    }
+
+    // Limits saved from the Admin page outlive the command line that started the server; say so when the two disagree.
+    let kept = engine.retention();
+    if runs_given && kept.max_runs != Some(max_traces) {
+        println!("vigil: --max-traces {max_traces} is overridden by the retention saved on the Admin page ({} runs)", kept.max_runs.unwrap_or(max_traces));
+    }
+    if disk_given && kept.max_disk_mb != Some(max_disk_mb) {
+        println!("vigil: --max-disk-mb {max_disk_mb} is overridden by the retention saved on the Admin page ({} MB)", kept.max_disk_mb.unwrap_or(max_disk_mb));
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
@@ -147,7 +167,10 @@ fn serve(mut args: Args) -> Result<(), String> {
         }
         println!("vigil: dashboard at http://{host}:{port}   ingest at http://{host}:{port}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
         let (stopping, stop) = tokio::sync::watch::channel(false);
-        let app = Arc::new(api::App { engine: engine.clone(), key, demo, stop });
+        if admin.is_some() {
+            println!("vigil: the Admin page and /api/admin require the key in {}", admin::KEY_VARIABLE);
+        }
+        let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, stop });
         let stop = async move {
             stop_signal().await;
             let _ = stopping.send(true);

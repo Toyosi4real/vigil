@@ -2,12 +2,16 @@
 //! each record carrying its length and a checksum, so a crash mid-write costs at most the record being written.
 //!
 //! Record layout: `[length: u32 LE][crc32 of payload: u32 LE][payload: JSON array of spans]`.
+//! That layout is format 1; `FORMAT` goes up if it ever changes.
 
 use crate::model::Span;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+/// The version of the record layout above.
+pub const FORMAT: u32 = 1;
 /// A segment is closed and a new one started once it passes this size.
 pub const SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// A single record larger than this is treated as corruption, not as data.
@@ -121,20 +125,30 @@ impl Wal {
         if spans.is_empty() {
             return Ok(());
         }
-        let payload = serde_json::to_vec(spans).map_err(io::Error::other)?;
+        self.write(&serde_json::to_vec(spans).map_err(io::Error::other)?)
+    }
+
+    /// Writes one record, starting a new segment first when this one is full.
+    fn write(&mut self, payload: &[u8]) -> io::Result<()> {
         if self.size > 0 && self.size + payload.len() as u64 + 8 > self.segment_bytes {
-            self.sync()?;
-            self.number += 1;
-            self.file = OpenOptions::new().create(true).append(true).open(self.dir.join(name(self.number)))?;
-            self.size = 0;
+            self.roll()?;
         }
         let mut record = Vec::with_capacity(payload.len() + 8);
         record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        record.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-        record.extend_from_slice(&payload);
+        record.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        record.extend_from_slice(payload);
         self.file.write_all(&record)?;
         self.size += record.len() as u64;
         self.dirty = true;
+        Ok(())
+    }
+
+    /// Closes the segment being written and starts the next one.
+    fn roll(&mut self) -> io::Result<()> {
+        self.sync()?;
+        self.number += 1;
+        self.file = OpenOptions::new().create(true).append(true).open(self.dir.join(name(self.number)))?;
+        self.size = 0;
         Ok(())
     }
 
@@ -147,24 +161,71 @@ impl Wal {
         Ok(())
     }
 
-    /// Deletes the oldest closed segments until the log fits in `limit` bytes. Returns how many were removed.
-    pub fn prune(&mut self, limit: u64) -> io::Result<usize> {
-        let numbers = segments(&self.dir)?;
-        let mut sizes = Vec::new();
-        for number in &numbers {
-            sizes.push(fs::metadata(self.dir.join(name(*number)))?.len());
+    /// The closed segments a prune would delete, oldest first, with their sizes: those the log must lose to fit in
+    /// `limit` bytes, and those last written before `before`. The segment being written is never one of them.
+    pub fn doomed(&self, limit: u64, before: Option<SystemTime>) -> io::Result<Vec<(u64, u64)>> {
+        let mut closed = Vec::new();
+        let mut total = 0u64;
+        for number in segments(&self.dir)? {
+            let meta = fs::metadata(self.dir.join(name(number)))?;
+            total += meta.len();
+            if number != self.number {
+                closed.push((number, meta.len(), meta.modified().ok()));
+            }
         }
-        let mut total: u64 = sizes.iter().sum();
-        let mut removed = 0;
-        for (number, size) in numbers.iter().zip(&sizes) {
-            if total <= limit || *number == self.number {
+        let mut out = Vec::new();
+        for (number, size, modified) in closed {
+            // Everything in a segment arrived before the segment was last written, so an old enough segment holds only old runs.
+            let expired = before.zip(modified).is_some_and(|(before, modified)| modified < before);
+            if total <= limit && !expired {
                 break;
             }
-            fs::remove_file(self.dir.join(name(*number)))?;
             total -= size;
-            removed += 1;
+            out.push((number, size));
         }
-        Ok(removed)
+        Ok(out)
+    }
+
+    /// Deletes the oldest closed segments until the log fits in `limit` bytes, and any last written before `before`.
+    /// Returns how many were removed.
+    pub fn prune(&mut self, limit: u64, before: Option<SystemTime>) -> io::Result<usize> {
+        let doomed = self.doomed(limit, before)?;
+        for (number, _) in &doomed {
+            fs::remove_file(self.dir.join(name(*number)))?;
+        }
+        Ok(doomed.len())
+    }
+
+    /// Replaces the whole log with `spans`, in the order given. The new segments are written and made durable before
+    /// the old ones are deleted, so a crash partway leaves both and nothing is lost: a span read twice is kept once.
+    pub fn rewrite<'a>(&mut self, spans: &mut dyn Iterator<Item = &'a Span>) -> io::Result<()> {
+        let old = segments(&self.dir)?;
+        self.roll()?;
+        // Records of a few megabytes at most, however large the runs are, so none comes near the record limit.
+        let full = (self.segment_bytes / 8).clamp(1, 4 << 20) as usize;
+        let mut payload = vec![b'['];
+        for span in spans {
+            if payload.len() > 1 {
+                payload.push(b',');
+            }
+            // The cost is worked out from the price table on load and is never stored.
+            serde_json::to_writer(&mut payload, &Span { cost: None, ..span.clone() }).map_err(io::Error::other)?;
+            if payload.len() >= full {
+                payload.push(b']');
+                self.write(&payload)?;
+                payload.truncate(1);
+            }
+        }
+        if payload.len() > 1 {
+            payload.push(b']');
+            self.write(&payload)?;
+        }
+        self.dirty = true;
+        self.sync()?;
+        for number in old {
+            fs::remove_file(self.dir.join(name(number)))?;
+        }
+        Ok(())
     }
 
     /// Segment count and total bytes on disk.
@@ -294,13 +355,74 @@ mod tests {
             }
             assert!(wal.usage().0 > 3, "small segments should have rolled over");
             let before = wal.usage().1;
-            let removed = wal.prune(before / 2).unwrap();
+            let removed = wal.prune(before / 2, None).unwrap();
             assert!(removed > 0);
             assert!(wal.usage().1 <= before / 2 + 1_000);
         }
         let (all, _) = reopen(&dir);
         assert!(!all.is_empty() && all.len() < 20);
         assert_eq!(all.last().unwrap().span_id, "19", "the newest data survives pruning");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn segments_last_written_before_a_cutoff_are_pruned_whatever_the_size_limit() {
+        let dir = scratch("aged");
+        let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+        for i in 0..8 {
+            wal.append(&[span("a", &i.to_string())]).unwrap();
+        }
+        let count = wal.usage().0;
+        assert!(count >= 4);
+        // The two oldest segments were last written two hours ago.
+        let old = SystemTime::now() - std::time::Duration::from_secs(7_200);
+        for number in [1, 2] {
+            OpenOptions::new().write(true).open(dir.join(name(number))).unwrap().set_modified(old).unwrap();
+        }
+        let hour_ago = SystemTime::now() - std::time::Duration::from_secs(3_600);
+        assert!(wal.doomed(u64::MAX, None).unwrap().is_empty());
+        assert_eq!(wal.doomed(u64::MAX, Some(hour_ago)).unwrap().iter().map(|d| d.0).collect::<Vec<_>>(), [1, 2], "listing them deletes nothing");
+        assert_eq!(wal.usage().0, count);
+        assert_eq!(wal.prune(u64::MAX, Some(hour_ago)).unwrap(), 2);
+        assert_eq!(wal.usage().0, count - 2);
+        // Even a cutoff in the future leaves the segment being written alone.
+        wal.prune(u64::MAX, Some(SystemTime::now() + std::time::Duration::from_secs(60))).unwrap();
+        assert_eq!(wal.usage().0, 1);
+        drop(wal);
+        let (all, _) = reopen(&dir);
+        assert_eq!(all.last().unwrap().span_id, "7");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rewritten_log_holds_exactly_what_it_was_given_and_takes_appends_after() {
+        let dir = scratch("rewrite");
+        {
+            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            let all: Vec<Span> = (0..12).map(|i| span("a", &i.to_string())).collect();
+            for one in &all {
+                wal.append(std::slice::from_ref(one)).unwrap();
+            }
+            let before = wal.usage().1;
+            let priced = Span { cost: Some(1.5), ..all[11].clone() };
+            let keep = [all[3].clone(), all[7].clone(), priced];
+            wal.rewrite(&mut keep.iter()).unwrap();
+            assert!(wal.usage().1 < before / 2, "the old segments are gone");
+            wal.append(&[span("b", "new")]).unwrap();
+        }
+        let (all, replay) = reopen(&dir);
+        assert_eq!(all.iter().map(|s| s.span_id.as_str()).collect::<Vec<_>>(), ["3", "7", "11", "new"]);
+        assert_eq!((replay.torn_bytes, replay.damaged_segments), (0, 0));
+        assert!(all.iter().all(|s| s.cost.is_none()));
+        let text = fs::read_dir(&dir).unwrap().map(|e| fs::read(e.unwrap().path()).unwrap()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect::<String>();
+        assert!(!text.contains("\"cost\""), "a cost is never written to the log");
+        // Rewriting to nothing leaves an empty, usable log.
+        {
+            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            wal.rewrite(&mut std::iter::empty()).unwrap();
+            assert_eq!(wal.usage().1, 0);
+        }
+        assert!(reopen(&dir).0.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,12 +1,13 @@
 //! The store: every trace in memory behind one lock, backed by the log on disk.
 
-use crate::detect::{detect, Finding, Limits};
+use crate::detect::{detect, Finding, Limits, DETECTORS};
 use crate::model::{Call, Kind, Span, Summary};
-use crate::pricing::Prices;
+use crate::pricing::{Price, Prices};
+use crate::settings::{changes, write_atomically, Audit, Entry, Retention, Settings};
 use crate::wal::{Replay, Wal};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, RwLock};
 use tokio::sync::broadcast;
 
@@ -62,6 +63,7 @@ pub struct Inner {
     pub spans: usize,
 }
 
+/// What the command line asked for. The Admin page's saved settings, where there are any, take precedence.
 pub struct Config {
     pub dir: PathBuf,
     /// Oldest traces are dropped from memory past this many. They stay on disk until pruned.
@@ -71,10 +73,128 @@ pub struct Config {
     pub limits: Limits,
 }
 
+/// Everything that can change while the server runs: the command line's values overlaid with the saved settings.
+pub struct Tuning {
+    pub prices: Prices,
+    pub limits: Limits,
+    pub max_traces: usize,
+    pub max_disk_bytes: u64,
+    /// Runs that started longer ago than this are dropped. `None` keeps them until another limit is reached.
+    pub max_age_ns: Option<u64>,
+}
+
+impl Tuning {
+    fn new(config: &Config, settings: &Settings, prices: Prices) -> Self {
+        Self {
+            prices,
+            limits: settings.detectors.clone().unwrap_or_else(|| config.limits.clone()),
+            max_traces: settings.retention.max_runs.unwrap_or(config.max_traces),
+            max_disk_bytes: settings.retention.max_disk_mb.map(|mb| mb.saturating_mul(1024 * 1024)).unwrap_or(config.max_disk_bytes),
+            max_age_ns: settings.retention.max_age_hours.map(|hours| hours.saturating_mul(HOUR_NS)),
+        }
+    }
+}
+
+const HOUR_NS: u64 = 3_600 * 1_000_000_000;
+
+/// Spans and batches taken in during each of the last sixty seconds, and since the start.
+struct Rate {
+    seconds: [(u64, u32, u32); 60],
+    spans: u64,
+    batches: u64,
+}
+
+impl Default for Rate {
+    fn default() -> Self {
+        Self { seconds: [(0, 0, 0); 60], spans: 0, batches: 0 }
+    }
+}
+
+impl Rate {
+    fn record(&mut self, second: u64, spans: usize) {
+        let slot = &mut self.seconds[(second % 60) as usize];
+        if slot.0 != second {
+            *slot = (second, 0, 0);
+        }
+        slot.1 = slot.1.saturating_add(spans as u32);
+        slot.2 += 1;
+        self.spans += spans as u64;
+        self.batches += 1;
+    }
+    /// Spans and batches in the sixty seconds up to `second`.
+    fn last_minute(&self, second: u64) -> (u64, u64) {
+        self.seconds.iter().filter(|(at, ..)| at + 60 > second && *at <= second).fold((0, 0), |(s, b), slot| (s + slot.1 as u64, b + slot.2 as u64))
+    }
+}
+
+/// What ingest has taken in: over the last minute, and since the server started.
+#[derive(Serialize)]
+pub struct Intake {
+    pub spans_last_minute: u64,
+    pub batches_last_minute: u64,
+    pub spans_total: u64,
+    pub batches_total: u64,
+}
+
+/// The runs a retention change or a prune would remove.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Removal {
+    pub runs: usize,
+    pub spans: usize,
+    /// Start of the oldest and newest run among them, in Unix milliseconds.
+    pub oldest_ms: Option<u64>,
+    pub newest_ms: Option<u64>,
+    pub agents: BTreeMap<String, usize>,
+    pub runs_left: usize,
+}
+
+/// A one-off prune: everything that started more than so many hours ago, or everything but the newest so many runs.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Prune {
+    pub older_than_hours: Option<u64>,
+    pub keep_newest: Option<usize>,
+}
+
+impl Prune {
+    fn describe(&self) -> String {
+        match (self.older_than_hours, self.keep_newest) {
+            (Some(hours), _) => format!("runs older than {hours} h"),
+            (_, Some(keep)) => format!("all but the newest {keep} runs"),
+            _ => String::new(),
+        }
+    }
+}
+
+/// How one detector's count of flagged runs would move under proposed limits.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Flagged {
+    pub id: &'static str,
+    pub now: usize,
+    pub proposed: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DetectorPreview {
+    pub hours: u64,
+    pub runs: usize,
+    pub detectors: Vec<Flagged>,
+    /// Runs with at least one warning or critical finding, now and under the proposed limits.
+    pub flagged_now: usize,
+    pub flagged_proposed: usize,
+    /// A few runs that would gain a finding and a few that would lose one, newest first.
+    pub newly_flagged: Vec<String>,
+    pub no_longer_flagged: Vec<String>,
+}
+
 pub struct Engine {
     pub inner: RwLock<Inner>,
     wal: Mutex<Wal>,
-    pub prices: Prices,
+    tuning: RwLock<Tuning>,
+    /// The saved settings as they are on disk. Held for the length of every admin change, so two cannot interleave.
+    settings: Mutex<Settings>,
+    audit: Mutex<Audit>,
+    rate: Mutex<Rate>,
     pub config: Config,
     pub events: broadcast::Sender<String>,
     pub replay: Replay,
@@ -136,10 +256,85 @@ fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
     }
 }
 
+/// Prices a run's model calls and runs the detectors over it. `spans` must be in start order and not empty.
+fn evaluate(spans: &mut [Span], prices: &Prices, limits: &Limits) -> (Vec<Finding>, Summary) {
+    for span in spans.iter_mut() {
+        span.cost = span.model.as_deref().filter(|_| span.kind == Kind::Llm).and_then(|m| prices.cost(m, span.input_tokens, span.output_tokens, span.cached_tokens));
+    }
+    let findings = findings(spans, limits);
+    let summary = summarise(spans, &findings);
+    (findings, summary)
+}
+
+/// What the detectors make of a run whose spans are already priced.
+fn findings(spans: &[Span], limits: &Limits) -> Vec<Finding> {
+    // The detectors and the summary must agree on whether the run failed, so both ask the same span.
+    let failed = root(spans).error.is_some();
+    let cost: f64 = spans.iter().filter_map(|s| s.cost).sum();
+    detect(spans, failed, cost, limits)
+}
+
+/// Puts a run into the issue of each finding it has.
+fn file(issues: &mut HashMap<String, Issue>, id: &str, summary: &Summary, findings: &[Finding]) {
+    let mut seen = HashSet::new();
+    for finding in findings {
+        if !seen.insert(finding.fingerprint.as_str()) {
+            continue;
+        }
+        let issue = issues.entry(finding.fingerprint.clone()).or_insert_with(|| Issue {
+            fingerprint: finding.fingerprint.clone(), kind: finding.kind, severity: finding.severity, title: finding.title.clone(), detail: finding.detail.clone(),
+            service: summary.service.clone(), first_seen_ns: summary.start_ns, last_seen_ns: summary.start_ns, count: 0, resolved: false, samples: Vec::new(), traces: BTreeSet::new(),
+        });
+        issue.traces.insert((summary.start_ns, id.to_string()));
+        if summary.start_ns >= issue.last_seen_ns {
+            issue.title = finding.title.clone();
+            issue.detail = finding.detail.clone();
+        }
+        issue.severity = issue.severity.max(finding.severity);
+    }
+}
+
+/// How many of the oldest runs are over the limits: past `max_traces`, or started before `cutoff_ns`.
+fn excess(inner: &Inner, max_traces: usize, cutoff_ns: Option<u64>) -> usize {
+    let over = inner.order.len().saturating_sub(max_traces);
+    let aged = cutoff_ns.map(|cutoff| inner.order.range(..(cutoff, String::new())).count()).unwrap_or(0);
+    over.max(aged)
+}
+
+/// Sums up the `count` oldest runs without touching them.
+fn removal(inner: &Inner, count: usize) -> Removal {
+    let mut out = Removal { runs_left: inner.order.len().saturating_sub(count), ..Removal::default() };
+    for (start, id) in inner.order.iter().take(count) {
+        let Some(trace) = inner.traces.get(id) else { continue };
+        out.runs += 1;
+        out.spans += trace.spans.len();
+        out.oldest_ms.get_or_insert(start / 1_000_000);
+        out.newest_ms = Some(start / 1_000_000);
+        *out.agents.entry(trace.summary.service.clone()).or_default() += 1;
+    }
+    out
+}
+
+/// Drops the `count` oldest runs from memory. The caller refreshes the issues.
+fn forget(inner: &mut Inner, count: usize) {
+    for _ in 0..count {
+        let Some(key) = inner.order.pop_first() else { break };
+        if let Some(trace) = inner.traces.remove(&key.1) {
+            inner.spans -= trace.spans.len();
+            for finding in &trace.findings {
+                if let Some(issue) = inner.issues.get_mut(&finding.fingerprint) {
+                    issue.traces.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 impl Engine {
     /// Opens the data folder and loads everything in the log back into memory.
     pub fn open(config: Config) -> Result<Self, String> {
         let prices = Prices::load(&config.dir)?;
+        let settings = Settings::load(&config.dir)?;
         let mut loaded: Vec<Vec<Span>> = Vec::new();
         let (wal, replay) = Wal::open(&config.dir.join("log"), |batch| loaded.push(batch)).map_err(|e| format!("could not open the log in {}: {e}", config.dir.display()))?;
         let mut inner = Inner::default();
@@ -151,7 +346,10 @@ impl Engine {
             });
         }
         let (events, _) = broadcast::channel(256);
-        let engine = Self { inner: RwLock::new(inner), wal: Mutex::new(wal), prices, config, events, replay, started: std::time::Instant::now() };
+        let engine = Self {
+            inner: RwLock::new(inner), wal: Mutex::new(wal), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
+            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), config, events, replay, started: std::time::Instant::now(),
+        };
         for batch in loaded {
             engine.apply(batch, false);
         }
@@ -163,19 +361,26 @@ impl Engine {
         if spans.is_empty() {
             return Ok(0);
         }
-        self.wal.lock().unwrap().append(&spans)?;
-        Ok(self.apply(spans, true))
+        let count = spans.len();
+        // The log stays locked until the batch is in memory too, so a prune that rewrites the log from memory cannot
+        // run in between and leave the batch out.
+        let mut wal = self.wal.lock().unwrap();
+        wal.append(&spans)?;
+        let added = self.apply(spans, true);
+        drop(wal);
+        self.rate.lock().unwrap().record(now_ns() / 1_000_000_000, count);
+        Ok(added)
     }
 
     fn apply(&self, spans: Vec<Span>, announce: bool) -> usize {
         let mut by_trace: BTreeMap<String, Vec<Span>> = BTreeMap::new();
-        for mut span in spans {
-            span.cost = span.model.as_deref().filter(|_| span.kind == Kind::Llm).and_then(|m| self.prices.cost(m, span.input_tokens, span.output_tokens, span.cached_tokens));
+        for span in spans {
             by_trace.entry(span.trace_id.clone()).or_default().push(span);
         }
         let mut added = 0;
         let mut changed = Vec::new();
         let mut inner = self.inner.write().unwrap();
+        let tuning = self.tuning.read().unwrap();
         for (id, incoming) in by_trace {
             let (mut spans, old_key, old_prints) = match inner.traces.remove(&id) {
                 Some(trace) => {
@@ -195,11 +400,7 @@ impl Engine {
             added += spans.len() - before;
             inner.spans += spans.len() - before;
             spans.sort_by_key(|s| (s.start_ns, s.end_ns));
-            // The detectors and the summary must agree on whether the run failed, so both ask the same span.
-            let failed = root(&spans).error.is_some();
-            let cost: f64 = spans.iter().filter_map(|s| s.cost).sum();
-            let findings = detect(&spans, failed, cost, &self.config.limits);
-            let summary = summarise(&spans, &findings);
+            let (findings, summary) = evaluate(&mut spans, &tuning.prices, &tuning.limits);
 
             if let Some(key) = old_key {
                 inner.order.remove(&key);
@@ -211,41 +412,17 @@ impl Engine {
                     issue.traces.retain(|(_, trace)| trace != &id);
                 }
             }
-            let mut seen = HashSet::new();
-            for finding in &findings {
-                if !seen.insert(finding.fingerprint.clone()) {
-                    continue;
-                }
-                let issue = inner.issues.entry(finding.fingerprint.clone()).or_insert_with(|| Issue {
-                    fingerprint: finding.fingerprint.clone(), kind: finding.kind, severity: finding.severity, title: finding.title.clone(), detail: finding.detail.clone(),
-                    service: summary.service.clone(), first_seen_ns: summary.start_ns, last_seen_ns: summary.start_ns, count: 0, resolved: false, samples: Vec::new(), traces: BTreeSet::new(),
-                });
-                issue.traces.insert((summary.start_ns, id.clone()));
-                if summary.start_ns >= issue.last_seen_ns {
-                    issue.title = finding.title.clone();
-                    issue.detail = finding.detail.clone();
-                }
-                issue.severity = issue.severity.max(finding.severity);
-            }
+            file(&mut inner.issues, &id, &summary, &findings);
             if announce {
                 changed.push(serde_json::to_string(&summary).unwrap_or_default());
             }
             inner.traces.insert(id, Trace { spans, summary, findings });
         }
-        // Keep memory bounded: the oldest traces go first.
-        while inner.traces.len() > self.config.max_traces {
-            let Some(key) = inner.order.iter().next().cloned() else { break };
-            inner.order.remove(&key);
-            if let Some(trace) = inner.traces.remove(&key.1) {
-                inner.spans -= trace.spans.len();
-                for finding in &trace.findings {
-                    if let Some(issue) = inner.issues.get_mut(&finding.fingerprint) {
-                        issue.traces.remove(&key);
-                    }
-                }
-            }
-        }
+        // Keep memory bounded: the oldest traces go first, and so does anything older than the age limit.
+        let over = excess(&inner, tuning.max_traces, tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)));
+        forget(&mut inner, over);
         Self::refresh_issues(&mut inner);
+        drop(tuning);
         drop(inner);
         for line in changed.into_iter().take(50) {
             let _ = self.events.send(line);
@@ -263,6 +440,21 @@ impl Engine {
             issue.samples = issue.traces.iter().rev().take(20).map(|t| t.1.clone()).collect();
             issue.resolved = resolved.get(&issue.fingerprint).map(|at| issue.last_seen_ns <= *at).unwrap_or(false);
         }
+    }
+
+    /// Prices and judges every run held again, after the price table or the detectors changed, and regroups the issues.
+    fn reevaluate(inner: &mut Inner, tuning: &Tuning) {
+        let Inner { traces, issues, order, .. } = inner;
+        issues.clear();
+        // Oldest first, so that each issue ends up titled by its latest run, as it would had the runs just arrived.
+        for (_, id) in order.iter() {
+            let Some(trace) = traces.get_mut(id) else { continue };
+            let (findings, summary) = evaluate(&mut trace.spans, &tuning.prices, &tuning.limits);
+            file(issues, id, &summary, &findings);
+            trace.findings = findings;
+            trace.summary = summary;
+        }
+        Self::refresh_issues(inner);
     }
 
     /// Marks an issue resolved, or open again. Returns false when there is no such issue.
@@ -287,13 +479,25 @@ impl Engine {
         true
     }
 
-    /// Run regularly: makes appended data durable and keeps the log within its size limit.
+    /// Run regularly: makes appended data durable, drops runs past the age limit, and keeps the log within its limits.
     pub fn maintain(&self) {
+        let (max_disk_bytes, max_traces, max_age_ns) = {
+            let tuning = self.tuning.read().unwrap();
+            (tuning.max_disk_bytes, tuning.max_traces, tuning.max_age_ns)
+        };
+        let cutoff_ns = max_age_ns.map(|age| now_ns().saturating_sub(age));
+        if excess(&self.inner.read().unwrap(), max_traces, cutoff_ns) > 0 {
+            let mut inner = self.inner.write().unwrap();
+            let over = excess(&inner, max_traces, cutoff_ns);
+            forget(&mut inner, over);
+            Self::refresh_issues(&mut inner);
+        }
         let mut wal = self.wal.lock().unwrap();
         if let Err(error) = wal.sync() {
             eprintln!("vigil: could not sync the log: {error}");
         }
-        if let Err(error) = wal.prune(self.config.max_disk_bytes) {
+        let before = max_age_ns.map(|age| std::time::SystemTime::now() - std::time::Duration::from_nanos(age));
+        if let Err(error) = wal.prune(max_disk_bytes, before) {
             eprintln!("vigil: could not prune the log: {error}");
         }
     }
@@ -301,17 +505,222 @@ impl Engine {
     pub fn disk(&self) -> (usize, u64) {
         self.wal.lock().unwrap().usage()
     }
+
+    pub fn limits(&self) -> Limits {
+        self.tuning.read().unwrap().limits.clone()
+    }
+
+    pub fn prices(&self) -> Prices {
+        self.tuning.read().unwrap().prices.clone()
+    }
+
+    /// The retention in force, each limit spelled out whether it was saved or came from the command line.
+    pub fn retention(&self) -> Retention {
+        let tuning = self.tuning.read().unwrap();
+        Retention { max_age_hours: tuning.max_age_ns.map(|ns| ns / HOUR_NS), max_runs: Some(tuning.max_traces), max_disk_mb: Some(tuning.max_disk_bytes / (1024 * 1024)) }
+    }
+
+    pub fn intake(&self) -> Intake {
+        let rate = self.rate.lock().unwrap();
+        let (spans_last_minute, batches_last_minute) = rate.last_minute(now_ns() / 1_000_000_000);
+        Intake { spans_last_minute, batches_last_minute, spans_total: rate.spans, batches_total: rate.batches }
+    }
+
+    /// The settings as last saved from the Admin page.
+    pub fn saved(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+
+    /// The most recent admin changes, newest first.
+    pub fn audit(&self, limit: usize) -> Vec<Entry> {
+        self.audit.lock().unwrap().latest(limit)
+    }
+
+    fn record(&self, action: &str, detail: String) {
+        self.audit.lock().unwrap().record(now_ns() / 1_000_000, action, detail);
+    }
+
+    /// Saves new detector limits and judges every run held by them. Nothing changes unless they pass the checks and reach the disk.
+    pub fn set_detectors(&self, limits: Limits) -> Result<(), String> {
+        limits.validate()?;
+        let mut settings = self.settings.lock().unwrap();
+        let next = Settings { detectors: Some(limits.clone()), ..settings.clone() };
+        next.save(&self.config.dir)?;
+        *settings = next;
+        let mut inner = self.inner.write().unwrap();
+        let mut tuning = self.tuning.write().unwrap();
+        let detail = changes(&tuning.limits, &limits);
+        tuning.limits = limits;
+        Self::reevaluate(&mut inner, &tuning);
+        drop((tuning, inner));
+        self.record("detectors.update", detail);
+        Ok(())
+    }
+
+    /// What the detectors found in the runs of the last `hours`, and what they would have found under `proposed`.
+    pub fn preview_detectors(&self, proposed: &Limits, hours: u64) -> Result<DetectorPreview, String> {
+        proposed.validate()?;
+        let inner = self.inner.read().unwrap();
+        let limits = self.limits();
+        let from = now_ns().saturating_sub(hours.saturating_mul(HOUR_NS));
+        let mut out = DetectorPreview {
+            hours, runs: 0, flagged_now: 0, flagged_proposed: 0, newly_flagged: Vec::new(), no_longer_flagged: Vec::new(),
+            detectors: DETECTORS.iter().map(|d| Flagged { id: d.id, now: 0, proposed: 0 }).collect(),
+        };
+        for (_, id) in inner.order.range((from, String::new())..).rev() {
+            let Some(trace) = inner.traces.get(id) else { continue };
+            out.runs += 1;
+            let after = if *proposed == limits { None } else { Some(findings(&trace.spans, proposed)) };
+            let after = after.as_deref().unwrap_or(&trace.findings);
+            for (detector, tally) in DETECTORS.iter().zip(&mut out.detectors) {
+                tally.now += trace.findings.iter().any(|f| detector.kinds.contains(&f.kind)) as usize;
+                tally.proposed += after.iter().any(|f| detector.kinds.contains(&f.kind)) as usize;
+            }
+            let (was, will) = (trace.findings.iter().any(|f| f.severity >= 2), after.iter().any(|f| f.severity >= 2));
+            out.flagged_now += was as usize;
+            out.flagged_proposed += will as usize;
+            if will && !was && out.newly_flagged.len() < 5 {
+                out.newly_flagged.push(id.clone());
+            }
+            if was && !will && out.no_longer_flagged.len() < 5 {
+                out.no_longer_flagged.push(id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replaces the price table and prices every run held by the new one. The built-in table removes `prices.json`.
+    pub fn set_prices(&self, prices: Prices) -> Result<(), String> {
+        let _settings = self.settings.lock().unwrap();
+        let path = self.config.dir.join("prices.json");
+        prices.save(&self.config.dir).map_err(|e| format!("could not save {}: {e}", path.display()))?;
+        let mut inner = self.inner.write().unwrap();
+        let mut tuning = self.tuning.write().unwrap();
+        let detail = if prices == Prices::builtin() { "back to the built-in table".to_string() } else { price_changes(&tuning.prices, &prices) };
+        let action = if prices == Prices::builtin() { "prices.reset" } else { "prices.update" };
+        tuning.prices = prices;
+        Self::reevaluate(&mut inner, &tuning);
+        drop((tuning, inner));
+        self.record(action, detail);
+        Ok(())
+    }
+
+    /// Model names seen in the runs held that the price table has no price for, with how much they were used.
+    pub fn unpriced(&self) -> BTreeMap<String, (u64, u64, u64)> {
+        let inner = self.inner.read().unwrap();
+        let tuning = self.tuning.read().unwrap();
+        let mut out: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        for call in inner.traces.values().flat_map(|trace| &trace.summary.calls) {
+            if tuning.prices.cost(&call.model, 1, 1, 0).is_none() {
+                let entry = out.entry(call.model.clone()).or_default();
+                *entry = (entry.0 + 1, entry.1 + call.input_tokens, entry.2 + call.output_tokens);
+            }
+        }
+        out
+    }
+
+    /// Fills in the limits a request left out with those in force, and checks the result.
+    fn whole(&self, retention: &Retention) -> Result<Retention, String> {
+        retention.validate()?;
+        let current = self.retention();
+        Ok(Retention { max_age_hours: retention.max_age_hours, max_runs: retention.max_runs.or(current.max_runs), max_disk_mb: retention.max_disk_mb.or(current.max_disk_mb) })
+    }
+
+    /// What `proposed` would remove the moment it was saved: runs from memory, and whole segments from the log.
+    pub fn preview_retention(&self, proposed: &Retention) -> Result<(Removal, usize, u64), String> {
+        let proposed = self.whole(proposed)?;
+        let age = proposed.max_age_hours.map(|hours| hours.saturating_mul(HOUR_NS));
+        let removal = {
+            let inner = self.inner.read().unwrap();
+            removal(&inner, excess(&inner, proposed.max_runs.unwrap_or(usize::MAX), age.map(|age| now_ns().saturating_sub(age))))
+        };
+        let before = age.map(|age| std::time::SystemTime::now() - std::time::Duration::from_nanos(age));
+        let doomed = self.wal.lock().unwrap().doomed(proposed.max_disk_mb.unwrap_or(u64::MAX).saturating_mul(1024 * 1024), before).map_err(|e| format!("could not read the log: {e}"))?;
+        Ok((removal, doomed.len(), doomed.iter().map(|d| d.1).sum()))
+    }
+
+    /// Saves new retention limits and applies them at once.
+    pub fn set_retention(&self, retention: &Retention) -> Result<(), String> {
+        let retention = self.whole(retention)?;
+        let mut settings = self.settings.lock().unwrap();
+        let next = Settings { retention: retention.clone(), ..settings.clone() };
+        next.save(&self.config.dir)?;
+        let detail = changes(&self.retention(), &retention);
+        *settings = next;
+        let prices = self.prices();
+        *self.tuning.write().unwrap() = Tuning::new(&self.config, &settings, prices);
+        drop(settings);
+        self.maintain();
+        self.record("retention.update", detail);
+        Ok(())
+    }
+
+    fn prune_count(inner: &Inner, prune: &Prune) -> Result<usize, String> {
+        match (prune.older_than_hours, prune.keep_newest) {
+            (Some(hours), None) if (1..=87_600).contains(&hours) => Ok(excess(inner, usize::MAX, Some(now_ns().saturating_sub(hours * HOUR_NS)))),
+            (None, Some(keep)) if keep >= 1 => Ok(excess(inner, keep, None)),
+            (Some(_), None) => Err("older_than_hours must be between 1 and 87600".into()),
+            (None, Some(_)) => Err("keep_newest must be at least 1".into()),
+            _ => Err("give either older_than_hours or keep_newest".into()),
+        }
+    }
+
+    /// The runs a prune would remove, without removing them.
+    pub fn preview_prune(&self, prune: &Prune) -> Result<Removal, String> {
+        let inner = self.inner.read().unwrap();
+        Ok(removal(&inner, Self::prune_count(&inner, prune)?))
+    }
+
+    /// Removes runs for good: the log is rewritten to hold only the runs that remain, and then they leave memory.
+    /// Returns what was removed and the log's size before and after.
+    pub fn prune(&self, prune: &Prune) -> Result<(Removal, u64, u64), String> {
+        // Ingest waits on this lock, so nothing arrives between choosing what stays and writing it out.
+        let mut wal = self.wal.lock().unwrap();
+        let before = wal.usage().1;
+        let (first_kept, removed) = {
+            let inner = self.inner.read().unwrap();
+            let count = Self::prune_count(&inner, prune)?;
+            let removed = removal(&inner, count);
+            let mut kept = inner.order.iter().skip(count).filter_map(|(_, id)| inner.traces.get(id)).flat_map(|trace| trace.spans.iter());
+            wal.rewrite(&mut kept).map_err(|e| format!("could not rewrite the log, so nothing was removed: {e}"))?;
+            (inner.order.iter().nth(count).cloned(), removed)
+        };
+        let mut inner = self.inner.write().unwrap();
+        // Counted again from the first run kept: the regular trim may have taken some of the oldest in the meantime.
+        let count = first_kept.map(|key| inner.order.range(..key).count()).unwrap_or(inner.order.len());
+        forget(&mut inner, count);
+        Self::refresh_issues(&mut inner);
+        drop(inner);
+        let after = wal.usage().1;
+        drop(wal);
+        self.record("retention.prune", format!("removed {} ({} runs, {} steps); the log went from {before} to {after} bytes", prune.describe(), removed.runs, removed.spans));
+        Ok((removed, before, after))
+    }
 }
 
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(temporary, path)
+/// Describes how one price table differs from another, row by row, for the audit trail.
+fn price_changes(old: &Prices, new: &Prices) -> String {
+    let show = |p: &Price| format!("${} in / ${} out{}", p.input, p.output, p.cache_read.map(|c| format!(" / ${c} cached")).unwrap_or_default());
+    let mut out = Vec::new();
+    for price in new.table() {
+        match old.table().iter().find(|o| o.prefix == price.prefix) {
+            None => out.push(format!("added {} at {}", price.prefix, show(price))),
+            Some(was) if was != price => out.push(format!("{}: {} → {}", price.prefix, show(was), show(price))),
+            _ => {}
+        }
+    }
+    for price in old.table() {
+        if !new.table().iter().any(|n| n.prefix == price.prefix) {
+            out.push(format!("removed {}", price.prefix));
+        }
+    }
+    if out.is_empty() { "saved with no change".into() } else { out.join(", ") }
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::path::Path;
 
     pub fn scratch(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vigil-engine-{label}-{}", std::process::id()));
@@ -462,5 +871,230 @@ pub mod tests {
         assert_eq!((inner.order.len(), inner.spans), (3, 3));
         drop(inner);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A run of one agent whose root started at `at`, with whatever steps are given.
+    fn run(trace: &str, at: u64, mut steps: Vec<Span>) -> Vec<Span> {
+        let mut spans = vec![span(trace, "root", None, Kind::Agent, at)];
+        spans.append(&mut steps);
+        spans
+    }
+    fn search(trace: &str, id: &str, at: u64) -> Span {
+        Span { tool: Some("search".into()), tool_args: Some("{\"q\":\"refund\"}".into()), ..span(trace, id, Some("root"), Kind::Tool, at) }
+    }
+    fn kinds(engine: &Engine, trace: &str) -> Vec<&'static str> {
+        engine.inner.read().unwrap().traces[trace].findings.iter().map(|f| f.kind).collect()
+    }
+    fn issue_kinds(engine: &Engine) -> Vec<&'static str> {
+        let mut kinds: Vec<&str> = engine.inner.read().unwrap().issues.values().map(|i| i.kind).collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
+    #[test]
+    fn saved_detector_limits_rejudge_the_runs_held_and_survive_a_restart() {
+        let dir = scratch("detectors");
+        let now = now_ns();
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            engine.ingest(run("twice", now - 5_000_000_000, vec![search("twice", "a", now - 4_000_000_000), search("twice", "b", now - 3_000_000_000)])).unwrap();
+            engine.ingest(failing_tool("broken", now - 2_000_000_000)).unwrap();
+            assert!(kinds(&engine, "twice").is_empty(), "two identical calls are under the default limit of three");
+            assert_eq!(issue_kinds(&engine), ["tool_swallowed"]);
+
+            // Before saving: what the last day would have looked like with a loop at two calls and tool failures off.
+            let proposed = Limits { loop_repeats: 2, tool_errors_enabled: false, ..Limits::default() };
+            let preview = engine.preview_detectors(&proposed, 24).unwrap();
+            assert_eq!((preview.runs, preview.flagged_now, preview.flagged_proposed), (2, 1, 1));
+            let moved: Vec<(&str, usize, usize)> = preview.detectors.iter().filter(|d| d.now != d.proposed).map(|d| (d.id, d.now, d.proposed)).collect();
+            assert_eq!(moved, [("loop", 0, 1), ("tool_errors", 1, 0)]);
+            assert_eq!((preview.newly_flagged, preview.no_longer_flagged), (vec!["twice".to_string()], vec!["broken".to_string()]));
+            assert!(kinds(&engine, "twice").is_empty(), "a preview changes nothing");
+            assert!(!dir.join("settings.json").exists());
+
+            engine.set_detectors(proposed.clone()).unwrap();
+            assert_eq!(kinds(&engine, "twice"), ["loop"]);
+            assert!(kinds(&engine, "broken").is_empty());
+            assert_eq!(issue_kinds(&engine), ["loop"], "the issues follow the findings");
+            let inner = engine.inner.read().unwrap();
+            assert_eq!((inner.traces["twice"].summary.severity, inner.traces["broken"].summary.findings), (3, 0));
+            drop(inner);
+            // A run that arrives afterwards is judged by the saved limits too.
+            engine.ingest(run("later", now - 1_000_000_000, vec![search("later", "a", now - 900_000_000), search("later", "b", now - 800_000_000)])).unwrap();
+            assert_eq!(kinds(&engine, "later"), ["loop"]);
+
+            // Limits that make no sense are refused and leave everything as it was.
+            assert!(engine.set_detectors(Limits { loop_repeats: 1, ..Limits::default() }).unwrap_err().contains("loop_repeats"));
+            assert_eq!(engine.limits(), proposed);
+            engine.maintain();
+        }
+        let engine = Engine::open(config(&dir)).unwrap();
+        assert_eq!(engine.limits(), Limits { loop_repeats: 2, tool_errors_enabled: false, ..Limits::default() });
+        assert_eq!((kinds(&engine, "twice"), kinds(&engine, "later")), (vec!["loop"], vec!["loop"]));
+        assert_eq!(issue_kinds(&engine), ["loop"]);
+        let trail = engine.audit(10);
+        assert_eq!(trail.len(), 1, "the refused change left no entry");
+        assert_eq!((trail[0].action.as_str(), trail[0].detail.as_str()), ("detectors.update", "loop_repeats: 3 → 2, tool_errors_enabled: on → off"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_price_override_changes_what_runs_cost_and_a_reset_restores_it() {
+        let dir = scratch("reprice");
+        let now = now_ns();
+        let cost = |engine: &Engine, trace: &str| engine.inner.read().unwrap().traces[trace].summary.cost;
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            // 100k tokens in and 10k out on claude-fable-5: $1.00 + $0.50 at the built-in prices, over the $1 limit.
+            let call = |trace: &str, model: &str, at: u64| Span { model: Some(model.into()), input_tokens: 100_000, output_tokens: 10_000, ..chat(trace, "c1", at) };
+            engine.ingest(run("priced", now - 5_000_000_000, vec![call("priced", "claude-fable-5-1", now - 4_000_000_000)])).unwrap();
+            let local = call("local", "local-llama-3", now - 2_000_000_000);
+            engine.ingest(run("local", now - 3_000_000_000, vec![local])).unwrap();
+            assert!((cost(&engine, "priced") - 1.5).abs() < 1e-9);
+            assert_eq!(kinds(&engine, "priced"), ["cost"]);
+            assert!(engine.inner.read().unwrap().traces["local"].summary.unpriced);
+            assert_eq!(engine.unpriced().into_iter().collect::<Vec<_>>(), [("local-llama-3".to_string(), (1, 100_000, 10_000))]);
+
+            // Cut the price of one model to a fifth and give the unpriced one a price.
+            let mut table = Prices::builtin().table().to_vec();
+            for price in table.iter_mut().filter(|p| p.prefix == "claude-fable-5") {
+                (price.input, price.output) = (2.0, 10.0);
+            }
+            table.push(Price { prefix: "local-".into(), input: 0.25, output: 0.5, cache_read: None });
+            engine.set_prices(Prices::from_table(table).unwrap()).unwrap();
+            assert!((cost(&engine, "priced") - 0.3).abs() < 1e-9, "cost was {}", cost(&engine, "priced"));
+            assert!(kinds(&engine, "priced").is_empty(), "under the new price the run is no longer over the cost limit");
+            assert!(issue_kinds(&engine).is_empty());
+            assert!((cost(&engine, "local") - 0.03).abs() < 1e-9);
+            let inner = engine.inner.read().unwrap();
+            assert!(!inner.traces["local"].summary.unpriced);
+            assert_eq!(inner.traces["local"].spans.iter().find(|s| s.kind == Kind::Llm).unwrap().cost.map(|c| (c * 1e6).round()), Some(30_000.0));
+            drop(inner);
+            assert!(engine.unpriced().is_empty());
+            engine.maintain();
+        }
+        {
+            // The override is the data folder's prices.json, so it holds after a restart.
+            let engine = Engine::open(config(&dir)).unwrap();
+            assert!((cost(&engine, "priced") - 0.3).abs() < 1e-9);
+            assert!((cost(&engine, "local") - 0.03).abs() < 1e-9);
+            engine.set_prices(Prices::builtin()).unwrap();
+            assert!(!dir.join("prices.json").exists());
+            assert!((cost(&engine, "priced") - 1.5).abs() < 1e-9);
+            assert_eq!(kinds(&engine, "priced"), ["cost"]);
+            assert!(engine.inner.read().unwrap().traces["local"].summary.unpriced);
+            let trail = engine.audit(10);
+            assert_eq!(trail.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["prices.reset", "prices.update"]);
+            assert_eq!(trail[1].detail, "claude-fable-5: $10 in / $50 out → $2 in / $10 out, added local- at $0.25 in / $0.5 out");
+        }
+        assert!((cost(&Engine::open(config(&dir)).unwrap(), "priced") - 1.5).abs() < 1e-9);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retention_limits_apply_at_once_and_survive_a_restart() {
+        let dir = scratch("retention");
+        let now = now_ns();
+        let ids = |engine: &Engine| engine.inner.read().unwrap().order.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            for (id, hours_ago) in [("h30", 30), ("h20", 20), ("h10", 10), ("h2", 2), ("h1", 1)] {
+                engine.ingest(failing_tool(id, now - hours_ago * HOUR_NS - 60_000_000_000)).unwrap();
+            }
+            assert_eq!(engine.retention(), Retention { max_age_hours: None, max_runs: Some(1_000), max_disk_mb: Some(1_024) });
+
+            // What a twelve-hour limit would remove, before saving it.
+            let twelve = Retention { max_age_hours: Some(12), ..Retention::default() };
+            let (removal, segments, bytes) = engine.preview_retention(&twelve).unwrap();
+            assert_eq!((removal.runs, removal.spans, removal.runs_left), (2, 4, 3));
+            assert_eq!(removal.agents.get("support-agent"), Some(&2));
+            assert!(removal.oldest_ms < removal.newest_ms);
+            assert_eq!((segments, bytes), (0, 0), "the only segment is the one being written");
+            assert_eq!(ids(&engine).len(), 5, "a preview removes nothing");
+
+            engine.set_retention(&twelve).unwrap();
+            assert_eq!(ids(&engine), ["h10", "h2", "h1"]);
+            assert_eq!(engine.inner.read().unwrap().issues.values().next().unwrap().count, 3, "issues stop counting runs that are gone");
+            // A run that arrives already too old is not kept.
+            engine.ingest(failing_tool("stale", now - 40 * HOUR_NS)).unwrap();
+            assert_eq!(ids(&engine).len(), 3);
+
+            let two = Retention { max_age_hours: Some(12), max_runs: Some(2), max_disk_mb: None };
+            assert_eq!(engine.preview_retention(&two).unwrap().0.runs, 1);
+            engine.set_retention(&two).unwrap();
+            assert_eq!(ids(&engine), ["h2", "h1"]);
+            assert_eq!(engine.retention(), Retention { max_age_hours: Some(12), max_runs: Some(2), max_disk_mb: Some(1_024) });
+
+            assert!(engine.set_retention(&Retention { max_runs: Some(0), ..Retention::default() }).unwrap_err().contains("max_runs"));
+            assert!(engine.preview_retention(&Retention { max_age_hours: Some(0), ..Retention::default() }).is_err());
+            engine.maintain();
+        }
+        // The log still holds all six runs; the saved limits decide which come back.
+        let engine = Engine::open(Config { max_traces: 500, ..config(&dir) }).unwrap();
+        assert_eq!(engine.replay.spans, 12);
+        assert_eq!(ids(&engine), ["h2", "h1"]);
+        assert_eq!(engine.retention().max_runs, Some(2), "the saved limit, not the command line's 500");
+        // Lifting the age limit is saved as well.
+        engine.set_retention(&Retention { max_age_hours: None, max_runs: Some(2), max_disk_mb: Some(64) }).unwrap();
+        drop(engine);
+        assert_eq!(Engine::open(config(&dir)).unwrap().retention(), Retention { max_age_hours: None, max_runs: Some(2), max_disk_mb: Some(64) });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_prune_takes_runs_out_of_the_log_for_good() {
+        let dir = scratch("prune");
+        let now = now_ns();
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            for (id, hours_ago) in [("h30", 30), ("h20", 20), ("h10", 10), ("h2", 2)] {
+                let big = Span { output: Some("x".repeat(4_000)), ..chat(id, "c1", now - hours_ago * HOUR_NS + 1) };
+                engine.ingest(run(id, now - hours_ago * HOUR_NS, vec![big])).unwrap();
+            }
+            for bad in [Prune::default(), Prune { older_than_hours: Some(1), keep_newest: Some(1) }, Prune { older_than_hours: Some(0), ..Prune::default() }, Prune { keep_newest: Some(0), ..Prune::default() }] {
+                assert!(engine.preview_prune(&bad).is_err() && engine.prune(&bad).is_err(), "{bad:?}");
+            }
+            let older = Prune { older_than_hours: Some(15), ..Prune::default() };
+            let preview = engine.preview_prune(&older).unwrap();
+            assert_eq!((preview.runs, preview.spans, preview.runs_left), (2, 4, 2));
+            assert_eq!(engine.inner.read().unwrap().traces.len(), 4, "a preview removes nothing");
+
+            let (removed, before, after) = engine.prune(&older).unwrap();
+            assert_eq!(removed, preview);
+            assert!(after < before * 2 / 3, "the log shrank from {before} to {after}");
+            let inner = engine.inner.read().unwrap();
+            assert_eq!((inner.traces.len(), inner.spans), (2, 4));
+            assert!(inner.traces.contains_key("h10") && inner.traces.contains_key("h2"));
+            drop(inner);
+            // The log goes on taking runs after it was rewritten.
+            engine.ingest(run("new", now - 1_000_000, vec![])).unwrap();
+            assert_eq!(engine.audit(1)[0].action, "retention.prune");
+            engine.maintain();
+        }
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            assert_eq!(engine.replay.spans, 5, "the pruned runs are not on disk any more");
+            let (removed, _, _) = engine.prune(&Prune { keep_newest: Some(1), ..Prune::default() }).unwrap();
+            assert_eq!((removed.runs, removed.runs_left), (2, 1));
+            assert!((engine.inner.read().unwrap().traces["new"].summary.cost - 0.0).abs() < 1e-12);
+        }
+        let engine = Engine::open(config(&dir)).unwrap();
+        assert_eq!((engine.replay.spans, engine.inner.read().unwrap().traces.len()), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn intake_counts_what_arrived_in_the_last_minute() {
+        let mut rate = Rate::default();
+        rate.record(1_000, 5);
+        rate.record(1_000, 2);
+        rate.record(1_030, 4);
+        assert_eq!(rate.last_minute(1_030), (11, 3));
+        assert_eq!(rate.last_minute(1_059), (11, 3));
+        assert_eq!(rate.last_minute(1_060), (4, 1), "a second that is a minute old has dropped out");
+        // The slot of second 1,000 is reused sixty seconds later and must not carry the old count along.
+        rate.record(1_060, 1);
+        assert_eq!(rate.last_minute(1_060), (5, 2));
+        assert_eq!((rate.spans, rate.batches), (12, 4));
     }
 }

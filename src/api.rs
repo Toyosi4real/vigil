@@ -24,6 +24,8 @@ pub struct App {
     /// When set, ingest requests must carry it.
     pub key: Option<String>,
     pub demo: bool,
+    /// The digest of the admin key, when the server was started with one. Admin routes then require it.
+    pub admin: Option<[u8; 32]>,
     /// Turns true when the server is shutting down, so that open event streams end and let it.
     pub stop: tokio::sync::watch::Receiver<bool>,
 }
@@ -42,6 +44,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/issues/resolve", post(resolve))
         .route("/api/meta", get(meta))
         .route("/api/stream", get(stream))
+        .merge(crate::admin::routes(app.clone()))
         .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
@@ -53,7 +56,7 @@ fn asset(kind: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-fn problem(status: StatusCode, message: impl Into<String>) -> Response {
+pub fn problem(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
@@ -209,11 +212,12 @@ async fn overview(State(app): Shared, Query(params): Params) -> Json<Value> {
 
     let mut kpis = current.json();
     kpis["previous"] = previous.json();
+    let prices = app.engine.prices();
     Json(json!({
         "from_ns": from.to_string(), "step_ns": step.to_string(), "now_ns": now.to_string(), "kpis": kpis,
         "series": series.iter().enumerate().map(|(i, t)| { let mut v = t.json(); v["t"] = json!(((from + i as u64 * step) / 1_000_000) as u64); v }).collect::<Vec<_>>(),
         "models": models.iter().map(|(name, m)| json!({ "model": name, "calls": m.calls, "errors": m.errors, "tokens_in": m.tokens_in, "tokens_out": m.tokens_out, "cost": m.cost,
-            "priced": app.engine.prices.cost(name, 1, 1, 0).is_some(),
+            "priced": prices.cost(name, 1, 1, 0).is_some(),
             "p50_ms": m.latency.quantile(0.5) as f64 / 1_000.0, "p95_ms": m.latency.quantile(0.95) as f64 / 1_000.0 })).collect::<Vec<_>>(),
         "services": services.iter().map(|(name, t)| { let mut v = t.json(); v["service"] = json!(name); v }).collect::<Vec<_>>(),
         "open_issues": open.len(),
@@ -447,7 +451,7 @@ async fn meta(State(app): Shared) -> Json<Value> {
     }
     services.sort_unstable();
     models.sort_unstable();
-    let limits = &app.engine.config.limits;
+    let limits = app.engine.limits();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"), "demo": app.demo, "services": services, "models": models,
         "traces": inner.traces.len(), "spans": inner.spans, "segments": segments, "disk_bytes": bytes,
@@ -511,7 +515,7 @@ mod tests {
         let (stopping, stop) = tokio::sync::watch::channel(false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = Arc::new(App { engine, key: None, demo: false, stop: stop.clone() });
+        let app = Arc::new(App { engine, key: None, demo: false, admin: None, stop: stop.clone() });
         let mut asked = stop;
         let server = tokio::spawn(async move { axum::serve(listener, router(app)).with_graceful_shutdown(async move { let _ = asked.wait_for(|s| *s).await; }).await.unwrap() });
 
@@ -560,7 +564,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Arc::new(App { engine, key: None, demo: false, stop: tokio::sync::watch::channel(false).1 });
+        let app = Arc::new(App { engine, key: None, demo: false, admin: None, stop: tokio::sync::watch::channel(false).1 });
         tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
         let get = |path: &str| {
             let url = format!("{base}{path}");
@@ -625,7 +629,7 @@ mod tests {
         let serve = |engine: Arc<Engine>| async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let app = Arc::new(App { engine, key: Some("secret".into()), demo: false, stop: tokio::sync::watch::channel(false).1 });
+            let app = Arc::new(App { engine, key: Some("secret".into()), demo: false, admin: None, stop: tokio::sync::watch::channel(false).1 });
             tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
             base
         };
