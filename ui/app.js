@@ -280,7 +280,8 @@ async function traceDetail(id) {
     }));
   queueMicrotask(() => select(state.selected));
   return [
-    h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), h("span", { class: "num" }, t.trace_id.slice(0, 16)), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true))),
+    h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), h("span", { class: "num" }, t.trace_id.slice(0, 16)), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
+      h("a", { class: "btn act", href: `#/compare/${t.trace_id}` }, t.error || t.severity >= 2 ? "Where did it go wrong?" : "Compare with a healthy run")),
     h("div", { class: "facts" },
       h("div", null, h("label", null, "Outcome"), h("span", { style: `color:var(${t.error ? "--bad" : t.severity >= 2 ? "--warn" : "--good"});font-family:var(--sans)` }, t.error ? "Failed" : t.severity >= 2 ? "Problem found" : "Healthy")),
       h("div", null, h("label", null, "Duration"), h("span", null, fmt.ms(t.duration_ms))),
@@ -293,6 +294,135 @@ async function traceDetail(id) {
   ];
 }
 function pretty(text) { try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; } }
+
+// ---------- run comparison ----------
+// "Where did it go wrong?": a run beside the healthy run most like it, lined up step by step by the server.
+const apart = (ms) => { const sec = Math.round(ms / 1000); return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.round(sec / 60)}m` : sec < 172800 ? `${Math.floor(sec / 3600)}h ${Math.round((sec % 3600) / 60)}m` : `${Math.round(sec / 86400)}d`; };
+const several = (n, one, many) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
+const outcomeWord = (t) => (t.error ? "Failed" : t.severity >= 2 ? "Problem found" : "Healthy");
+const stepBadge = { failed: ["s3", "failed"], truncated: ["s2", "cut off"], empty: ["s2", "empty"], repeat: ["s2", "repeat"] };
+const turnWord = (finish) => (!finish ? "" : /tool|function/.test(finish) ? "asked for a tool" : /stop|end_turn/.test(finish) ? "answered" : /length|max_tokens/.test(finish) ? "hit the output limit" : finish);
+
+function comparePicker(id, data) {
+  const paste = h("input", { type: "search", placeholder: "Paste a run id", "aria-label": "Id of the run to compare with", spellcheck: "false" });
+  const submit = () => { const other = paste.value.trim().toLowerCase(); if (other) go("compare", `${id}/${encodeURIComponent(other)}`); };
+  paste.addEventListener("keydown", (event) => { if (event.key === "Enter") submit(); });
+  const current = data.baseline?.summary.trace_id;
+  const options = data.alternatives || [];
+  const pick = options.length > 1 && h("select", { "aria-label": "Healthy run to compare with", onchange: (e) => go("compare", e.target.value === options[0].trace_id ? id : `${id}/${e.target.value}`) },
+    options.map((c, i) => h("option", { value: c.trace_id, selected: c.trace_id === current }, `${i === 0 ? "Best match" : "Healthy run"} · ${fmt.ago(c.start_ms)} · ${several(c.steps, "step", "steps")}, first ${c.shared_prefix} the same`)));
+  return h("div", { class: "picker" }, pick, paste, h("button", { class: "btn", type: "button", onclick: submit }, "Compare"),
+    current && h("a", { class: "btn", href: `#/compare/${current}/${id}`, title: "Put the other run on the left" }, "Swap sides"));
+}
+
+function compareStep(step, tone, longest) {
+  if (!step) return h("div", { class: "cstep none" }, "no matching step");
+  const badge = stepBadge[step.outcome] || (step.finding && ["s2", "flagged"]);
+  const sub = step.error ? step.error
+    : step.kind === "llm" ? [`${fmt.count(step.input_tokens)} in · ${fmt.count(step.output_tokens)} out`, step.cost != null && fmt.usd(step.cost), turnWord(step.finish)].filter(Boolean).join(" · ")
+    : step.args || "arguments not recorded";
+  return h("div", { class: `cstep ${tone}` },
+    h("div", { class: "l1" }, h("i", { class: `k ${step.kind}` }), h("span", { class: "n" }, step.n), h("b", { title: step.name }, step.kind === "llm" ? "Model call" : step.name), badge && h("span", { class: `tag ${badge[0]}` }, badge[1]), h("span", { class: "took" }, fmt.ms(step.duration_us / 1000))),
+    h("div", { class: "l2" + (step.error ? " err" : "") }, step.kind === "llm" && !step.error ? [h("span", { class: "who" }, step.name), " · ", sub] : sub),
+    h("div", { class: "meter" }, h("i", { class: step.error ? "err" : step.kind, style: `width:${Math.max(1.5, (step.duration_us / longest) * 100)}%` })));
+}
+
+function compareDetail(step, whose) {
+  if (!step) return h("div", { class: "cfacts none" }, h("label", null, whose), "No step here.");
+  const fact = (label, value) => value != null && value !== "" && [h("dt", null, label), h("dd", { title: String(value) }, String(value))];
+  return h("div", { class: "cfacts" }, h("label", null, `${whose} · step ${step.n}`),
+    step.error && h("pre", { class: "err" }, step.error),
+    step.finding && h("div", { class: "why" }, step.finding),
+    h("dl", null, fact(step.kind === "llm" ? "Model" : step.kind === "tool" ? "Tool" : "Step", step.name), fact("Started", "+" + fmt.ms(step.offset_us / 1000)), fact("Took", fmt.ms(step.duration_us / 1000)),
+      step.kind === "llm" && [fact("Tokens in", step.input_tokens.toLocaleString("en-US")), fact("Tokens out", step.output_tokens.toLocaleString("en-US")), fact("Cost", step.cost == null ? "no price for this model" : fmt.usd(step.cost)), fact("Stopped because", step.finish)]),
+    step.kind !== "llm" && (step.args ? [h("h4", null, "Arguments"), h("pre", null, pretty(step.args))] : h("p", { class: "quiet" }, "The exporter did not record this call's arguments.")));
+}
+
+function compareDelta(label, mine, theirs, format, known = true) {
+  const diff = mine - theirs, ratio = theirs > 0 ? mine / theirs : null;
+  const even = !known || Math.abs(diff) <= Math.abs(theirs) * 0.05 || (mine === 0 && theirs === 0);
+  const chip = !known ? h("b", null, "no price") : even ? h("b", null, "about the same") : h("b", { class: diff > 0 ? "up-bad" : "down-good" }, (diff > 0 ? "+" : "−") + format(Math.abs(diff)) + (ratio && (ratio >= 1.5 || ratio <= 0.67) ? ` · ${ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1)}×` : ""));
+  return h("div", null, h("label", null, label), h("span", null, known ? format(mine) : "no price"), h("div", { class: "delta" }, chip, known && `against ${format(theirs)}`));
+}
+
+async function comparison(arg) {
+  const [id, picked] = arg.split("/");
+  const data = await api(`compare/${id}`, { with: picked ? decodeURIComponent(picked) : "" });
+  const mine = data.subject, theirs = data.baseline, t = mine.summary;
+  const troubled = t.error || t.severity >= 2;
+  document.getElementById("title").textContent = troubled ? "Where did it go wrong?" : "Run comparison";
+  const crumbs = h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), h("a", { href: `#/traces/${t.trace_id}`, class: "num" }, t.trace_id.slice(0, 16)), h("span", null, "›"), h("span", null, "Compare"), h("span", null, "·"), h("span", null, t.service));
+  if (data.status !== "ok") {
+    return [crumbs, h("div", { class: "card verdict quiet" },
+      h("div", { class: "eyebrow" }, data.status === "no_baseline" ? "No healthy run to compare with" : "Not enough was recorded to compare"),
+      h("h2", null, data.message),
+      h("div", { class: "basis" }, h("p", null, data.status === "no_baseline" ? "Vigil only compares a run with a healthy run of the same agent doing the same job. To compare with any other run, give its id." : "A comparison needs model calls or tool calls on both runs."), comparePicker(id, data)))];
+  }
+  const b = theirs.summary, rows = data.rows, split = data.divergence, other = theirs.healthy ? "the healthy run" : "the other run";
+  const longest = Math.max(1, ...mine.steps.map((x) => x.duration_us), ...theirs.steps.map((x) => x.duration_us));
+  const went = (tail) => tail.steps === 0 ? "Nothing more: it had already finished." : [several(tail.model_calls, "model call", "model calls"), several(tail.tool_calls, "tool call", "tool calls") + (tail.failed ? ` (${tail.failed} failed)` : ""), `${fmt.count(tail.tokens)} tokens`, fmt.ms(tail.duration_us / 1000)].join(" · ");
+  const chosen = data.chosen === "auto"
+    ? `Compared with the healthy run of ${t.service} most like this one: it started ${apart(data.selection.apart_ms)} ${data.selection.earlier ? "earlier" : "later"} and ${data.selection.shared_prefix ? `begins with the same ${several(data.selection.shared_prefix, "step", "steps")}` : "has no first step in common"}. ${several(data.selection.considered, "healthy run", "healthy runs")} nearest in time ${data.selection.considered === 1 ? "was" : "were"} weighed.`
+    : `Compared with a run chosen by id${theirs.healthy ? "" : ", which is not a healthy run"}.`;
+  const verdict = h("div", { class: `card verdict ${split ? "" : "calm"}` },
+    split
+      ? [h("div", { class: "eyebrow" }, h("i", { class: "dot err" }), `First divergence · row ${split.row + 1} of ${rows.length}`, rows[split.row].a != null && h("span", null, `step ${mine.steps[rows[split.row].a].n} of this run`)),
+        h("h2", null, split.headline),
+        h("div", { class: "since" }, h("div", null, h("label", null, "From there, this run"), h("span", null, went(split.after.subject))), h("div", null, h("label", null, `From there, ${other}`), h("span", null, went(split.after.baseline))))]
+      : [h("div", { class: "eyebrow" }, h("i", { class: "dot" }), "No divergence"),
+        h("h2", null, `Both runs took the same ${several(rows.length, "step", "steps")} with the same outcomes.`),
+        data.widest && h("div", { class: "since" }, h("div", { style: "grid-column:1/-1" }, h("label", null, "Where the time differs most"), h("span", null, `Row ${data.widest.row + 1} took ${fmt.ms(data.widest.subject_us / 1000)} here and ${fmt.ms(data.widest.baseline_us / 1000)} in ${other}.`)))],
+    h("div", { class: "basis" }, h("p", null, chosen), comparePicker(id, data)));
+
+  const open = new Set(split ? [split.row] : []);
+  const list = h("div", { class: "cmp" });
+  const mark = { same: "=", differs: "≠", replaced: "≠", extra: "+", missing: "−" };
+  const says = { same: "The same step with the same outcome", differs: "The same step, with a different result", replaced: "A different step in the same place", extra: "Only this run has this step", missing: `Only ${other} has this step` };
+  const unfolded = new Set();
+  const folds = { same: "that are the same in both runs", extra: "that only this run has", missing: `that only ${other} has` };
+  const draw = () => {
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      const parting = split && i === split.row;
+      if (parting) out.push(h("div", { class: "split" }, "The runs part here"));
+      // A long stretch of one kind folds down to its first and last two rows. The row where the runs part always shows.
+      let end = i + 1;
+      while (!parting && folds[rows[i].kind] && end < rows.length && rows[end].kind === rows[i].kind && !(split && end === split.row)) end++;
+      if (end - i > 8 && !unfolded.has(i)) {
+        const start = i;
+        out.push(line(i), line(i + 1), h("button", { class: "fold", type: "button", onclick: () => { unfolded.add(start); draw(); } }, `Show ${end - i - 4} more steps ${folds[rows[i].kind]}`), line(end - 2), line(end - 1));
+      } else {
+        for (let at = i; at < end; at++) out.push(line(at));
+      }
+      i = end - 1;
+    }
+    list.replaceChildren(...out.flat());
+  };
+  const line = (at) => {
+    const row = rows[at], x = row.a != null ? mine.steps[row.a] : null, y = row.b != null ? theirs.steps[row.b] : null;
+    const first = split && at === split.row, differs = row.kind !== "same";
+    const el = pressable(h("div", { class: `cmp-row${first ? " first" : ""}${open.has(at) ? " open" : ""}`, "aria-expanded": String(open.has(at)), title: says[row.kind], onclick: () => { open.has(at) ? open.delete(at) : open.add(at); draw(); } },
+      compareStep(x, differs ? (first ? "off" : "drift") : "", longest),
+      h("div", { class: "join" }, h("i", { class: differs ? (first ? "d" : "w") : "" }, mark[row.kind])),
+      compareStep(y, differs ? "ref" : "", longest)));
+    return open.has(at) ? [el, h("div", { class: "cmp-detail" }, compareDetail(x, "This run"), h("div", null), compareDetail(y, theirs.healthy ? "Healthy run" : "Other run"))] : [el];
+  };
+  draw();
+  const head = (label, summary, steps) => h("div", null, statusDot(summary), h("b", null, label), h("span", { class: "tag" }, outcomeWord(summary)), h("span", { class: "meta" }, `${several(steps.length, "step", "steps")} · ${fmt.ago(summary.start_ms)}`), h("a", { href: `#/traces/${summary.trace_id}`, title: summary.trace_id }, "Open run"));
+  return [
+    crumbs, verdict,
+    h("div", { class: "facts four" },
+      compareDelta("Cost", t.cost, b.cost, fmt.usd, !((t.unpriced && !t.cost) || (b.unpriced && !b.cost))),
+      compareDelta("Duration", t.duration_ms, b.duration_ms, fmt.ms),
+      compareDelta("Tokens in and out", t.input_tokens + t.output_tokens, b.input_tokens + b.output_tokens, fmt.count),
+      compareDelta("Model and tool calls", t.llm_calls + t.tool_calls, b.llm_calls + b.tool_calls, (n) => String(Math.round(n)))),
+    h("div", { class: "card" },
+      h("header", null, h("h2", null, "Step by step"), h("div", { class: "legend" }, h("span", null, h("i", { style: "background:var(--accent)" }), "Model"), h("span", null, h("i", { style: "background:var(--tool)" }), "Tool"), h("span", null, `${data.same} of ${rows.length} rows the same`))),
+      h("div", { class: "cmp-head" }, head("This run", t, mine.steps), h("div", null), head(theirs.healthy ? "Healthy run" : "Other run", b, theirs.steps)),
+      list),
+    data.notes.length > 0 && h("ul", { class: "notes" }, data.notes.map((note) => h("li", null, note))),
+  ];
+}
 
 async function issues() {
   const data = await api("issues", { status: state.tab, service: state.service });
@@ -307,7 +437,7 @@ async function issues() {
         h("h3", null, h("i", { class: `dot s${issue.severity}` }), h("span", null, issue.title)),
         h("p", null, issue.detail),
         h("div", { class: "meta" }, h("span", { class: `tag s${issue.severity}` }, severityWord[issue.severity]), h("span", null, issue.service), h("span", { class: "num" }, `${fmt.count(issue.count)} ${issue.count === 1 ? "run" : "runs"}`), h("span", null, `first ${fmt.ago(issue.first_seen_ms)}`), h("span", null, `last ${fmt.ago(issue.last_seen_ms)}`),
-          h("a", { href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}` }, "See the runs"), issue.samples[0] && h("a", { href: `#/traces/${issue.samples[0]}` }, "Open the latest"))),
+          h("a", { href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}` }, "See the runs"), issue.samples[0] && h("a", { href: `#/traces/${issue.samples[0]}` }, "Open the latest"), issue.samples[0] && h("a", { href: `#/compare/${issue.samples[0]}` }, "Where did it go wrong?"))),
       trend(issue.trend, colour(issue.severity)),
       h("button", { class: "btn", onclick: () => act(issue) }, issue.resolved ? "Reopen" : "Mark resolved")))
       : empty(state.tab === "open" ? "No open issues" : "Nothing resolved yet", state.tab === "open" ? "Vigil has not found a problem in the runs it holds." : "Issues you mark resolved are listed here, and reopen by themselves if they happen again."))];
@@ -339,10 +469,11 @@ async function render(quiet) {
   const ticket = ++drawing;
   const [title, page] = pages[state.page] || pages.overview;
   const detail = state.page === "traces" && state.arg && !state.arg.startsWith("issue=");
-  if (!detail) document.getElementById("title").textContent = title;
-  for (const link of document.querySelectorAll("#nav a")) link.classList.toggle("on", link.dataset.page === state.page);
+  const comparing = state.page === "compare" && state.arg;
+  if (!detail && !comparing) document.getElementById("title").textContent = title;
+  for (const link of document.querySelectorAll("#nav a")) link.classList.toggle("on", link.dataset.page === (comparing ? "traces" : state.page));
   try {
-    const nodes = detail ? await traceDetail(state.arg) : await page();
+    const nodes = detail ? await traceDetail(state.arg) : comparing ? await comparison(state.arg) : await page();
     if (ticket !== drawing) return;
     const focused = document.activeElement?.getAttribute?.("type") === "search" ? [document.activeElement.selectionStart] : null;
     // A live redraw replaces every row; whoever is tabbing through the links should not be thrown back to the top.
@@ -402,7 +533,7 @@ addEventListener("hashchange", route);
 
 // Live updates: the server pushes a line for every run that changes; the page redraws at most every few seconds.
 const live = document.getElementById("live");
-const redraw = debounce(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
+const redraw = debounce(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && state.page !== "compare" && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
 function connect() {
   const source = new EventSource("/api/stream");
   source.onopen = () => { live.classList.add("on"); live.lastElementChild.textContent = "Live"; };
@@ -410,6 +541,6 @@ function connect() {
   source.onerror = () => { live.classList.remove("on"); live.lastElementChild.textContent = "Reconnecting"; };
 }
 connect();
-setInterval(() => { if (!document.hidden && state.page !== "traces") render(true); }, 30000);
+setInterval(() => { if (!document.hidden && state.page !== "traces" && state.page !== "compare") render(true); }, 30000);
 refreshMeta();
 route();

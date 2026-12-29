@@ -48,6 +48,20 @@ Findings that share a cause are grouped into one issue, with a count, first and 
 
 ![Issues](docs/issues.png)
 
+## Where did it go wrong?
+
+A finding says what happened. The comparison shows where. Open it from any run or issue and Vigil puts the run beside a healthy run of the same agent and points at the first step where the two part ways.
+
+![Run comparison](docs/compare.png)
+
+- **Choosing the healthy run.** Vigil looks at up to 200 healthy runs of the same agent doing the same job, nearest in time first, and takes the one that begins with the most steps in common, then the one that lines up best overall, then the nearest. The view says which run it chose and why, and offers the runners-up.
+- **Lining the runs up.** Each run is reduced to its model calls, tool calls and retrievals in order, and the two lists are aligned the way a diff aligns two texts (Needleman–Wunsch). A step that only one run has leaves a gap beside it and does not push everything after it out of line.
+- **The first divergence.** Two steps that line up still differ if one failed, was cut off, returned nothing, repeated the call before it with identical arguments, was flagged by a detector, used another model, or asked for a tool where the other gave its answer. The first such row, or the first step only one run has, is the divergence, stated in a sentence: "The call to web_search was repeated here with the same arguments as the call before it. The healthy run did not repeat it."
+- **From there on.** What each run did after that point (model calls, tool calls, failures, tokens, time), and the difference in cost, duration, tokens and calls between the two runs as a whole. Click any row for both steps' arguments, error, tokens and cost.
+- **Any two runs.** Paste a run id to compare with a run of your choice, healthy or not, and swap sides.
+
+It does not guess. When no healthy run of that agent is held it says so instead of comparing with something unlike it, and when a run has no model or tool calls recorded it says there are no steps to line up. Where tool arguments were not recorded, it notes that a repeated call cannot be told from a new one.
+
 ## How it works
 
 ```
@@ -62,6 +76,7 @@ OTLP/HTTP JSON ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 - **Durability.** A batch is written before the request is answered and flushed to disk within 200 ms, so a power cut can lose at most that window. A killed process loses nothing that was acknowledged.
 - **Percentiles** (`src/hist.rs`). Latency goes into a log-linear histogram with 16 buckets per doubling, which keeps the median and 95th percentile within about 6% using 1,024 counters, and merges exactly across time buckets.
 - **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix. A model with no price is shown as unpriced and never guessed. Put a `prices.json` in the data folder to replace the table.
+- **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
 - **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint.
 - **Dashboard** (`ui/`). Plain HTML, CSS and JavaScript compiled into the binary. Charts are drawn as SVG by hand. Text from traces is always inserted as text, never as HTML.
 
@@ -74,7 +89,7 @@ On an Apple-silicon laptop, release build, one client sending one run per reques
 | Ingest | 3,000 runs (24,410 spans) in 0.60 s |
 | Disk | 12.2 MB for those runs, about 500 bytes a span |
 | Recovery | After `kill -9` and a log cut mid-record: 24,398 of 24,410 spans loaded, the one torn record dropped |
-| Binary | 2.9 MB |
+| Binary | 3.0 MB |
 
 These are single runs on one machine, not a benchmark suite.
 
@@ -96,6 +111,7 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 | `GET /api/overview?range=24h&service=` | Headline figures, time series, per-model and per-agent totals |
 | `GET /api/traces?range=&service=&status=&model=&q=&min_ms=&issue=&before=&limit=` | Runs, newest first. `status` is `error`, `flagged` or `ok`; `before` is a start time in Unix milliseconds, for paging back; `limit` is at most 500 |
 | `GET /api/traces/{id}` | One run with its spans and findings |
+| `GET /api/compare/{id}?with=` | The run lined up against the most comparable healthy run of the same agent, or against the run named in `with`. `status` is `ok` (with `rows`, `divergence`, both runs' steps, and how the baseline was chosen), `no_baseline` or `not_enough`, the last two with a `message` saying why |
 | `GET /api/issues?status=open&service=` | Grouped findings. `status` is `open`, `resolved` or `all` |
 | `POST /api/issues/resolve` | `{"fingerprint": "...", "resolved": true}` |
 | `GET /api/meta` | Version, agents and models seen, runs and spans held, disk use, and the detector limits |
@@ -107,7 +123,7 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 cargo test
 ```
 
-47 tests cover the command line, the log (ordering, torn records, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+63 tests cover the command line, the log (ordering, torn records, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 ## Limits
 
