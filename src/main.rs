@@ -250,10 +250,26 @@ fn send(mut args: Args) -> Result<(), String> {
         if let Some(key) = &key {
             request = request.set("authorization", &format!("Bearer {key}"));
         }
-        request.send_string(&body).map_err(|e| format!("after {sent} trace(s), {endpoint} answered: {e}"))?;
+        request.send_string(&body).map_err(|error| refusal(error, &endpoint, sent, key.is_some()))?;
     }
     println!("vigil: sent {count} simulated trace(s) to {endpoint}");
     Ok(())
+}
+
+/// Why a send stopped, and what to do about it.
+fn refusal(error: ureq::Error, endpoint: &str, sent: u64, with_key: bool) -> String {
+    let so_far = if sent > 0 { format!("after {sent} trace(s), ") } else { String::new() };
+    match error {
+        ureq::Error::Status(401, _) if with_key => format!("{so_far}{endpoint} refused the key given with --key. Check it against the keys on the server's Admin page"),
+        ureq::Error::Status(401, _) => format!("{so_far}{endpoint} wants an ingest key. Give it with --key <secret>"),
+        ureq::Error::Status(code, response) => {
+            // Vigil says what was wrong in the body's "error"; anything else at that address is shown as it came.
+            let body = response.into_string().unwrap_or_default();
+            let said = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| body.chars().take(200).collect());
+            format!("{so_far}{endpoint} answered {code}{}{said}. Is --url the address of a Vigil server?", if said.is_empty() { "" } else { ": " })
+        }
+        ureq::Error::Transport(transport) => format!("{so_far}could not reach {endpoint}: {transport}. Start Vigil with `vigil serve`, or give its address with --url"),
+    }
 }
 
 #[cfg(test)]

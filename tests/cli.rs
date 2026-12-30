@@ -10,11 +10,10 @@ fn scratch(label: &str) -> std::path::PathBuf {
     dir
 }
 
-#[test]
-fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
-    let dir = scratch("serve");
+/// Starts `vigil serve` on a port the system picks. Returns the process, the rest of its output, and its address.
+fn serve(dir: &std::path::Path, more: &[&str]) -> (std::process::Child, BufReader<std::process::ChildStdout>, String) {
     let mut server = Command::new(env!("CARGO_BIN_EXE_vigil"))
-        .args(["serve", "--port", "0", "--data"]).arg(&dir)
+        .args(["serve", "--port", "0", "--data"]).arg(dir).args(more)
         .env_remove("VIGIL_ADMIN_KEY").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut out = BufReader::new(server.stdout.take().unwrap());
     let mut line = String::new();
@@ -22,6 +21,18 @@ fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
     // With --port 0 the system chooses the port, so the line must name the one it chose.
     let base = line.split_whitespace().find(|word| word.starts_with("http://")).unwrap_or_else(|| panic!("no address in {line:?}")).to_string();
     assert!(!base.ends_with(":0"), "{line}");
+    (server, out, base)
+}
+
+fn stop(mut server: std::process::Child) {
+    assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
+    assert!(server.wait().unwrap().success(), "a server asked to stop exits with success");
+}
+
+#[test]
+fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
+    let dir = scratch("serve");
+    let (server, mut out, base) = serve(&dir, &[]);
     let meta: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/api/meta")).call().unwrap().into_string().unwrap()).unwrap();
     assert_eq!((meta["version"].as_str(), meta["traces"].as_u64()), (Some(env!("CARGO_PKG_VERSION")), Some(0)));
 
@@ -31,8 +42,7 @@ fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
     assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another Vigil"), "{second:?}");
 
     // SIGTERM, as `kill`, systemd and container runtimes send it.
-    assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
-    assert!(server.wait().unwrap().success(), "a server asked to stop exits with success");
+    stop(server);
     let mut rest = String::new();
     out.read_to_string(&mut rest).unwrap();
     assert!(rest.contains("stopped cleanly"), "{rest}");
@@ -57,4 +67,29 @@ fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
         assert_eq!(code, Some(1), "{args:?}");
         assert!(error.starts_with("vigil: ") && error.contains(said), "{args:?} said {error:?}");
     }
+}
+
+#[test]
+fn send_delivers_runs_and_says_what_to_do_when_it_cannot() {
+    let dir = scratch("send");
+    let (server, _out, base) = serve(&dir, &["--key", "s3cret-for-ingest"]);
+    let send = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["send", "--count", "3"]).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    };
+    let (ok, said) = send(&["--url", &base]);
+    assert!(!ok && said.contains("wants an ingest key") && said.contains("--key <secret>"), "{said}");
+    let (ok, said) = send(&["--url", &base, "--key", "a-guess"]);
+    assert!(!ok && said.contains("refused the key"), "{said}");
+    let (ok, said) = send(&["--url", &base, "--key", "s3cret-for-ingest"]);
+    assert!(ok && said.contains("sent 3 simulated trace(s)"), "{said}");
+    let meta: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/api/meta")).call().unwrap().into_string().unwrap()).unwrap();
+    assert_eq!(meta["traces"], 3);
+    // Something that is not Vigil at that address, and nothing at all.
+    let (ok, said) = send(&["--url", &format!("{base}/api/meta")]);
+    assert!(!ok && said.contains("answered 404") && said.contains("--url"), "{said}");
+    stop(server);
+    let (ok, said) = send(&["--url", &base]);
+    assert!(!ok && said.contains("could not reach") && said.contains("vigil serve"), "{said}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
