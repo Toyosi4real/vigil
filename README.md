@@ -6,7 +6,7 @@ An agent can call the same tool seven times in a row, get an error back from a t
 
 ![Overview](docs/overview.png)
 
-It is written in Rust, stores data in its own append-only log, and serves its dashboard from the same 3 MB executable. There is no database to run and no front-end build.
+It is written in Rust, stores data in its own append-only log, and serves its dashboard from the same 4 MB executable. There is no database to run and no front-end build.
 
 ## Try it
 
@@ -130,10 +130,10 @@ On an Apple-silicon laptop, release build, one client sending one run per reques
 
 | | |
 |---|---|
-| Ingest | 3,000 runs (24,410 spans) in 0.60 s |
+| Ingest | 3,000 runs (24,410 spans) in 0.60 s; one run of 40,000 steps, sent 5,000 at a time, in 0.32 s |
 | Disk | 12.2 MB for those runs, about 500 bytes a span |
 | Recovery | After `kill -9` and a log cut mid-record: 24,398 of 24,410 spans loaded, the one torn record dropped |
-| Binary | 3.0 MB |
+| Binary | 4.0 MB |
 
 These are single runs on one machine, not a benchmark suite.
 
@@ -189,11 +189,13 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 cargo test
 ```
 
-107 tests cover the command line, the log (ordering, torn records, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+127 tests cover the command line, the log (ordering, torn records, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, and a prune that leaves the log holding only what remains; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 against its published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
 
-Five of them run the built binary itself: `serve` on a port the system picks, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, with or without anyone reading its output; each mistake on the command line named with a non-zero exit; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
+Alerts are tested against a listener on the same machine: a new critical issue announced once, a failure whose retry arrives held back, a message refused or redirected and tried again, nothing sent while alerts are off or for issues from before a restart, and no webhook path in the audit trail or an error.
+
+Seven of them run the built binary itself: `serve` on a port the system picks, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, with or without anyone reading its output and with a client stalled halfway through a request; help and the version; each mistake on the command line named with a non-zero exit; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
 
 ## Limits
 
