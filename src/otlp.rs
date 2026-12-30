@@ -23,13 +23,32 @@ fn text(value: &Value) -> Option<String> {
             });
         }
     }
-    if let Some(items) = value.get("arrayValue").and_then(|a| a.get("values")).and_then(Value::as_array) {
-        return Some(items.iter().filter_map(text).collect::<Vec<_>>().join(","));
+    if let Some(items) = value.get("arrayValue") {
+        let items = items.get("values").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        // A list of plain values, such as finish reasons, reads best as one; messages and the like are kept as JSON.
+        if items.iter().all(|item| item.get("arrayValue").is_none() && item.get("kvlistValue").is_none()) {
+            return Some(items.iter().filter_map(text).collect::<Vec<_>>().join(","));
+        }
     }
-    if let Some(v) = value.get("kvlistValue") {
-        return Some(v.to_string());
+    (value.get("arrayValue").is_some() || value.get("kvlistValue").is_some()).then(|| plain(value).to_string())
+}
+
+/// The value itself, out of OTLP's wrapping: `{"kvlistValue": {"values": [{"key": "id", "value": {"intValue": "7"}}]}}`
+/// is `{"id": 7}`. Exporters send tool arguments and messages this way when they record them as structures.
+fn plain(value: &Value) -> Value {
+    let values = |name: &str| value.get(name).map(|list| list.get("values").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default());
+    if let Some(items) = values("arrayValue") {
+        return items.iter().map(plain).collect();
     }
-    None
+    if let Some(items) = values("kvlistValue") {
+        return Value::Object(items.iter().filter_map(|item| Some((item.get("key")?.as_str()?.to_string(), item.get("value").map(plain).unwrap_or(Value::Null)))).collect());
+    }
+    match (value.get("intValue"), value.as_object().and_then(|typed| typed.values().next())) {
+        // A 64-bit number travels as a string.
+        (Some(Value::String(digits)), _) => digits.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(digits.as_str())),
+        (_, Some(inner)) => inner.clone(),
+        _ => Value::Null,
+    }
 }
 
 fn attributes(value: Option<&Value>) -> BTreeMap<String, String> {
@@ -270,6 +289,22 @@ mod tests {
         // Where a span carries both conventions, the GenAI operation decides.
         let both = span(json!([attr("openinference.span.kind", json!({ "stringValue": "CHAIN" })), attr("gen_ai.operation.name", json!({ "stringValue": "chat" }))]));
         assert_eq!(both.kind, Kind::Llm);
+    }
+
+    #[test]
+    fn arguments_and_messages_recorded_as_structures_are_kept_as_plain_json() {
+        let args = json!({ "kvlistValue": { "values": [
+            { "key": "order", "value": { "intValue": "7" } }, { "key": "note", "value": { "stringValue": "say \"hi\"" } }, { "key": "rush", "value": { "boolValue": true } },
+            { "key": "items", "value": { "arrayValue": { "values": [{ "stringValue": "a" }, { "doubleValue": 1.5 }] } } }, { "key": "none", "value": {} } ] } });
+        let messages = json!({ "arrayValue": { "values": [{ "kvlistValue": { "values": [{ "key": "role", "value": { "stringValue": "user" } }] } }] } });
+        let body = request(json!({ "traceId": "aa", "spanId": "bb", "name": "t", "startTimeUnixNano": 10, "endTimeUnixNano": 20, "attributes": [
+            { "key": "gen_ai.tool.name", "value": { "stringValue": "ship" } }, { "key": "gen_ai.tool.call.arguments", "value": args }, { "key": "gen_ai.input.messages", "value": messages },
+            { "key": "tags", "value": { "arrayValue": { "values": [{ "stringValue": "x" }, { "intValue": "2" }] } } }, { "key": "nothing", "value": { "arrayValue": {} } }] }));
+        let span = &parse(&body).unwrap().0[0];
+        let read = |text: &Option<String>| serde_json::from_str::<Value>(text.as_deref().unwrap()).unwrap();
+        assert_eq!(read(&span.tool_args), json!({ "order": 7, "note": "say \"hi\"", "rush": true, "items": ["a", 1.5], "none": null }));
+        assert_eq!(read(&span.input), json!([{ "role": "user" }]));
+        assert_eq!((span.attrs["tags"].as_str(), span.attrs["nothing"].as_str()), ("x,2", ""), "a list of plain values stays a plain list");
     }
 
     #[test]
