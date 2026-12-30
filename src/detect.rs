@@ -4,6 +4,7 @@
 
 use crate::model::{Kind, Span};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Finding {
@@ -168,11 +169,13 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
         i = j;
     }
 
-    // Tool failures, and what became of them.
+    // Tool failures, and what became of them. Where each tool last worked is worked out once: looking ahead from every
+    // failure would take seconds a batch on a run with tens of thousands of them.
+    let last_good: HashMap<&str, usize> = tools.iter().enumerate().filter(|(_, span)| span.error.is_none()).map(|(index, span)| (tool_name(span), index)).collect();
     for (index, span) in tools.iter().enumerate().filter(|_| limits.tool_errors_enabled) {
         let Some(message) = &span.error else { continue };
         let tool = tool_name(span);
-        let recovered = tools[index + 1..].iter().any(|later| tool_name(later) == tool && later.error.is_none());
+        let recovered = last_good.get(tool).is_some_and(|last| *last > index);
         let (kind, severity, title, detail) = if recovered {
             ("tool_retry", 1, format!("{tool} failed, then succeeded on a retry"), "A later call to the same tool worked. Worth watching if it becomes frequent.")
         } else if !failed {
@@ -184,10 +187,11 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     }
 
     // Model calls that failed outright.
+    let last_answered = calls.iter().rposition(|span| span.error.is_none());
     for (index, span) in calls.iter().enumerate().filter(|_| limits.model_errors_enabled) {
         let Some(message) = &span.error else { continue };
         let model = span.model.as_deref().unwrap_or("model");
-        let recovered = calls[index + 1..].iter().any(|later| later.error.is_none());
+        let recovered = last_answered.is_some_and(|last| last > index);
         found.push(Finding {
             kind: if recovered { "model_retry" } else { "model_error" },
             severity: if recovered { 1 } else { 2 },

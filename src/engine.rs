@@ -287,6 +287,25 @@ fn findings(spans: &[Span], limits: &Limits) -> Vec<Finding> {
     detect(spans, failed, cost, limits)
 }
 
+/// Adds a batch's spans to a run's. The same span sent twice (a retried export) replaces the first copy, in its place.
+fn merge(held: &mut Vec<Span>, incoming: Vec<Span>) {
+    let mut latest: HashMap<String, (usize, Span)> = HashMap::with_capacity(incoming.len());
+    for (index, span) in incoming.into_iter().enumerate() {
+        match latest.get_mut(&span.span_id) {
+            Some((_, copy)) => *copy = span,
+            None => { latest.insert(span.span_id.clone(), (index, span)); }
+        }
+    }
+    for span in held.iter_mut() {
+        if let Some((_, copy)) = latest.remove(&span.span_id) {
+            *span = copy;
+        }
+    }
+    let mut new: Vec<(usize, Span)> = latest.into_values().collect();
+    new.sort_unstable_by_key(|(index, _)| *index);
+    held.extend(new.into_iter().map(|(_, span)| span));
+}
+
 /// Puts a run into the issue of each finding it has.
 fn file(issues: &mut HashMap<String, Issue>, id: &str, summary: &Summary, findings: &[Finding]) {
     let mut seen = HashSet::new();
@@ -444,13 +463,7 @@ impl Engine {
                 None => (Vec::new(), None, Vec::new()),
             };
             let before = spans.len();
-            for span in incoming {
-                // The same span sent twice (a retried export) replaces the first copy.
-                match spans.iter_mut().find(|s| s.span_id == span.span_id) {
-                    Some(existing) => *existing = span,
-                    None => spans.push(span),
-                }
-            }
+            merge(&mut spans, incoming);
             added += spans.len() - before;
             inner.spans += spans.len() - before;
             spans.sort_by_key(|s| (s.start_ns, s.end_ns));
@@ -935,6 +948,14 @@ pub mod tests {
         assert_eq!((inner.spans, inner.traces["t1"].summary.llm_calls), (1, 1));
         drop(inner);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merging_a_batch_replaces_spans_in_place_and_keeps_the_order_of_the_new_ones() {
+        let named = |id: &str, name: &str| Span { name: name.into(), ..span("t1", id, None, Kind::Other, 5) };
+        let mut held = vec![named("a", "a1"), named("b", "b1")];
+        merge(&mut held, vec![named("d", "d1"), named("a", "a2"), named("c", "c1"), named("d", "d2")]);
+        assert_eq!(held.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["a2", "b1", "d2", "c1"]);
     }
 
     #[test]
