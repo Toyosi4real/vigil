@@ -853,6 +853,8 @@ function route() {
   hideTip();
   render();
 }
+// At most once every `wait` ms however often it is asked, and always once more after the last time.
+function throttle(fn, wait) { let timer = 0; return () => { timer ||= setTimeout(() => { timer = 0; fn(); }, wait); }; }
 function debounce(fn, wait) { let timer; return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), wait); }; }
 
 async function refreshMeta() {
@@ -896,9 +898,10 @@ document.documentElement.dataset.theme = localStorage.getItem("vigil-theme") || 
 state.filters = readFilters("");
 addEventListener("hashchange", route);
 
-// Live updates: the server pushes a line for every run that changes; the page redraws at most every few seconds.
+// Live updates: the server pushes a line for every run that changes; the page redraws at most every few seconds, and that often
+// however busy the server is: waiting for a pause between runs would mean never redrawing at all under steady traffic.
 const live = document.getElementById("live");
-const redraw = debounce(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && state.page !== "compare" && state.page !== "admin" && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
+const redraw = throttle(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && state.page !== "compare" && state.page !== "admin" && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
 function connect() {
   const source = new EventSource("/api/stream");
   source.onopen = () => { live.classList.add("on"); live.lastElementChild.textContent = "Live"; };
