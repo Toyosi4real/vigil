@@ -119,3 +119,13 @@ fn an_ingest_key_in_the_environment_is_required_like_one_given_with_the_option()
     stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_server_whose_output_nobody_reads_any_more_still_stops_cleanly() {
+    let dir = scratch("unread");
+    let (server, out, _base) = serve(&dir, &[]);
+    // As with `vigil serve | head -1`, or a supervisor that closed the pipe: the parting line has nowhere to go.
+    drop(out);
+    stop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}

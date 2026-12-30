@@ -51,6 +51,15 @@ Point any OpenTelemetry exporter at it:
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ";
 
+/// A line for whoever is watching. Unlike `println!` it does not panic when nobody is: output piped to a reader that
+/// has gone away must not turn a clean shutdown into a crash.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 /// The environment variable that holds the ingest key when `--key` is not given.
 const KEY_VARIABLE: &str = "VIGIL_INGEST_KEY";
 
@@ -153,22 +162,22 @@ fn serve(mut args: Args) -> Result<(), String> {
     let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024), limits: Default::default() })?);
     let replay = engine.replay;
     if replay.spans > 0 {
-        println!("vigil: loaded {} spans from {} segment(s) in {}", replay.spans, replay.segments, dir.display());
+        say!("vigil: loaded {} spans from {} segment(s) in {}", replay.spans, replay.segments, dir.display());
     }
     if replay.torn_bytes > 0 {
-        println!("vigil: the last write before shutdown was incomplete; dropped {} bytes", replay.torn_bytes);
+        say!("vigil: the last write before shutdown was incomplete; dropped {} bytes", replay.torn_bytes);
     }
     if replay.damaged_segments > 0 {
-        println!("vigil: {} older segment(s) had damage; data after the damage in those files was skipped", replay.damaged_segments);
+        say!("vigil: {} older segment(s) had damage; data after the damage in those files was skipped", replay.damaged_segments);
     }
 
     // Limits saved from the Admin page outlive the command line that started the server; say so when the two disagree.
     let kept = engine.retention();
     if runs_given && kept.max_runs != Some(max_traces) {
-        println!("vigil: --max-traces {max_traces} is overridden by the retention saved on the Admin page ({} runs)", kept.max_runs.unwrap_or(max_traces));
+        say!("vigil: --max-traces {max_traces} is overridden by the retention saved on the Admin page ({} runs)", kept.max_runs.unwrap_or(max_traces));
     }
     if disk_given && kept.max_disk_mb != Some(max_disk_mb) {
-        println!("vigil: --max-disk-mb {max_disk_mb} is overridden by the retention saved on the Admin page ({} MB)", kept.max_disk_mb.unwrap_or(max_disk_mb));
+        say!("vigil: --max-disk-mb {max_disk_mb} is overridden by the retention saved on the Admin page ({} MB)", kept.max_disk_mb.unwrap_or(max_disk_mb));
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
@@ -190,10 +199,10 @@ fn serve(mut args: Args) -> Result<(), String> {
         }
         // The address as bound, not as asked for: with --port 0 the system picks the port, and this line is how anyone learns it.
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
-        println!("vigil: dashboard at http://{bound}   ingest at http://{bound}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
+        say!("vigil: dashboard at http://{bound}   ingest at http://{bound}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
         let (stopping, stop) = tokio::sync::watch::channel(false);
         if admin.is_some() {
-            println!("vigil: the Admin page and /api/admin require the key in {}", admin::KEY_VARIABLE);
+            say!("vigil: the Admin page and /api/admin require the key in {}", admin::KEY_VARIABLE);
         }
         let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, stop });
         let stop = async move {
@@ -202,7 +211,7 @@ fn serve(mut args: Args) -> Result<(), String> {
         };
         axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).await.map_err(|e| e.to_string())?;
         engine.maintain();
-        println!("vigil: stopped cleanly");
+        say!("vigil: stopped cleanly");
         Ok(())
     })
 }
@@ -268,7 +277,7 @@ fn send(mut args: Args) -> Result<(), String> {
         }
         request.send_string(&body).map_err(|error| refusal(error, &endpoint, sent, key.is_some()))?;
     }
-    println!("vigil: sent {count} simulated trace(s) to {endpoint}");
+    say!("vigil: sent {count} simulated trace(s) to {endpoint}");
     Ok(())
 }
 
