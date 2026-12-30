@@ -15,6 +15,7 @@ mod settings;
 mod wal;
 
 use engine::{now_ns, Config, Engine};
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,6 +65,10 @@ macro_rules! say {
 
 /// The environment variable that holds the ingest key when `--key` is not given.
 const KEY_VARIABLE: &str = "VIGIL_INGEST_KEY";
+
+/// How long requests under way get to finish once the server has been asked to stop. Shorter than the ten seconds
+/// container runtimes give before they kill.
+const GRACE: Duration = Duration::from_secs(5);
 
 struct Args(Vec<String>);
 
@@ -206,12 +211,22 @@ fn serve(mut args: Args) -> Result<(), String> {
         if admin.is_some() {
             say!("vigil: the Admin page and /api/admin require the key in {}", admin::KEY_VARIABLE);
         }
+        let mut asked = stop.clone();
         let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, stop });
         let stop = async move {
             stop_signal().await;
             let _ = stopping.send(true);
         };
-        axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).await.map_err(|e| e.to_string())?;
+        // Requests under way are let finish, but not waited for without end: a client that stalled halfway through sending
+        // one would otherwise keep the server from ever stopping.
+        let overdue = async move {
+            let _ = asked.wait_for(|stopping| *stopping).await;
+            tokio::time::sleep(GRACE).await;
+        };
+        tokio::select! {
+            served = axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).into_future() => served.map_err(|e| e.to_string())?,
+            _ = overdue => say!("vigil: closed connections that had not finished after {} s", GRACE.as_secs()),
+        }
         engine.maintain();
         say!("vigil: stopped cleanly");
         Ok(())

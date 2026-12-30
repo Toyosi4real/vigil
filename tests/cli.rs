@@ -136,6 +136,30 @@ fn an_ingest_key_in_the_environment_is_required_like_one_given_with_the_option()
 }
 
 #[test]
+fn a_client_stalled_halfway_through_a_request_does_not_keep_the_server_from_stopping() {
+    use std::io::Write;
+    let dir = scratch("stalled");
+    let (server, mut out, base) = serve(&dir, &[]);
+    let mut stalled = std::net::TcpStream::connect(base.trim_start_matches("http://")).unwrap();
+    stalled.write_all(b"POST /v1/traces HTTP/1.1\r\nhost: vigil\r\ncontent-type: application/json\r\ncontent-length: 500\r\n\r\n{\"res").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let asked = std::time::Instant::now();
+    let pid = server.id().to_string();
+    // Should it hang after all, end it, so that the test fails and does not hang too.
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || if waiting.recv_timeout(std::time::Duration::from_secs(20)).is_err() { let _ = Command::new("kill").args(["-9", &pid]).status(); });
+    stop(server);
+    let _ = done.send(());
+    watchdog.join().unwrap();
+    assert!(asked.elapsed().as_secs() < 10, "{:?}", asked.elapsed());
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("closed connections") && rest.contains("stopped cleanly"), "{rest}");
+    drop(stalled);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_server_whose_output_nobody_reads_any_more_still_stops_cleanly() {
     let dir = scratch("unread");
     let (server, out, _base) = serve(&dir, &[]);
