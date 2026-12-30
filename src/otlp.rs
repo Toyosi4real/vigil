@@ -180,7 +180,8 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]),
                     input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value"]).map(clip),
                     output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value"]).map(clip),
-                    attrs,
+                    // Attributes Vigil has no field for can be as long as a prompt, and are held in memory like one.
+                    attrs: attrs.into_iter().map(|(key, value)| (key, clip(value))).collect(),
                     cost: None,
                 });
             }
@@ -336,8 +337,10 @@ mod tests {
     #[test]
     fn very_long_text_is_clipped_on_a_character_boundary() {
         let long = "é".repeat(40_000);
-        let body = request(json!({ "traceId": "a", "spanId": "b", "startTimeUnixNano": "5", "attributes": [{ "key": "gen_ai.prompt", "value": { "stringValue": long } }] }));
-        let input = parse(&body).unwrap().0[0].input.clone().unwrap();
-        assert!(input.len() < 33_000 && input.ends_with("[truncated]"));
+        let body = request(json!({ "traceId": "a", "spanId": "b", "startTimeUnixNano": "5", "attributes": [{ "key": "gen_ai.prompt", "value": { "stringValue": long } }, { "key": "llm.input_messages", "value": { "stringValue": long } }] }));
+        let span = parse(&body).unwrap().0.remove(0);
+        for text in [span.input.as_deref().unwrap(), &span.attrs["llm.input_messages"]] {
+            assert!(text.len() < 33_000 && text.ends_with("[truncated]"));
+        }
     }
 }
