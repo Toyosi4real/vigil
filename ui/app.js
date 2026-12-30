@@ -209,7 +209,7 @@ async function overview() {
             h("div", { style: "min-width:0" }, h("h3", null, h("i", { class: `dot s${issue.severity}` }), h("span", null, issue.title)), h("div", { class: "meta" }, h("span", null, issue.service), h("span", null, "last " + fmt.ago(issue.last_seen_ms)))),
             h("span", { class: "tag num" }, `${fmt.count(issue.count)} runs`)))) : empty("Nothing open", "No problems found in this period.")),
         h("div", { class: "card" }, h("header", null, h("h2", null, "Agents")), h("table", { style: "margin-top:6px" }, h("thead", null, h("tr", null, h("th", { style: "position:static" }, "Agent"), h("th", { class: "r", style: "position:static" }, "Runs"), h("th", { class: "r", style: "position:static" }, "Problems"), h("th", { class: "r", style: "position:static" }, "Spend"))),
-          h("tbody", null, data.services.map((row) => h("tr", { class: "link", onclick: () => { state.service = row.service; document.getElementById("service").value = row.service; go("traces"); } }, h("td", null, h("a", { href: "#/traces" }, row.service)), h("td", { class: "r num" }, fmt.count(row.traces)), h("td", { class: "r num" }, fmt.pct(row.flagged / row.traces)), h("td", { class: "r num" }, fmt.usd(row.cost))))))),
+          h("tbody", null, data.services.map((row) => h("tr", { class: "link", onclick: () => { state.service = row.service; localStorage.setItem("vigil-agent", row.service); document.getElementById("service").value = row.service; go("traces"); } }, h("td", null, h("a", { href: "#/traces" }, row.service)), h("td", { class: "r num" }, fmt.count(row.traces)), h("td", { class: "r num" }, fmt.pct(row.flagged / row.traces)), h("td", { class: "r num" }, fmt.usd(row.cost))))))),
         h("div", { class: "card" }, h("header", null, h("h2", null, "Spend by model")), h("table", { style: "margin-top:6px" }, h("tbody", null, data.models.sort((a, b) => b.cost - a.cost).map((m) => h("tr", null, h("td", null, m.model, h("span", { class: "sub num" }, `${fmt.count(m.calls)} calls`)), h("td", { class: "r", style: "width:45%" }, h("div", { class: "share" }, h("i", { style: `width:${Math.max(2, (m.cost / totalCost) * 100)}%` }), h("span", { class: "num" }, m.priced ? fmt.usd(m.cost) : "no price"))))))))),
     ),
   ];
@@ -805,6 +805,8 @@ async function refreshMeta() {
     const meta = (state.meta = await api("meta"));
     document.getElementById("demo").hidden = !meta.demo;
     const select = document.getElementById("service");
+    // An agent remembered from an earlier visit may have no runs held any more; a filter nobody can see or clear helps no one.
+    if (state.service && !meta.services.includes(state.service)) { state.service = ""; localStorage.removeItem("vigil-agent"); select.value = ""; render(true); }
     if (select.options.length !== meta.services.length + 1) select.replaceChildren(h("option", { value: "" }, "All agents"), ...meta.services.map((name) => h("option", { value: name, selected: name === state.service }, name)));
     document.getElementById("store").replaceChildren(
       h("div", null, h("span", null, "Runs held"), h("span", null, fmt.count(meta.traces))), h("div", null, h("span", null, "Steps"), h("span", null, fmt.count(meta.spans))), h("div", null, h("span", null, "On disk"), h("span", null, fmt.bytes(meta.disk_bytes))), h("div", null, h("span", null, "Version"), h("span", null, meta.version)));
@@ -818,10 +820,16 @@ document.getElementById("range").addEventListener("click", (event) => {
   const range = event.target.dataset.range;
   if (!range) return;
   state.range = range; state.limit = 100;
-  for (const button of event.currentTarget.children) { button.classList.toggle("on", button === event.target); button.setAttribute("aria-pressed", button === event.target); }
+  localStorage.setItem("vigil-range", range);
+  showRange();
   render();
 });
-document.getElementById("service").addEventListener("change", (event) => { state.service = event.target.value; render(); });
+function showRange() { for (const button of document.getElementById("range").children) { const on = button.dataset.range === state.range; button.classList.toggle("on", on); button.setAttribute("aria-pressed", String(on)); } }
+document.getElementById("service").addEventListener("change", (event) => { state.service = event.target.value; localStorage.setItem("vigil-agent", state.service); render(); });
+// The time range and the agent chosen last time hold across a reload, as the theme does.
+if (document.querySelector(`#range [data-range="${CSS.escape(localStorage.getItem("vigil-range") || "")}"]`)) state.range = localStorage.getItem("vigil-range");
+state.service = localStorage.getItem("vigil-agent") || "";
+showRange();
 document.getElementById("theme").addEventListener("click", () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
