@@ -169,6 +169,8 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
         });
     }
 
+    // Context pressure is reported once a run, on the first call over the line; the calls after it are still read.
+    let mut pressed = false;
     for span in &calls {
         if span.error.is_some() {
             continue;
@@ -194,7 +196,8 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
                 fingerprint: format!("empty|{service}|{}", span.name),
             });
         }
-        if limits.context_enabled && span.input_tokens >= limits.context_tokens {
+        if limits.context_enabled && !pressed && span.input_tokens >= limits.context_tokens {
+            pressed = true;
             found.push(Finding {
                 kind: "context",
                 severity: 2,
@@ -203,7 +206,6 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
                 span_id: Some(span.span_id.clone()),
                 fingerprint: format!("context|{service}"),
             });
-            break;
         }
     }
 
@@ -332,6 +334,12 @@ mod tests {
         let mut slow = tool("t", "crawl", "{}", 0, None);
         slow.end_ns = slow.start_ns + 25_000_000_000;
         assert_eq!(kinds(&detect(&[slow], false, 0.0, &limits)), ["slow_tool"]);
+    }
+
+    #[test]
+    fn a_call_near_the_context_window_does_not_hide_what_later_calls_did() {
+        let spans = [chat("big", 0, 160_000, 50, "tool_calls"), chat("bigger", 1, 170_000, 4_096, "length"), chat("blank", 2, 500, 0, "stop")];
+        assert_eq!(kinds(&detect(&spans, false, 0.0, &Limits::default())), ["context", "truncated", "empty"], "context pressure is reported once, and the rest still is");
     }
 
     #[test]
