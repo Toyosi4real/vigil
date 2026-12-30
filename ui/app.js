@@ -631,7 +631,7 @@ function adminRetention(state, apply, flash) {
       field("Let the log grow to", [disk, h("span", { class: "unit" }, "MB")], source.max_disk_mb === "saved" ? "The oldest segments are deleted past this." : "From --max-disk-mb until saved here.")),
     h("p", { class: "hint" }, `Runs over a limit leave memory at once. Disk space comes back a segment (${Math.round(state.retention.segment_bytes / 1048576)} MB) at a time: a segment is deleted once everything in it is older than the age limit, or when the log passes its size limit. To free the space now, prune.`),
     h("div", { class: "actions" }, preview, save), out,
-    h("div", { class: "sub" }, h("h3", null, "Prune now"), h("p", { class: "hint" }, "Removes runs once, from memory and from the log, without changing the limits above."),
+    h("div", { class: "subsection" }, h("h3", null, "Prune now"), h("p", { class: "hint" }, "Removes runs once, from memory and from the log, without changing the limits above."),
       h("div", { class: "inline" }, modes, pruneValue, pruneUnit, runsWord, look), pruneOut),
   ];
 }

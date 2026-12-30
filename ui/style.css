@@ -273,8 +273,8 @@ input:disabled { opacity: .45; }
 .usage i { display: block; height: 100%; border-radius: 4px; background: var(--accent); min-width: 3px; } .usage i.hot { background: var(--warn); }
 .usage-text { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; margin-top: 8px; font-size: 12.5px; color: var(--ink-3); }
 .usage-text b { color: var(--ink); font-weight: 600; }
-.sub { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
-.sub h3 { font-size: 13px; font-weight: 600; }
+.subsection { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
+.subsection h3 { font-size: 13px; font-weight: 600; }
 .settings { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .setting { display: grid; grid-template-columns: auto minmax(0, 1fr) 250px; gap: 14px; align-items: center; padding: 11px 14px; border-bottom: 1px solid var(--line); }
 .setting:last-child { border-bottom: 0; }
