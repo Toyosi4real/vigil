@@ -74,6 +74,13 @@ impl Args {
         }
         Ok(Some(value))
     }
+    /// A key. An empty one is refused: `--key "$UNSET"` would otherwise let in any request with an empty bearer token.
+    fn secret(&mut self, name: &str) -> Result<Option<String>, String> {
+        match self.value(name)? {
+            Some(key) if key.trim().is_empty() => Err(format!("{name} was given an empty value; give the key, or leave {name} out")),
+            other => Ok(other),
+        }
+    }
     fn number<T: std::str::FromStr>(&mut self, name: &str, default: T) -> Result<T, String> {
         match self.value(name)? {
             Some(text) => text.parse().map_err(|_| format!("{name} needs a number, got \"{text}\"")),
@@ -117,7 +124,7 @@ fn serve(mut args: Args) -> Result<(), String> {
     let demo = args.flag("--demo");
     let flagged = |name: &str| args.0.iter().any(|a| a == name);
     let (runs_given, disk_given) = (flagged("--max-traces"), flagged("--max-disk-mb"));
-    let key = args.value("--key")?;
+    let key = args.secret("--key")?;
     let max_traces: usize = args.number("--max-traces", 200_000)?;
     let max_disk_mb: u64 = args.number("--max-disk-mb", 2_048)?;
     args.done()?;
@@ -231,7 +238,7 @@ async fn simulate(engine: Arc<Engine>) {
 fn send(mut args: Args) -> Result<(), String> {
     let url = args.value("--url")?.unwrap_or_else(|| "http://127.0.0.1:4319".into());
     let count: u64 = args.number("--count", 50)?;
-    let key = args.value("--key")?;
+    let key = args.secret("--key")?;
     args.done()?;
     let endpoint = format!("{}/v1/traces", url.trim_end_matches('/'));
     let mut rng = demo::Rng::new(now_ns() | 1);
@@ -272,5 +279,13 @@ mod tests {
         assert_eq!(args(&["--key"]).value("--key"), Err("--key needs a value".into()));
         assert_eq!(args(&["--key", "--demo"]).value("--key"), Err("--key needs a value".into()));
         assert_eq!(args(&["--port", "1", "--port", "2"]).value("--port"), Err("--port was given more than once".into()));
+    }
+
+    #[test]
+    fn an_empty_key_is_refused_rather_than_taken_as_a_key_anyone_can_send() {
+        assert!(args(&["--key", ""]).secret("--key").unwrap_err().contains("empty"));
+        assert!(args(&["--key", "  "]).secret("--key").is_err());
+        assert_eq!(args(&["--key", "s3cret"]).secret("--key"), Ok(Some("s3cret".into())));
+        assert_eq!(args(&["--demo"]).secret("--key"), Ok(None));
     }
 }
