@@ -99,7 +99,7 @@ OTLP/HTTP JSON ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 - **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
 - **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint. Findings are never stored, so new limits apply to old runs as well.
 - **Settings** (`src/settings.rs`, `src/admin.rs`, `src/keys.rs`). The saved settings, the audit trail, the admin API and its access rule, and key hashing. SHA-256 is implemented in the binary and tested against the published vectors, so keys add no dependency.
-- **Dashboard** (`ui/`). Plain HTML, CSS and JavaScript compiled into the binary. Charts are drawn as SVG by hand. Text from traces is always inserted as text, never as HTML.
+- **Dashboard** (`ui/`). Plain HTML, CSS and JavaScript compiled into the binary. Charts are drawn as SVG by hand. Text from traces is always inserted as text, never as HTML. Behind that, every response carries a Content-Security-Policy that lets the page load Vigil's own files and nothing else, and forbids showing it inside another site's frame.
 
 ## Measured
 

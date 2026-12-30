@@ -49,7 +49,22 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(axum::middleware::map_response(harden))
         .with_state(app)
+}
+
+/// What the dashboard may load and where it may be shown: its own files and nothing else, in no other site's frame.
+/// Trace text is untrusted and is only ever inserted as text; this is the second line behind that. Framing matters
+/// because the Admin page acts on a click.
+const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+async fn harden(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(CONTENT_POLICY));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    headers.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+    response
 }
 
 fn asset(kind: &'static str, body: &'static str) -> Response {
@@ -701,6 +716,17 @@ mod tests {
         assert!(overview["kpis"]["cost"].as_f64().unwrap() > 0.0);
         let issues = get(format!("{base}/api/issues?status=open")).await;
         assert!(issues["open"].as_u64().unwrap() >= 1);
+
+        // Every answer, page or data, says what the browser may load beside it and that no other site may frame it.
+        let (page, data) = tokio::task::spawn_blocking({
+            let base = base.clone();
+            move || (ureq::get(&base).call().unwrap(), ureq::get(&format!("{base}/api/meta")).call().unwrap())
+        }).await.unwrap();
+        for response in [&page, &data] {
+            let policy = response.header("content-security-policy").unwrap();
+            assert!(policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe"), "{policy}");
+            assert_eq!((response.header("x-content-type-options"), response.header("x-frame-options")), (Some("nosniff"), Some("DENY")));
+        }
 
         // Stop, reopen the same folder, and the run is still there.
         engine.maintain();
