@@ -299,7 +299,7 @@ mod tests {
     fn span(trace: &str, id: &str) -> Span {
         Span {
             trace_id: trace.into(), span_id: id.into(), parent_id: None, name: "step".into(), kind: Kind::Other, service: "svc".into(),
-            start_ns: 1, end_ns: 2, error: None, model: None, input_tokens: 0, output_tokens: 0, cached_tokens: 0, tool: None, tool_args: None,
+            start_ns: 1, end_ns: 2, error: None, model: None, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, tool: None, tool_args: None,
             finish: None, input: None, output: Some("x".repeat(200)), attrs: Default::default(), cost: None,
         }
     }

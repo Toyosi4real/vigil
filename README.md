@@ -117,7 +117,7 @@ OTLP/HTTP JSON ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 - **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is replayed into memory. A record cut short by a crash is detected and trimmed, and the rest of the data is kept. Old segments are deleted once the log passes its size limit, or once everything in them is older than the age limit.
 - **Durability.** A batch is written before the request is answered and flushed to disk within 200 ms, so a power cut can lose at most that window. A killed process loses nothing that was acknowledged. The data folder is locked while a server has it open, and a second server pointed at the same folder refuses to start.
 - **Percentiles** (`src/hist.rs`). Latency goes into a log-linear histogram with 16 buckets per doubling, which keeps the median and 95th percentile within about 6% using 1,024 counters, and merges exactly across time buckets.
-- **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
+- **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix, with input read from or written to the prompt cache at its own price. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
 - **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
 - **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint. Findings are never stored, so new limits apply to old runs as well.
 - **Alerts** (`src/alerts.rs`). Ingest notes the critical issues a batch opens; a thread of its own looks at them again once they have stood for a moment and sends one message, so a slow address holds up neither ingest nor a shutdown.
@@ -177,7 +177,7 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 | `PUT /api/admin/alerts` | `{"url": "http://127.0.0.1:9000/alerts"}`. Where new critical issues are sent |
 | `DELETE /api/admin/alerts` | Turns alerts off |
 | `POST /api/admin/alerts/test` | Sends a test message to the saved address; 502 with the reason when it does not arrive |
-| `PUT /api/admin/prices` | `{"prices": [{"prefix": "claude-sonnet-5", "input": 2, "output": 10, "cache_read": 0.2}]}`, the whole table, in dollars per million tokens |
+| `PUT /api/admin/prices` | `{"prices": [{"prefix": "claude-sonnet-5", "input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2.5}]}`, the whole table, in dollars per million tokens. Left out, `cache_read` is a tenth of `input` and `cache_write` one and a quarter times it |
 | `DELETE /api/admin/prices` | Back to the built-in table |
 | `POST /api/admin/keys` | `{"name": "production exporter"}`. The answer holds the new key, the only time it is given |
 | `DELETE /api/admin/keys/{id}` | Revokes a key |

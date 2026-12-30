@@ -278,7 +278,7 @@ fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
 /// Prices a run's model calls and runs the detectors over it. `spans` must be in start order and not empty.
 fn evaluate(spans: &mut [Span], prices: &Prices, limits: &Limits) -> (Vec<Finding>, Summary) {
     for span in spans.iter_mut() {
-        span.cost = span.model.as_deref().filter(|_| span.kind == Kind::Llm).and_then(|m| prices.cost(m, span.input_tokens, span.output_tokens, span.cached_tokens));
+        span.cost = span.model.as_deref().filter(|_| span.kind == Kind::Llm).and_then(|m| prices.cost(m, span.input_tokens, span.output_tokens, span.cached_tokens, span.cache_write_tokens));
     }
     let findings = findings(spans, limits);
     let summary = summarise(spans, &findings);
@@ -813,7 +813,7 @@ impl Engine {
         let tuning = self.tuning.read().unwrap();
         let mut out: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
         for call in inner.traces.values().flat_map(|trace| &trace.summary.calls) {
-            if tuning.prices.cost(&call.model, 1, 1, 0).is_none() {
+            if tuning.prices.cost(&call.model, 1, 1, 0, 0).is_none() {
                 let entry = out.entry(call.model.clone()).or_default();
                 *entry = (entry.0 + 1, entry.1 + call.input_tokens, entry.2 + call.output_tokens);
             }
@@ -901,7 +901,7 @@ impl Engine {
 
 /// Describes how one price table differs from another, row by row, for the audit trail.
 fn price_changes(old: &Prices, new: &Prices) -> String {
-    let show = |p: &Price| format!("${} in / ${} out{}", p.input, p.output, p.cache_read.map(|c| format!(" / ${c} cached")).unwrap_or_default());
+    let show = |p: &Price| format!("${} in / ${} out{}{}", p.input, p.output, p.cache_read.map(|c| format!(" / ${c} cached")).unwrap_or_default(), p.cache_write.map(|c| format!(" / ${c} cache write")).unwrap_or_default());
     let mut out = Vec::new();
     for price in new.table() {
         match old.table().iter().find(|o| o.prefix == price.prefix) {
@@ -934,7 +934,7 @@ pub mod tests {
     pub fn span(trace: &str, id: &str, parent: Option<&str>, kind: Kind, at: u64) -> Span {
         Span {
             trace_id: trace.into(), span_id: id.into(), parent_id: parent.map(str::to_string), name: id.into(), kind, service: "support-agent".into(),
-            start_ns: at, end_ns: at + 1_000_000, error: None, model: None, input_tokens: 0, output_tokens: 0, cached_tokens: 0, tool: None, tool_args: None,
+            start_ns: at, end_ns: at + 1_000_000, error: None, model: None, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, tool: None, tool_args: None,
             finish: None, input: None, output: None, attrs: Default::default(), cost: None,
         }
     }
@@ -1260,7 +1260,7 @@ pub mod tests {
             for price in table.iter_mut().filter(|p| p.prefix == "claude-fable-5") {
                 (price.input, price.output) = (2.0, 10.0);
             }
-            table.push(Price { prefix: "local-".into(), input: 0.25, output: 0.5, cache_read: None });
+            table.push(Price { prefix: "local-".into(), input: 0.25, output: 0.5, cache_read: None, cache_write: None });
             engine.set_prices(Prices::from_table(table).unwrap()).unwrap();
             assert!((cost(&engine, "priced") - 0.3).abs() < 1e-9, "cost was {}", cost(&engine, "priced"));
             assert!(kinds(&engine, "priced").is_empty(), "under the new price the run is no longer over the cost limit");

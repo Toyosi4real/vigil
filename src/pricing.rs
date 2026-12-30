@@ -13,6 +13,9 @@ pub struct Price {
     /// Price of input tokens read from the prompt cache. A tenth of `input` when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read: Option<f64>,
+    /// Price of input tokens written to the prompt cache. One and a quarter times `input` when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
 }
 
 /// The most a million tokens may be priced at, and the most rows a table may have. Both far above anything real.
@@ -37,7 +40,7 @@ impl Prices {
             ("claude-haiku-5", 0.10, 0.50),
             ("claude-haiku-4", 1.0, 5.0),
         ];
-        Self(table.iter().map(|(prefix, input, output)| Price { prefix: prefix.to_string(), input: *input, output: *output, cache_read: None }).collect())
+        Self(table.iter().map(|(prefix, input, output)| Price { prefix: prefix.to_string(), input: *input, output: *output, cache_read: None, cache_write: None }).collect())
     }
 
     /// A table someone wrote, checked: every row names a prefix once and carries prices a model could have.
@@ -53,7 +56,7 @@ impl Prices {
             if table[..index].iter().any(|earlier| earlier.prefix == prefix) {
                 return Err(format!("{prefix} is listed twice"));
             }
-            for (name, value) in [("input", Some(price.input)), ("output", Some(price.output)), ("cache_read", price.cache_read)] {
+            for (name, value) in [("input", Some(price.input)), ("output", Some(price.output)), ("cache_read", price.cache_read), ("cache_write", price.cache_write)] {
                 if value.is_some_and(|v| !(0.0..=HIGHEST).contains(&v)) {
                     return Err(format!("{prefix}: the {name} price must be between 0 and {HIGHEST} dollars per million tokens"));
                 }
@@ -103,11 +106,13 @@ impl Prices {
     }
 
     /// The cost of one call in dollars, or `None` when the model is not in the table.
-    pub fn cost(&self, model: &str, input: u64, output: u64, cached: u64) -> Option<f64> {
+    pub fn cost(&self, model: &str, input: u64, output: u64, cached: u64, written: u64) -> Option<f64> {
         let price = self.find(model)?;
         let cached = cached.min(input);
+        let written = written.min(input - cached);
         let read = price.cache_read.unwrap_or(price.input * 0.1);
-        Some(((input - cached) as f64 * price.input + cached as f64 * read + output as f64 * price.output) / 1_000_000.0)
+        let write = price.cache_write.unwrap_or(price.input * 1.25);
+        Some(((input - cached - written) as f64 * price.input + cached as f64 * read + written as f64 * write + output as f64 * price.output) / 1_000_000.0)
     }
 }
 
@@ -119,21 +124,33 @@ mod tests {
     fn the_longest_matching_prefix_wins() {
         let prices = Prices::builtin();
         // "claude-fable-5-2" must not be priced as the older "claude-fable-5".
-        assert_eq!(prices.cost("claude-fable-5-2", 1_000_000, 0, 0), Some(8.0));
-        assert_eq!(prices.cost("claude-fable-5-1", 1_000_000, 0, 0), Some(10.0));
+        assert_eq!(prices.cost("claude-fable-5-2", 1_000_000, 0, 0, 0), Some(8.0));
+        assert_eq!(prices.cost("claude-fable-5-1", 1_000_000, 0, 0, 0), Some(10.0));
+    }
+
+    #[test]
+    fn writing_the_prompt_cache_costs_more_than_plain_input_and_no_token_is_charged_twice() {
+        let prices = Prices::builtin();
+        // Of a million input tokens at $4, 200,000 were read from the cache at a tenth and 300,000 written to it at 1.25 times.
+        let cost = prices.cost("claude-opus-5-6", 1_000_000, 0, 200_000, 300_000).unwrap();
+        assert!((cost - (0.5 * 4.0 + 0.2 * 0.4 + 0.3 * 5.0)).abs() < 1e-9, "{cost}");
+        // Counts that add up to more than the input, from a careless exporter, are held to it.
+        assert!((prices.cost("claude-opus-5-6", 100, 0, 80, 500).unwrap() * 1e6 - (80.0 * 0.4 + 20.0 * 5.0)).abs() < 1e-9);
+        let own = Prices::from_table(vec![Price { prefix: "m".into(), input: 1.0, output: 1.0, cache_read: None, cache_write: Some(2.0) }]).unwrap();
+        assert_eq!(own.cost("m", 1_000_000, 0, 0, 1_000_000), Some(2.0));
     }
 
     #[test]
     fn input_and_output_are_priced_separately() {
-        let cost = Prices::builtin().cost("claude-sonnet-5-6", 2_000, 500, 0).unwrap();
+        let cost = Prices::builtin().cost("claude-sonnet-5-6", 2_000, 500, 0, 0).unwrap();
         assert!((cost - (2_000.0 * 2.0 + 500.0 * 10.0) / 1e6).abs() < 1e-12);
     }
 
     #[test]
     fn cached_input_costs_a_tenth() {
         let prices = Prices::builtin();
-        let full = prices.cost("claude-opus-5-6", 1_000_000, 0, 0).unwrap();
-        let cached = prices.cost("claude-opus-5-6", 1_000_000, 0, 1_000_000).unwrap();
+        let full = prices.cost("claude-opus-5-6", 1_000_000, 0, 0, 0).unwrap();
+        let cached = prices.cost("claude-opus-5-6", 1_000_000, 0, 1_000_000, 0).unwrap();
         assert!((cached - full * 0.1).abs() < 1e-9);
     }
 
@@ -143,9 +160,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("prices.json"), r#"[{"prefix": "local-", "input": 1.0, "output": 2.0, "cache_read": 0.5}]"#).unwrap();
         let prices = Prices::load(&dir).unwrap();
-        assert_eq!(prices.cost("local-llama", 1_000_000, 1_000_000, 0), Some(3.0));
-        assert_eq!(prices.cost("local-llama", 1_000_000, 0, 1_000_000), Some(0.5), "the file's own cache price is used, not a tenth of input");
-        assert_eq!(prices.cost("claude-sonnet-5-6", 10, 10, 0), None, "the built-in table is replaced, not added to");
+        assert_eq!(prices.cost("local-llama", 1_000_000, 1_000_000, 0, 0), Some(3.0));
+        assert_eq!(prices.cost("local-llama", 1_000_000, 0, 1_000_000, 0), Some(0.5), "the file's own cache price is used, not a tenth of input");
+        assert_eq!(prices.cost("claude-sonnet-5-6", 10, 10, 0, 0), None, "the built-in table is replaced, not added to");
 
         std::fs::write(dir.join("prices.json"), "{not a table").unwrap();
         let error = Prices::load(&dir).unwrap_err();
@@ -155,12 +172,12 @@ mod tests {
 
     #[test]
     fn an_unknown_model_has_no_price_rather_than_a_guess() {
-        assert_eq!(Prices::builtin().cost("some-local-model", 10, 10, 0), None);
+        assert_eq!(Prices::builtin().cost("some-local-model", 10, 10, 0, 0), None);
     }
 
     #[test]
     fn a_table_with_a_repeated_prefix_or_an_impossible_price_is_refused() {
-        let row = |prefix: &str, input: f64, cache_read: Option<f64>| Price { prefix: prefix.into(), input, output: 1.0, cache_read };
+        let row = |prefix: &str, input: f64, cache_read: Option<f64>| Price { prefix: prefix.into(), input, output: 1.0, cache_read, cache_write: None };
         assert!(Prices::from_table(vec![row("a", 1.0, None), row("b", 0.0, Some(0.5))]).is_ok());
         assert!(Prices::from_table(vec![row("a", 1.0, None), row("a", 2.0, None)]).unwrap_err().contains("listed twice"));
         assert!(Prices::from_table(vec![row("", 1.0, None)]).unwrap_err().contains("row 1"));
@@ -182,7 +199,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut table = Prices::builtin().table().to_vec();
         table[0].input = 9.5;
-        table.push(Price { prefix: "local-".into(), input: 0.2, output: 0.4, cache_read: Some(0.0) });
+        table.push(Price { prefix: "local-".into(), input: 0.2, output: 0.4, cache_read: Some(0.0), cache_write: Some(0.3) });
         let custom = Prices::from_table(table).unwrap();
         custom.save(&dir).unwrap();
         assert_eq!(Prices::load(&dir).unwrap(), custom);

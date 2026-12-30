@@ -38,6 +38,9 @@ pub struct Span {
     /// Input tokens that were read from the provider's prompt cache. A subset of `input_tokens`.
     #[serde(default)]
     pub cached_tokens: u64,
+    /// Input tokens that were written to the prompt cache, which providers charge more for. Also a subset of `input_tokens`.
+    #[serde(default, skip_serializing_if = "none")]
+    pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +58,10 @@ pub struct Span {
     /// Worked out from the price table when the span is loaded; never written to disk, so a price change applies to history too.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+}
+
+fn none(count: &u64) -> bool {
+    *count == 0
 }
 
 impl Span {

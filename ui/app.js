@@ -280,6 +280,10 @@ async function traces() {
   ];
 }
 
+const cacheWords = (span) => {
+  const parts = [[span.cached_tokens, "cached"], [span.cache_write_tokens, "written to cache"]].filter(([count]) => count).map(([count, what]) => `${count.toLocaleString("en-US")} ${what}`);
+  return parts.length ? ` (${parts.join(", ")})` : "";
+};
 async function traceDetail(id) {
   const data = await api(`traces/${id}`);
   const t = data.summary, total = Math.max(1, ...data.spans.map((x) => x.offset_us + x.duration_us));
@@ -309,7 +313,7 @@ async function traceDetail(id) {
         flagged.has(spanId) && [h("div", { class: `finding s${flagged.get(spanId).severity}`, style: "cursor:default" }, h("div", null, h("b", null, flagged.get(spanId).title), h("span", null, flagged.get(spanId).detail)))],
         h("dl", null,
           fact("Started", "+" + fmt.ms(span.offset_us / 1000)), fact("Took", fmt.ms(span.duration_us / 1000)), fact("Model", span.model), fact("Tool", span.tool),
-          span.kind === "llm" && [fact("Tokens in", span.input_tokens.toLocaleString("en-US") + (span.cached_tokens ? ` (${span.cached_tokens.toLocaleString("en-US")} cached)` : "")), fact("Tokens out", span.output_tokens.toLocaleString("en-US")), fact("Cost", span.cost == null ? "no price for this model" : fmt.usd(span.cost)), fact("Stopped because", span.finish)]),
+          span.kind === "llm" && [fact("Tokens in", span.input_tokens.toLocaleString("en-US") + cacheWords(span)), fact("Tokens out", span.output_tokens.toLocaleString("en-US")), fact("Cost", span.cost == null ? "no price for this model" : fmt.usd(span.cost)), fact("Stopped because", span.finish)]),
         span.tool_args && [h("h4", null, "Arguments"), h("pre", null, pretty(span.tool_args))],
         span.input && [h("h4", null, "Input"), h("pre", null, pretty(span.input))],
         span.output && [h("h4", null, "Output"), h("pre", null, pretty(span.output))],
@@ -755,18 +759,19 @@ function adminPrices(state, apply, flash) {
       const prefix = h("input", { type: "text", class: "num", value: row.prefix, spellcheck: "false", placeholder: "model name or prefix", "aria-label": "Model prefix" });
       prefix.addEventListener("input", () => { row.prefix = prefix.value; });
       if (focus === index) queueMicrotask(() => prefix.value ? prefix.closest("tr").querySelector('input[type="number"]').focus() : prefix.focus());
-      return h("tr", null, h("td", null, prefix), h("td", { class: "r" }, money(row, "input", "Input")), h("td", { class: "r" }, money(row, "output", "Output")), h("td", { class: "r" }, money(row, "cache_read", "Cached input", "10% of input")),
+      return h("tr", null, h("td", null, prefix), h("td", { class: "r" }, money(row, "input", "Input")), h("td", { class: "r" }, money(row, "output", "Output")), h("td", { class: "r" }, money(row, "cache_read", "Cached input", "10% of input")), h("td", { class: "r" }, money(row, "cache_write", "Cache write", "125% of input")),
         h("td", null, h("span", { class: `tag ${row.origin === "built-in" ? "" : "s2"}` }, originWord[row.origin])),
         h("td", { class: "r" }, h("button", { class: "linkish", type: "button", "aria-label": `Remove ${row.prefix || "this row"}`, onclick: () => { rows.splice(index, 1); draw(); } }, "Remove")));
     }));
   };
-  const add = (prefix = "") => { rows.push({ prefix, input: "", output: "", cache_read: null, origin: "new" }); draw(rows.length - 1); };
+  const add = (prefix = "") => { rows.push({ prefix, input: "", output: "", cache_read: null, cache_write: null, origin: "new" }); draw(rows.length - 1); };
   const read = () => rows.map((row) => {
     const prefix = String(row.prefix).trim();
     const amount = (value, what) => { const n = Number(value); if (String(value ?? "").trim() === "" || !Number.isFinite(n) || n < 0) throw new Error(`${prefix || "A row"}: give the ${what} price as a number, 0 or more.`); return n; };
     if (!prefix) throw new Error("Every row needs a model name or prefix.");
     const price = { prefix, input: amount(row.input, "input"), output: amount(row.output, "output") };
     if (row.cache_read != null && String(row.cache_read).trim() !== "") price.cache_read = amount(row.cache_read, "cached input");
+    if (row.cache_write != null && String(row.cache_write).trim() !== "") price.cache_write = amount(row.cache_write, "cache write");
     return price;
   });
   draw();
@@ -775,7 +780,7 @@ function adminPrices(state, apply, flash) {
   return [
     h("p", { class: "hint" }, "US dollars per million tokens. A model is priced by the longest prefix its name starts with; a model no row matches is shown as unpriced, never guessed. ", p.custom ? "This table is saved as prices.json in the data folder." : "This is the built-in table."),
     p.unpriced.length > 0 && note("warn", h("b", null, "Seen in traffic without a price"), h("div", { class: "unpriced" }, p.unpriced.map((m) => h("div", null, h("span", { class: "num" }, m.model), h("span", { class: "quiet" }, `${several(m.calls, "call", "calls")} · ${fmt.count(m.tokens_in)} tokens in · ${fmt.count(m.tokens_out)} out`), h("button", { class: "btn", type: "button", onclick: () => add(m.model) }, "Add a price"))))),
-    h("div", { class: "scroll" }, h("table", { class: "small prices" }, h("thead", null, h("tr", null, h("th", null, "Model name starts with"), h("th", { class: "r" }, "Input"), h("th", { class: "r" }, "Output"), h("th", { class: "r" }, "Cached input"), h("th", null, ""), h("th", null, ""))), body)),
+    h("div", { class: "scroll" }, h("table", { class: "small prices" }, h("thead", null, h("tr", null, h("th", null, "Model name starts with"), h("th", { class: "r" }, "Input"), h("th", { class: "r" }, "Output"), h("th", { class: "r" }, "Cached input"), h("th", { class: "r" }, "Cache write"), h("th", null, ""), h("th", null, ""))), body)),
     h("div", { class: "actions" }, h("button", { class: "btn", type: "button", onclick: () => add() }, "Add a model"), save, p.custom && reset), out,
   ];
 }

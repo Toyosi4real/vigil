@@ -293,7 +293,7 @@ table.small tr.total td { font-weight: 600; }
 table.small b.rise { color: var(--warn); } table.small b.ebb { color: var(--good); }
 .scroll { border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
 table.prices input[type="text"] { width: 100%; min-width: 150px; font-size: 12.5px; } table.prices input[type="number"] { width: 100%; min-width: 76px; text-align: right; font-family: var(--mono); font-size: 12.5px; }
-table.prices th, table.prices td { padding: 6px 8px; } table.prices td:first-child { width: 30%; } table.prices td:nth-child(2), table.prices td:nth-child(3) { width: 13%; } table.prices td:nth-child(4) { width: 19%; }
+table.prices th, table.prices td { padding: 6px 8px; } table.prices td:first-child { width: 28%; } table.prices td:nth-child(2), table.prices td:nth-child(3) { width: 13%; } table.prices td:nth-child(4), table.prices td:nth-child(5) { width: 15%; min-width: 132px; }
 .unpriced { display: grid; gap: 6px; margin-top: 6px; } .unpriced > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; } .unpriced .num { color: var(--ink); }
 .keybox .inline { margin: 6px 0 8px; }
 .secret { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--panel); color: var(--ink); font-size: 12.5px; overflow-wrap: anywhere; user-select: all; }

@@ -303,7 +303,7 @@ mod tests {
         Span {
             trace_id: "t".into(), span_id: id.into(), parent_id: Some("root".into()), name: id.into(), kind, service: "support-agent".into(),
             start_ns: at * 1_000_000_000, end_ns: at * 1_000_000_000 + 500_000_000, error: None, model: None, input_tokens: 0, output_tokens: 0,
-            cached_tokens: 0, tool: None, tool_args: None, finish: None, input: None, output: None, attrs: Default::default(), cost: None,
+            cached_tokens: 0, cache_write_tokens: 0, tool: None, tool_args: None, finish: None, input: None, output: None, attrs: Default::default(), cost: None,
         }
     }
     fn tool(id: &str, name: &str, args: &str, at: u64, error: Option<&str>) -> Span {

@@ -158,6 +158,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt"]);
                 let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"]);
                 let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens", "llm.token_count.prompt_details.cache_read"]);
+                let cache_write_tokens = amount(&mut attrs, &["gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens", "llm.token_count.prompt_details.cache_write"]);
                 // OpenInference has no attribute for a tool call's arguments: they are the tool span's input.
                 let tool_args = take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments"])
                     .or_else(|| if kind == Kind::Tool && inference.is_some() { take(&mut attrs, &["input.value"]) } else { None });
@@ -175,6 +176,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     input_tokens,
                     output_tokens,
                     cached_tokens,
+                    cache_write_tokens,
                     tool,
                     tool_args: tool_args.map(clip),
                     finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]),
@@ -273,9 +275,9 @@ mod tests {
         let call = span(json!([
             attr("openinference.span.kind", json!({ "stringValue": "LLM" })), attr("llm.model_name", json!({ "stringValue": "claude-sonnet-5-6" })),
             attr("llm.token_count.prompt", json!({ "intValue": "1200" })), attr("llm.token_count.completion", json!({ "intValue": 85 })),
-            attr("llm.token_count.prompt_details.cache_read", json!({ "intValue": "1000" })), attr("input.value", json!({ "stringValue": "hello" })),
+            attr("llm.token_count.prompt_details.cache_read", json!({ "intValue": "1000" })), attr("llm.token_count.prompt_details.cache_write", json!({ "intValue": "150" })), attr("input.value", json!({ "stringValue": "hello" })),
         ]));
-        assert_eq!((call.kind, call.model.as_deref(), call.input_tokens, call.output_tokens, call.cached_tokens), (Kind::Llm, Some("claude-sonnet-5-6"), 1200, 85, 1000));
+        assert_eq!((call.kind, call.model.as_deref(), call.input_tokens, call.output_tokens, call.cached_tokens, call.cache_write_tokens), (Kind::Llm, Some("claude-sonnet-5-6"), 1200, 85, 1000, 150));
         assert_eq!((call.input.as_deref(), call.tool_args), (Some("hello"), None));
         assert!(call.attrs.is_empty(), "recognised attributes are not stored twice: {:?}", call.attrs);
 

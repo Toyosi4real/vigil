@@ -241,7 +241,7 @@ async fn overview(State(app): Shared, Query(params): Params) -> Json<Value> {
         "from_ns": from.to_string(), "step_ns": step.to_string(), "now_ns": now.to_string(), "kpis": kpis,
         "series": series.iter().enumerate().map(|(i, t)| { let mut v = t.json(); v["t"] = json!(((from + i as u64 * step) / 1_000_000) as u64); v }).collect::<Vec<_>>(),
         "models": models.iter().map(|(name, m)| json!({ "model": name, "calls": m.calls, "errors": m.errors, "tokens_in": m.tokens_in, "tokens_out": m.tokens_out, "cost": m.cost,
-            "priced": prices.cost(name, 1, 1, 0).is_some(),
+            "priced": prices.cost(name, 1, 1, 0, 0).is_some(),
             "p50_ms": m.latency.quantile(0.5) as f64 / 1_000.0, "p95_ms": m.latency.quantile(0.95) as f64 / 1_000.0 })).collect::<Vec<_>>(),
         "services": services.iter().map(|(name, t)| { let mut v = t.json(); v["service"] = json!(name); v }).collect::<Vec<_>>(),
         "open_issues": open.len(),
