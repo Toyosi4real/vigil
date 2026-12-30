@@ -515,6 +515,11 @@ impl Engine {
             inner.resolved.remove(fingerprint);
         }
         refresh_issues(&mut inner, std::iter::once(fingerprint));
+        // A resolution from before the oldest run held can no longer apply to any run: forget it, or the file would grow
+        // for as long as the server is used. One whose issue is merely switched off for now is kept.
+        if let Some(oldest) = inner.order.first().map(|(start, _)| *start) {
+            inner.resolved.retain(|_, at| *at >= oldest);
+        }
         let text = serde_json::to_string(&inner.resolved).unwrap_or_default();
         drop(inner);
         // The change already holds in memory; if it cannot be saved it will not outlive a restart, and that should not pass unseen.
@@ -994,6 +999,37 @@ pub mod tests {
         assert!(engine.inner.read().unwrap().issues[&fingerprint].resolved);
         engine.ingest(failing_tool("t2", ahead + 1)).unwrap();
         assert!(!engine.inner.read().unwrap().issues[&fingerprint].resolved, "a later run with it still reopens it");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolutions_no_run_held_could_fall_under_are_forgotten_and_the_rest_are_kept() {
+        let dir = scratch("stale");
+        let engine = Engine::open(Config { max_traces: 3, ..config(&dir) }).unwrap();
+        let fail = |trace: &str, tool: &str, at: u64| {
+            let mut spans = failing_tool(trace, at);
+            spans[1].tool = Some(tool.into());
+            engine.ingest(spans).unwrap();
+        };
+        let print = |tool: &str| engine.inner.read().unwrap().issues.values().find(|i| i.title.starts_with(tool)).map(|i| i.fingerprint.clone()).unwrap();
+        let saved = || -> Vec<String> { let text = std::fs::read_to_string(dir.join("resolved.json")).unwrap(); serde_json::from_str::<HashMap<String, u64>>(&text).unwrap().into_keys().collect() };
+        let start = now_ns() + 1_000_000_000_000;
+        fail("t1", "old_tool", start);
+        let old = print("old_tool");
+        engine.resolve(&old, true);
+        // Newer runs push the old one out, and with it the last run its resolution was about.
+        for (i, tool) in ["a_tool", "b_tool", "c_tool"].iter().enumerate() {
+            fail(&format!("n{i}"), tool, start + 10 + i as u64);
+        }
+        let kept = print("b_tool");
+        engine.resolve(&kept, true);
+        assert_eq!(saved(), [kept.clone()]);
+        // With its detector off an issue is not there to be seen, but the resolution is still needed when it comes back.
+        engine.set_detectors(Limits { tool_errors_enabled: false, slow_tool_ms: 1, ..Limits::default() }).unwrap();
+        engine.ingest(vec![Span { tool: Some("crawl".into()), ..span("n1", "slow", Some("root"), Kind::Tool, start + 20) }]).unwrap();
+        engine.resolve(&print("crawl"), true);
+        engine.set_detectors(Limits::default()).unwrap();
+        assert!(engine.inner.read().unwrap().issues[&kept].resolved);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
