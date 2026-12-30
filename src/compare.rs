@@ -6,7 +6,7 @@
 
 use crate::detect::Finding;
 use crate::engine::{Inner, Trace};
-use crate::model::{Kind, Span};
+use crate::model::{stop, Kind, Span, Stop};
 use serde::Serialize;
 
 /// Longer runs are compared on their first steps only; the table is this many squared at most.
@@ -53,13 +53,10 @@ impl Step {
 
     /// Whether a model call ended by asking for a tool or by answering, where the exporter recorded it.
     fn turn(&self) -> Option<&'static str> {
-        let finish = self.finish.as_deref()?;
-        if finish.contains("tool") || finish.contains("function") {
-            Some("tool")
-        } else if finish.contains("stop") || finish.contains("end_turn") {
-            Some("answer")
-        } else {
-            None
+        match stop(self.finish.as_deref()) {
+            Stop::Tool => Some("tool"),
+            Stop::Answered => Some("answer"),
+            _ => None,
         }
     }
 
@@ -84,13 +81,12 @@ pub fn steps(spans: &[Span], findings: &[Finding]) -> Vec<Step> {
             _ => None,
         }
         .unwrap_or_else(|| span.name.clone());
-        let finish = span.finish.as_deref().unwrap_or("");
         let repeat = span.kind == Kind::Tool && span.tool_args.is_some() && last_tool.map(|i| out[i].name == name && out[i].args == span.tool_args).unwrap_or(false);
         let outcome = if span.error.is_some() {
             "failed"
-        } else if span.kind == Kind::Llm && (finish.contains("length") || finish.contains("max_tokens")) {
+        } else if span.kind == Kind::Llm && stop(span.finish.as_deref()) == Stop::CutOff {
             "truncated"
-        } else if span.kind == Kind::Llm && span.output_tokens == 0 && span.input_tokens > 0 && !finish.contains("tool") {
+        } else if span.answered_nothing() {
             "empty"
         } else if repeat {
             "repeat"

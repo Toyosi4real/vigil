@@ -356,7 +356,7 @@ const apart = (ms) => { const sec = Math.round(ms / 1000); return sec < 60 ? `${
 const several = (n, one, many) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 const outcomeWord = (t) => (t.error ? "Failed" : t.severity >= 2 ? "Problem found" : "Healthy");
 const stepBadge = { failed: ["s3", "failed"], truncated: ["s2", "cut off"], empty: ["s2", "empty"], repeat: ["s2", "repeat"] };
-const turnWord = (finish) => (!finish ? "" : /tool|function/.test(finish) ? "asked for a tool" : /stop|end_turn/.test(finish) ? "answered" : /length|max_tokens/.test(finish) ? "hit the output limit" : finish);
+const turnWord = (finish) => (!finish ? "" : /length|max_(output_)?tokens|context_window/i.test(finish) ? "hit the output limit" : /tool|function/i.test(finish) ? "asked for a tool" : /stop|end_turn/i.test(finish) ? "answered" : finish);
 
 function comparePicker(id, data) {
   const paste = h("input", { type: "search", placeholder: "Paste a run id", "aria-label": "Id of the run to compare with", spellcheck: "false" });

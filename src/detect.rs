@@ -2,7 +2,7 @@
 //!
 //! Every finding has a fingerprint, so the same problem on a thousand traces is one issue with a count.
 
-use crate::model::{Kind, Span};
+use crate::model::{stop, Kind, Span, Stop};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -208,18 +208,21 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
         if span.error.is_some() {
             continue;
         }
-        let finish = span.finish.as_deref().unwrap_or("");
-        let cut_off = finish.contains("length") || finish.contains("max_tokens");
-        if cut_off && limits.truncated_enabled {
+        if stop(span.finish.as_deref()) == Stop::CutOff && limits.truncated_enabled {
+            let full = span.finish.as_deref().is_some_and(|reason| reason.contains("context_window"));
             found.push(Finding {
                 kind: "truncated",
                 severity: 2,
-                title: "Answer cut off at the output token limit".into(),
-                detail: format!("The model stopped because it ran out of output tokens ({} written), so the text ends mid-thought. Raise the limit or ask for a shorter answer.", grouped(span.output_tokens)),
+                title: if full { "Answer cut off by a full context window" } else { "Answer cut off at the output token limit" }.into(),
+                detail: if full {
+                    format!("The conversation filled the model's context window after {} output tokens, so the text ends mid-thought. Shorten or summarise the history that is sent.", grouped(span.output_tokens))
+                } else {
+                    format!("The model stopped because it ran out of output tokens ({} written), so the text ends mid-thought. Raise the limit or ask for a shorter answer.", grouped(span.output_tokens))
+                },
                 span_id: Some(span.span_id.clone()),
-                fingerprint: format!("truncated|{service}|{}", span.name),
+                fingerprint: format!("truncated|{service}|{}{}", span.name, if full { "|context" } else { "" }),
             });
-        } else if !cut_off && limits.empty_enabled && span.output_tokens == 0 && !finish.contains("tool") && span.input_tokens > 0 {
+        } else if limits.empty_enabled && span.answered_nothing() {
             found.push(Finding {
                 kind: "empty",
                 severity: 2,
@@ -368,6 +371,27 @@ mod tests {
         assert_eq!(kinds(&detect(&[chat("c", 0, 500, 4096, "length")], false, 0.0, &limits)), ["truncated"]);
         assert_eq!(kinds(&detect(&[chat("c", 0, 500, 0, "stop")], false, 0.0, &limits)), ["empty"]);
         assert!(detect(&[chat("c", 0, 500, 0, "tool_calls")], false, 0.0, &limits).is_empty(), "asking for a tool with no text is normal");
+    }
+
+    #[test]
+    fn finish_reasons_are_understood_in_every_providers_words() {
+        let limits = Limits::default();
+        for reason in ["length", "max_tokens", "MAX_TOKENS", "max_output_tokens", "model_context_window_exceeded", "[\"length\"]"] {
+            assert_eq!(kinds(&detect(&[chat("c", 0, 500, 4096, reason)], false, 0.0, &limits)), ["truncated"], "{reason}");
+        }
+        for reason in ["tool_use", "tool_calls", "TOOL_CALLS", "function_call"] {
+            assert!(detect(&[chat("c", 0, 500, 0, reason)], false, 0.0, &limits).is_empty(), "{reason} asks for a tool");
+        }
+    }
+
+    #[test]
+    fn an_answer_whose_text_was_recorded_is_not_empty_because_its_tokens_were_not_counted() {
+        let limits = Limits::default();
+        let said = |output: &str| Span { output: Some(output.into()), ..chat("c", 0, 500, 0, "stop") };
+        assert!(detect(&[said("Your order ships tomorrow.")], false, 0.0, &limits).is_empty());
+        for nothing in ["", "  ", "[]"] {
+            assert_eq!(kinds(&detect(&[said(nothing)], false, 0.0, &limits)), ["empty"], "{nothing:?}");
+        }
     }
 
     #[test]

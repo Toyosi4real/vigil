@@ -63,6 +63,43 @@ impl Span {
     }
 }
 
+/// Why a model call ended, as far as its recorded finish reason tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Answered,
+    /// It asked for a tool.
+    Tool,
+    /// It ran into the output limit or the end of the context window.
+    CutOff,
+    Unknown,
+}
+
+/// Reads a finish reason in the words of any provider: `length`, `max_tokens`, `MAX_TOKENS`, `max_output_tokens` and
+/// `model_context_window_exceeded` all say the answer was cut off.
+pub fn stop(reason: Option<&str>) -> Stop {
+    let reason = reason.unwrap_or("").to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| reason.contains(word));
+    if says(&["length", "max_tokens", "max_output_tokens", "context_window"]) {
+        Stop::CutOff
+    } else if says(&["tool", "function"]) {
+        Stop::Tool
+    } else if says(&["stop", "end_turn"]) {
+        Stop::Answered
+    } else {
+        Stop::Unknown
+    }
+}
+
+impl Span {
+    /// Whether this model call succeeded and gave nothing back: no tokens, no recorded text and no tool asked for. Text
+    /// that was recorded counts for more than a token count of zero, which often means the exporter had none to report.
+    pub fn answered_nothing(&self) -> bool {
+        self.kind == Kind::Llm && self.error.is_none() && self.output_tokens == 0 && self.input_tokens > 0
+            && matches!(stop(self.finish.as_deref()), Stop::Answered | Stop::Unknown)
+            && self.output.as_deref().is_none_or(|text| matches!(text.trim(), "" | "[]" | "null" | "\"\""))
+    }
+}
+
 /// One model call, kept on the trace summary so per-model figures need no second pass over spans.
 #[derive(Clone, Debug, Serialize)]
 pub struct Call {
