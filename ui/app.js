@@ -201,7 +201,7 @@ async function overview() {
         card("Spend", `${fmt.count(k.tokens_in)} tokens in · ${fmt.count(k.tokens_out)} out`, chart(series, { bars: [{ key: "cost", label: "Spend", colour: accent }], value: fmt.usd, height: 150 }))),
       h("div", { class: "stack" },
         h("div", { class: "card" }, h("header", null, h("h2", null, "Open issues"), h("a", { href: "#/issues", style: "color:var(--accent);font-weight:600;font-size:12.5px" }, `View all ${data.open_issues}`)),
-          data.issues.length ? h("div", null, data.issues.map((issue) => h("a", { class: "issue", style: "grid-template-columns:minmax(0,1fr) auto;gap:12px", href: `#/issues` },
+          data.issues.length ? h("div", null, data.issues.map((issue) => h("a", { class: "issue", style: "grid-template-columns:minmax(0,1fr) auto;gap:12px", href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}`, title: "See the runs with this issue" },
             h("div", { style: "min-width:0" }, h("h3", null, h("i", { class: `dot s${issue.severity}` }), h("span", null, issue.title)), h("div", { class: "meta" }, h("span", null, issue.service), h("span", null, "last " + fmt.ago(issue.last_seen_ms)))),
             h("span", { class: "tag num" }, `${fmt.count(issue.count)} runs`)))) : empty("Nothing open", "No problems found in this period.")),
         h("div", { class: "card" }, h("header", null, h("h2", null, "Agents")), h("table", { style: "margin-top:6px" }, h("thead", null, h("tr", null, h("th", { style: "position:static" }, "Agent"), h("th", { class: "r", style: "position:static" }, "Runs"), h("th", { class: "r", style: "position:static" }, "Problems"), h("th", { class: "r", style: "position:static" }, "Spend"))),
