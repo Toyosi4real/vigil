@@ -1,7 +1,7 @@
 // Vigil's dashboard. No framework and no build step: the Rust binary serves this file as it is.
 // Everything that came from a trace is written with textContent, never as HTML.
 
-const state = { range: "24h", service: "", page: "overview", arg: "", tab: "open", filters: { q: "", status: "all", model: "", min_ms: "" }, limit: 100, selected: null, meta: null, fresh: new Set() };
+const state = { range: "24h", service: "", page: "overview", arg: "", tab: "open", filters: null, limit: 100, selected: null, meta: null, fresh: new Set() };
 const view = document.getElementById("view");
 const tip = document.getElementById("tip");
 const SVG = "http://www.w3.org/2000/svg";
@@ -215,8 +215,26 @@ async function overview() {
   ];
 }
 
+// The filters of the Runs page live in its address, so that a reload, a bookmark, a shared link and the back button keep them.
+const statuses = [["all", "All"], ["flagged", "Problem found"], ["error", "Failed"], ["ok", "Healthy"]];
+const durations = [["", "Any duration"], ["5000", "Over 5 s"], ["15000", "Over 15 s"], ["30000", "Over 30 s"], ["60000", "Over 1 min"]];
+const noFilters = { q: "", status: "all", model: "", min_ms: "" };
+function readFilters(query) {
+  const given = { ...noFilters, ...Object.fromEntries([...new URLSearchParams(query)].filter(([key]) => key in noFilters)) };
+  // A value no control offers would filter the list with nothing on the page to show it.
+  if (!statuses.some(([value]) => value === given.status)) given.status = "all";
+  if (!durations.some(([value]) => value === given.min_ms)) given.min_ms = "";
+  return given;
+}
+function runsHref(arg = "") {
+  const query = new URLSearchParams(Object.entries(state.filters).filter(([key, value]) => value !== noFilters[key])).toString();
+  return `#/traces${arg ? "/" + arg : ""}${query ? "?" + query : ""}`;
+}
+
 async function traces() {
   const f = state.filters;
+  // On a first load the list of models may not be here yet, and the filter below would offer none.
+  state.meta ??= await api("meta");
   const query = { range: state.range, service: state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, issue: state.arg.startsWith("issue=") ? decodeURIComponent(state.arg.slice(6)) : "" };
   // The server gives at most 500 at a time; a longer list is read page by page, each starting where the last one ended.
   const data = await api("traces", { ...query, limit: Math.min(500, state.limit) });
@@ -226,12 +244,12 @@ async function traces() {
     Object.assign(data, { more: page.more, next: page.next });
   }
   const longest = Math.max(1, ...data.traces.map((t) => t.duration_ms));
-  const rerun = () => { state.limit = 100; render(); };
+  const rerun = () => { state.limit = 100; history.replaceState(null, "", runsHref(state.arg)); render(); };
   const search = h("input", { type: "search", placeholder: "Search by name, agent, model, id, error or finding", value: f.q, "aria-label": "Search runs" });
   search.addEventListener("input", debounce(() => { f.q = search.value; rerun(); }, 250));
-  const statuses = [["all", "All"], ["flagged", "Problem found"], ["error", "Failed"], ["ok", "Healthy"]];
-  const model = h("select", { "aria-label": "Model", onchange: (e) => { f.model = e.target.value; rerun(); } }, h("option", { value: "" }, "Any model"), (state.meta?.models || []).map((m) => h("option", { value: m, selected: m === f.model }, m)));
-  const slow = h("select", { "aria-label": "Minimum duration", onchange: (e) => { f.min_ms = e.target.value; rerun(); } }, [["", "Any duration"], ["5000", "Over 5 s"], ["15000", "Over 15 s"], ["30000", "Over 30 s"], ["60000", "Over 1 min"]].map(([v, label]) => h("option", { value: v, selected: v === f.min_ms }, label)));
+  const models = state.meta.models.includes(f.model) || !f.model ? state.meta.models : [f.model, ...state.meta.models];
+  const model = h("select", { "aria-label": "Model", onchange: (e) => { f.model = e.target.value; rerun(); } }, h("option", { value: "" }, "Any model"), models.map((m) => h("option", { value: m, selected: m === f.model }, m)));
+  const slow = h("select", { "aria-label": "Minimum duration", onchange: (e) => { f.min_ms = e.target.value; rerun(); } }, durations.map(([v, label]) => h("option", { value: v, selected: v === f.min_ms }, label)));
   const body = data.traces.length ? h("table", null,
     h("thead", null, h("tr", null, h("th", null, "Run"), h("th", null, "Started"), h("th", null, "Duration"), h("th", { class: "r" }, "Steps"), h("th", { class: "r" }, "Tokens"), h("th", { class: "r" }, "Cost"), h("th", null, "Found"))),
     h("tbody", null, data.traces.map((t) => h("tr", { class: "link" + (state.fresh.has(t.trace_id) ? " fresh" : ""), onclick: (event) => { if (!event.target.closest("a")) go("traces", t.trace_id); } },
@@ -311,7 +329,7 @@ async function traceDetail(id) {
   });
   queueMicrotask(() => select(state.selected));
   return [
-    h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), copyId(t.trace_id), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
+    h("div", { class: "crumbs" }, h("a", { href: runsHref() }, "Runs"), h("span", null, "›"), copyId(t.trace_id), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
       h("a", { class: "btn act", href: `#/compare/${t.trace_id}` }, t.error || t.severity >= 2 ? "Where did it go wrong?" : "Compare with a healthy run")),
     h("div", { class: "facts" },
       h("div", null, h("label", null, "Outcome"), h("span", { style: `color:var(${t.error ? "--bad" : t.severity >= 2 ? "--warn" : "--good"});font-family:var(--sans)` }, t.error ? "Failed" : t.severity >= 2 ? "Problem found" : "Healthy")),
@@ -382,7 +400,7 @@ async function comparison(arg) {
   const mine = data.subject, theirs = data.baseline, t = mine.summary;
   const troubled = t.error || t.severity >= 2;
   document.getElementById("title").textContent = troubled ? "Where did it go wrong?" : "Run comparison";
-  const crumbs = h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), h("a", { href: `#/traces/${t.trace_id}`, class: "num" }, t.trace_id.slice(0, 16)), h("span", null, "›"), h("span", null, "Compare"), h("span", null, "·"), h("span", null, t.service));
+  const crumbs = h("div", { class: "crumbs" }, h("a", { href: runsHref() }, "Runs"), h("span", null, "›"), h("a", { href: `#/traces/${t.trace_id}`, class: "num" }, t.trace_id.slice(0, 16)), h("span", null, "›"), h("span", null, "Compare"), h("span", null, "·"), h("span", null, t.service));
   if (data.status !== "ok") {
     return [crumbs, h("div", { class: "card verdict quiet" },
       h("div", { class: "eyebrow" }, data.status === "no_baseline" ? "No healthy run to compare with" : "Not enough was recorded to compare"),
@@ -820,8 +838,10 @@ async function render(quiet) {
 }
 function go(page, arg = "") { location.hash = `#/${page}${arg ? "/" + arg : ""}`; }
 function route() {
-  const [, page = "overview", ...rest] = location.hash.split("/");
+  const [path, query = ""] = location.hash.split("?");
+  const [, page = "overview", ...rest] = path.split("/");
   const arg = rest.join("/");
+  if (page === "traces" && (!arg || arg.startsWith("issue="))) state.filters = readFilters(query);
   if (page !== state.page || arg !== state.arg) { state.selected = null; scrollTo(0, 0); }
   Object.assign(state, { page, arg });
   hideTip();
@@ -867,6 +887,7 @@ document.getElementById("theme").addEventListener("click", () => {
 });
 // Until someone picks a theme with the button, follow the system's light or dark setting.
 document.documentElement.dataset.theme = localStorage.getItem("vigil-theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+state.filters = readFilters("");
 addEventListener("hashchange", route);
 
 // Live updates: the server pushes a line for every run that changes; the page redraws at most every few seconds.
