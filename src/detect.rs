@@ -109,6 +109,30 @@ pub fn shape(message: &str) -> String {
     out.trim().to_string()
 }
 
+/// A count with its thousands apart, as a person would write it: 177317 reads "177,317".
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Dollars to the cent, or to a hundredth of a cent below one cent, so a small amount over a small limit is not "$0.00".
+fn dollars(amount: f64) -> String {
+    if amount > 0.0 && amount < 0.01 { format!("${amount:.4}") } else { format!("${amount:.2}") }
+}
+
+/// Seconds in whole numbers from ten up, and to a tenth below, so a 700 ms call over a 500 ms limit is not "0 s".
+fn seconds(micros: u64) -> String {
+    let s = micros as f64 / 1e6;
+    if s < 9.95 { format!("{s:.1} s") } else { format!("{s:.0} s") }
+}
+
 /// `spans` must be in start order. `failed` is whether the trace as a whole reported an error.
 pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<Finding> {
     let mut found = Vec::new();
@@ -182,7 +206,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
                 kind: "truncated",
                 severity: 2,
                 title: "Answer cut off at the output token limit".into(),
-                detail: format!("The model stopped because it ran out of output tokens ({} written), so the text ends mid-thought. Raise the limit or ask for a shorter answer.", span.output_tokens),
+                detail: format!("The model stopped because it ran out of output tokens ({} written), so the text ends mid-thought. Raise the limit or ask for a shorter answer.", grouped(span.output_tokens)),
                 span_id: Some(span.span_id.clone()),
                 fingerprint: format!("truncated|{service}|{}", span.name),
             });
@@ -202,7 +226,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
                 kind: "context",
                 severity: 2,
                 title: "Prompt is close to the context window".into(),
-                detail: format!("One call sent {} input tokens. Conversations this long get slower, cost more, and fail outright once the window is full.", span.input_tokens),
+                detail: format!("One call sent {} input tokens. Conversations this long get slower, cost more, and fail outright once the window is full.", grouped(span.input_tokens)),
                 span_id: Some(span.span_id.clone()),
                 fingerprint: format!("context|{service}"),
             });
@@ -223,8 +247,8 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
         found.push(Finding {
             kind: "cost",
             severity: 3,
-            title: format!("One run cost ${cost:.2}"),
-            detail: format!("That is over the ${:.2} per-run limit.", limits.cost_usd),
+            title: format!("One run cost {}", dollars(cost)),
+            detail: format!("That is over the {} per-run limit.", dollars(limits.cost_usd)),
             span_id: None,
             fingerprint: format!("cost|{service}"),
         });
@@ -235,7 +259,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
             found.push(Finding {
                 kind: "slow_tool",
                 severity: 2,
-                title: format!("{tool} took {:.0} s", span.duration_us() as f64 / 1e6),
+                title: format!("{tool} took {}", seconds(span.duration_us())),
                 detail: "The whole run waits on a tool call this slow.".into(),
                 span_id: Some(span.span_id.clone()),
                 fingerprint: format!("slow_tool|{service}|{tool}"),
@@ -340,6 +364,20 @@ mod tests {
     fn a_call_near_the_context_window_does_not_hide_what_later_calls_did() {
         let spans = [chat("big", 0, 160_000, 50, "tool_calls"), chat("bigger", 1, 170_000, 4_096, "length"), chat("blank", 2, 500, 0, "stop")];
         assert_eq!(kinds(&detect(&spans, false, 0.0, &Limits::default())), ["context", "truncated", "empty"], "context pressure is reported once, and the rest still is");
+    }
+
+    #[test]
+    fn findings_state_small_amounts_exactly_and_large_counts_readably() {
+        let limits = Limits { cost_usd: 0.002, slow_tool_ms: 500, ..Limits::default() };
+        let mut slow = tool("t", "search", "{}", 0, None);
+        slow.end_ns = slow.start_ns + 700_000_000;
+        let found = detect(&[slow, chat("c", 1, 177_317, 10, "stop")], false, 0.0045, &limits);
+        let said = |kind: &str| found.iter().find(|f| f.kind == kind).map(|f| format!("{} {}", f.title, f.detail)).unwrap();
+        assert!(said("slow_tool").starts_with("search took 0.7 s"), "{}", said("slow_tool"));
+        assert_eq!(said("cost"), "One run cost $0.0045 That is over the $0.0020 per-run limit.");
+        assert!(said("context").contains("177,317 input tokens"), "{}", said("context"));
+        assert_eq!((grouped(0), grouped(999), grouped(1_000), grouped(12_345_678)), ("0".into(), "999".into(), "1,000".into(), "12,345,678".into()));
+        assert_eq!((seconds(25_400_000), dollars(1.5), dollars(0.0)), ("25 s".into(), "$1.50".into(), "$0.00".into()));
     }
 
     #[test]
