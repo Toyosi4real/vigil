@@ -79,14 +79,16 @@ function copyId(id) {
 
 // ---------- charts ----------
 // One shared time axis and one value axis per chart. `bars` stack; `lines` overlay.
-function chart(series, { bars = [], lines = [], height = 190, value = fmt.count }) {
+function chart(series, { bars = [], lines = [], height = 190, value = fmt.count, label = "Chart" }) {
   const width = 760, pad = { l: 44, r: 8, t: 8, b: 22 };
   const inner = { w: width - pad.l - pad.r, h: height - pad.t - pad.b };
   const top = Math.max(1e-9, ...series.map((p) => Math.max(bars.reduce((sum, b) => sum + p[b.key], 0), ...lines.map((l) => p[l.key]), 0)));
   const nice = niceMax(top);
   const x = (i) => pad.l + (i / series.length) * inner.w;
   const y = (v) => pad.t + inner.h - (v / nice) * inner.h;
-  const svg = s("svg", { class: "chart", viewBox: `0 0 ${width} ${height}`, role: "img" });
+  // A screen reader gets what the picture shows in words: what is drawn, over what time, and how high each measure went.
+  const peaks = [...bars, ...lines].map((m) => `${m.label}: at most ${value(Math.max(0, ...series.map((p) => p[m.key])))}`).join("; ");
+  const svg = s("svg", { class: "chart", viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `${label}, ${fmt.clock(series[0].t, true)} to ${fmt.clock(series[series.length - 1].t, true)}, in ${series.length} intervals. ${peaks}.` });
   for (let g = 0; g <= 3; g++) {
     const v = (nice / 3) * g;
     svg.append(s("line", { class: "gridline", x1: pad.l, x2: width - pad.r, y1: y(v), y2: y(v) }), s("text", { x: pad.l - 8, y: y(v) + 3.5, "text-anchor": "end" }, value(v)));
@@ -137,13 +139,15 @@ function spark(values, colour) {
   const max = Math.max(...values, 1e-9), w = 120, hgt = 38;
   const points = values.map((v, i) => [(i / (values.length - 1)) * w, hgt - 3 - (v / max) * (hgt - 8)]);
   const line = points.map((p) => p.map((n) => n.toFixed(1)).join(",")).join(" ");
-  return s("svg", { class: "spark", viewBox: `0 0 ${w} ${hgt}`, preserveAspectRatio: "none" },
+  // Decoration beside a figure that is already there in text.
+  return s("svg", { class: "spark", viewBox: `0 0 ${w} ${hgt}`, preserveAspectRatio: "none", "aria-hidden": "true" },
     s("polygon", { points: `0,${hgt} ${line} ${w},${hgt}`, fill: colour, opacity: 0.1 }),
     s("polyline", { points: line, fill: "none", stroke: colour, "stroke-width": 1.5, "vector-effect": "non-scaling-stroke" }));
 }
 function trend(values, colour) {
   const max = Math.max(...values, 1), w = 150, hgt = 34, band = w / values.length;
-  const svg = s("svg", { class: "trend", viewBox: `0 0 ${w} ${hgt}` });
+  const sum = values.reduce((a, b) => a + b, 0);
+  const svg = s("svg", { class: "trend", viewBox: `0 0 ${w} ${hgt}`, role: "img", "aria-label": `Runs affected in each of the last ${values.length} hours: ${sum} in all, ${values[values.length - 1]} in the last hour, at most ${Math.max(...values)} in one hour.` });
   values.forEach((v, i) => {
     const bar = v === 0 ? 1.5 : Math.max(3, (v / max) * (hgt - 2));
     const rect = s("rect", { x: i * band + 1, y: hgt - bar, width: band - 2, height: bar, rx: 1.5, fill: v === 0 ? css("--line-2") : colour });
@@ -195,10 +199,10 @@ async function overview() {
     h("div", { class: "grid two" },
       h("div", { class: "stack" },
         card("Runs", h("div", { class: "legend" }, h("span", null, h("i", { style: `background:${good}` }), "Healthy"), h("span", null, h("i", { style: `background:${warn}` }), "Problem found"), h("span", null, h("i", { style: `background:${bad}` }), "Failed")),
-          chart(series, { bars: [{ key: "ok", label: "Healthy", colour: good }, { key: "warned", label: "Problem found", colour: warn }, { key: "errors", label: "Failed", colour: bad }] })),
+          chart(series, { label: "Runs over time", bars: [{ key: "ok", label: "Healthy", colour: good }, { key: "warned", label: "Problem found", colour: warn }, { key: "errors", label: "Failed", colour: bad }] })),
         card("How long a run takes", h("div", { class: "legend" }, h("span", null, h("i", { class: "line", style: `background:${accent}` }), "Typical (median)"), h("span", null, h("i", { class: "line", style: `background:${warn}` }), "Slowest 5%")),
-          chart(series, { lines: [{ key: "p50_ms", label: "Typical", colour: accent }, { key: "p95_ms", label: "Slowest 5%", colour: warn }], value: fmt.ms, height: 170 })),
-        card("Spend", `${fmt.count(k.tokens_in)} tokens in · ${fmt.count(k.tokens_out)} out`, chart(series, { bars: [{ key: "cost", label: "Spend", colour: accent }], value: fmt.usd, height: 150 }))),
+          chart(series, { label: "How long a run takes over time", lines: [{ key: "p50_ms", label: "Typical", colour: accent }, { key: "p95_ms", label: "Slowest 5%", colour: warn }], value: fmt.ms, height: 170 })),
+        card("Spend", `${fmt.count(k.tokens_in)} tokens in · ${fmt.count(k.tokens_out)} out`, chart(series, { label: "Spend over time", bars: [{ key: "cost", label: "Spend", colour: accent }], value: fmt.usd, height: 150 }))),
       h("div", { class: "stack" },
         h("div", { class: "card" }, h("header", null, h("h2", null, "Open issues"), h("a", { href: "#/issues", style: "color:var(--accent);font-weight:600;font-size:12.5px" }, `View all ${data.open_issues}`)),
           data.issues.length ? h("div", null, data.issues.map((issue) => h("a", { class: "issue", style: "grid-template-columns:minmax(0,1fr) auto;gap:12px", href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}`, title: "See the runs with this issue" },
