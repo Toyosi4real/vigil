@@ -270,10 +270,18 @@ fn summary_json(summary: &Summary) -> Value {
     value
 }
 
-async fn traces(State(app): Shared, Query(params): Params) -> Json<Value> {
+async fn traces(State(app): Shared, Query(params): Params) -> Response {
     let now = now_ns();
     let from = now.saturating_sub(span_of(params.get("range")));
     let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).clamp(1, 500);
+    // Where the last page ended. A start time alone cannot say that: several runs may have started in the same millisecond.
+    let after: Option<(u64, String)> = match params.get("cursor").filter(|c| !c.is_empty()) {
+        Some(text) => match text.split_once('-').and_then(|(start, id)| Some((start.parse().ok()?, id.to_string()))) {
+            Some(key) => Some(key),
+            None => return problem(StatusCode::BAD_REQUEST, "`cursor` must be the `next` of an earlier answer"),
+        },
+        None => None,
+    };
     let before = params.get("before").and_then(|v| v.parse::<u64>().ok()).map(|ms| ms.saturating_mul(1_000_000)).unwrap_or(u64::MAX);
     let needle = params.get("q").map(|q| q.to_lowercase()).filter(|q| !q.is_empty());
     let model = params.get("model").filter(|m| !m.is_empty());
@@ -283,9 +291,12 @@ async fn traces(State(app): Shared, Query(params): Params) -> Json<Value> {
     let inner = app.engine.inner.read().unwrap();
     let mut rows = Vec::new();
     let mut matched = 0usize;
-    for (start, id) in inner.order.range((from, String::new())..).rev() {
-        if *start >= before {
-            continue;
+    let mut last = None;
+    let end = after.into_iter().chain([(before, String::new())]).min().unwrap_or_default();
+    for key in inner.order.range((from.min(end.0), String::new())..end).rev() {
+        let (start, id) = key;
+        if *start < from {
+            break;
         }
         let Some(trace) = inner.traces.get(id) else { continue };
         let s = &trace.summary;
@@ -301,11 +312,13 @@ async fn traces(State(app): Shared, Query(params): Params) -> Json<Value> {
         matched += 1;
         if rows.len() < limit {
             rows.push(summary_json(s));
+            last = Some(key);
         } else if matched > limit + 2_000 {
             break; // enough to say "more than"
         }
     }
-    Json(json!({ "traces": rows, "matched": matched, "more": matched > limit }))
+    let next = last.filter(|_| matched > limit).map(|(start, id)| format!("{start}-{id}"));
+    Json(json!({ "traces": rows, "matched": matched, "more": matched > limit, "next": next })).into_response()
 }
 
 async fn trace(State(app): Shared, Path(id): Path<String>) -> Response {
@@ -531,6 +544,31 @@ mod tests {
         }
         assert!(!matches_text(trace, "checkout"));
         drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paging_with_the_cursor_visits_every_run_once_even_when_many_started_together() {
+        use crate::admin::tests::{call, serve};
+        let (base, dir, engine) = serve("paging", None, None).await;
+        // Seven runs, five of which started in the same millisecond and two of those in the same nanosecond.
+        let at = (now_ns() / 1_000_000 - 5_000) * 1_000_000;
+        for (id, start) in [("a", at), ("b", at), ("c", at + 1), ("d", at + 2), ("e", at + 999_999), ("f", at - 1), ("g", at + 1_000_000)] {
+            engine.ingest(vec![crate::engine::tests::span(id, "root", None, crate::model::Kind::Agent, start)]).unwrap();
+        }
+        let (mut seen, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let (status, page) = call("GET", format!("{base}/api/traces?range=1h&limit=2&cursor={cursor}"), &[], None).await;
+            assert_eq!(status, 200);
+            seen.extend(page["traces"].as_array().unwrap().iter().map(|t| t["trace_id"].as_str().unwrap().to_string()));
+            assert_eq!(page["more"].as_bool().unwrap(), page["next"].is_string(), "there is a cursor exactly while there is more");
+            match page["next"].as_str() { Some(next) => cursor = next.to_string(), None => break }
+        }
+        assert_eq!(seen, ["g", "e", "d", "c", "b", "a", "f"]);
+        for bad in ["x", "12", "soon-a"] {
+            let (status, answer) = call("GET", format!("{base}/api/traces?cursor={bad}"), &[], None).await;
+            assert!(status == 400 && answer["error"].as_str().unwrap().contains("`next`"), "{bad}: {status} {answer}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

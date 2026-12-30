@@ -217,7 +217,14 @@ async function overview() {
 
 async function traces() {
   const f = state.filters;
-  const data = await api("traces", { range: state.range, service: state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, issue: state.arg.startsWith("issue=") ? decodeURIComponent(state.arg.slice(6)) : "", limit: state.limit });
+  const query = { range: state.range, service: state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, issue: state.arg.startsWith("issue=") ? decodeURIComponent(state.arg.slice(6)) : "" };
+  // The server gives at most 500 at a time; a longer list is read page by page, each starting where the last one ended.
+  const data = await api("traces", { ...query, limit: Math.min(500, state.limit) });
+  while (data.next && data.traces.length < state.limit) {
+    const page = await api("traces", { ...query, limit: Math.min(500, state.limit - data.traces.length), cursor: data.next });
+    data.traces.push(...page.traces);
+    Object.assign(data, { more: page.more, next: page.next });
+  }
   const longest = Math.max(1, ...data.traces.map((t) => t.duration_ms));
   const rerun = () => { state.limit = 100; render(); };
   const search = h("input", { type: "search", placeholder: "Search by name, agent, model, id, error or finding", value: f.q, "aria-label": "Search runs" });
@@ -240,9 +247,9 @@ async function traces() {
     state.arg.startsWith("issue=") && h("div", { class: "crumbs" }, h("a", { href: "#/issues" }, "Issues"), h("span", null, "›"), h("span", null, "Runs with this issue"), h("a", { href: "#/traces" }, "Clear")),
     h("div", { class: "card" },
       h("div", { class: "filters" }, search, h("div", { class: "seg", role: "group", "aria-label": "Outcome" }, statuses.map(([value, label]) => h("button", { class: f.status === value ? "on" : "", "aria-pressed": String(f.status === value), onclick: () => { f.status = value; rerun(); } }, label))), model, slow,
-        h("span", { class: "count num" }, data.more ? `first ${data.traces.length} of ${data.matched > 2000 ? "2,000+" : fmt.count(data.matched)}` : `${fmt.count(data.matched)} ${data.matched === 1 ? "run" : "runs"}`)),
+        h("span", { class: "count num" }, data.more ? `first ${whole(data.traces.length)}${data.matched <= 2000 ? ` of ${fmt.count(data.matched)}` : data.traces.length < 2000 ? " of 2,000+" : ""}` : `${fmt.count(data.matched)} ${data.matched === 1 ? "run" : "runs"}`)),
       body,
-      data.more && h("button", { class: "more", onclick: () => { state.limit = Math.min(500, state.limit + 100); render(); } }, state.limit >= 500 ? "Showing the first 500. Narrow the filters to see others." : "Show 100 more")),
+      data.more && h("button", { class: "more", onclick: () => { state.limit += 100; render(true); } }, "Show 100 more")),
   ];
 }
 
