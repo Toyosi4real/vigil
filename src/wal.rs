@@ -16,6 +16,8 @@ pub const FORMAT: u32 = 1;
 pub const SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// A single record larger than this is treated as corruption, not as data.
 const RECORD_LIMIT: u32 = 64 * 1024 * 1024;
+/// A record is closed once it holds this much. One more span, itself no larger than a request, stays far below the limit.
+const RECORD_FULL: usize = 4 * 1024 * 1024;
 
 /// The segment being written, behind the three operations the log needs of it, so that a test can stand in a disk
 /// that fails partway.
@@ -69,6 +71,13 @@ fn segments(dir: &Path) -> io::Result<Vec<u64>> {
         .collect();
     numbers.sort_unstable();
     Ok(numbers)
+}
+
+/// Adds `payload` to `out` as one record: its length, its checksum, and itself.
+fn frame(payload: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    out.extend_from_slice(payload);
 }
 
 /// Reads one segment. Returns the offset just past the last good record and whether the file ended cleanly there.
@@ -145,24 +154,39 @@ impl Wal {
         if spans.is_empty() {
             return Ok(());
         }
-        self.write(&serde_json::to_vec(spans).map_err(io::Error::other)?)
+        // One record nearly always. A batch that would come near the record limit is spread over several, written in
+        // one go so that it is still kept whole or not at all.
+        let mut records = Vec::new();
+        let mut payload = vec![b'['];
+        for span in spans {
+            if payload.len() > 1 {
+                payload.push(b',');
+            }
+            serde_json::to_writer(&mut payload, span).map_err(io::Error::other)?;
+            if payload.len() >= RECORD_FULL {
+                payload.push(b']');
+                frame(&payload, &mut records);
+                payload.truncate(1);
+            }
+        }
+        if payload.len() > 1 {
+            payload.push(b']');
+            frame(&payload, &mut records);
+        }
+        self.write(&records)
     }
 
-    /// Writes one record, starting a new segment first when this one is full or damaged. A write that fails, as on a
-    /// full disk, leaves the log as it was: what did reach the segment is cut off again.
-    fn write(&mut self, payload: &[u8]) -> io::Result<()> {
-        if self.torn || (self.size > 0 && self.size + payload.len() as u64 + 8 > self.segment_bytes) {
+    /// Writes framed records, starting a new segment first when this one is full or damaged. A write that fails, as on
+    /// a full disk, leaves the log as it was: what did reach the segment is cut off again.
+    fn write(&mut self, records: &[u8]) -> io::Result<()> {
+        if self.torn || (self.size > 0 && self.size + records.len() as u64 > self.segment_bytes) {
             self.roll()?;
         }
-        let mut record = Vec::with_capacity(payload.len() + 8);
-        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        record.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
-        record.extend_from_slice(payload);
-        if let Err(error) = self.file.write_all(&record) {
+        if let Err(error) = self.file.write_all(records) {
             self.torn = self.file.cut(self.size).is_err();
             return Err(error);
         }
-        self.size += record.len() as u64;
+        self.size += records.len() as u64;
         self.dirty = true;
         Ok(())
     }
@@ -228,7 +252,8 @@ impl Wal {
         let old = segments(&self.dir)?;
         self.roll()?;
         // Records of a few megabytes at most, however large the runs are, so none comes near the record limit.
-        let full = (self.segment_bytes / 8).clamp(1, 4 << 20) as usize;
+        let full = (self.segment_bytes / 8).clamp(1, RECORD_FULL as u64) as usize;
+        let mut record = Vec::new();
         let mut payload = vec![b'['];
         for span in spans {
             if payload.len() > 1 {
@@ -238,13 +263,17 @@ impl Wal {
             serde_json::to_writer(&mut payload, &Span { cost: None, ..span.clone() }).map_err(io::Error::other)?;
             if payload.len() >= full {
                 payload.push(b']');
-                self.write(&payload)?;
+                record.clear();
+                frame(&payload, &mut record);
+                self.write(&record)?;
                 payload.truncate(1);
             }
         }
         if payload.len() > 1 {
             payload.push(b']');
-            self.write(&payload)?;
+            record.clear();
+            frame(&payload, &mut record);
+            self.write(&record)?;
         }
         self.dirty = true;
         self.sync()?;
@@ -325,6 +354,24 @@ mod tests {
         let (all, replay) = reopen(&dir);
         assert_eq!(all.iter().map(|s| s.span_id.as_str()).collect::<Vec<_>>(), ["1", "3"]);
         assert_eq!(replay.torn_bytes, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_batch_larger_than_a_record_may_be_is_read_back_whole_with_what_followed_it() {
+        let dir = scratch("large");
+        // A request of a few megabytes: many small spans under one long service name, which the log repeats on each.
+        let service = "s".repeat(16 * 1024);
+        let batch: Vec<Span> = (0..4_500).map(|i| Span { service: service.clone(), ..span("a", &i.to_string()) }).collect();
+        {
+            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            wal.append(&batch).unwrap();
+            assert!(wal.usage().1 > RECORD_LIMIT as u64);
+            wal.append(&[span("b", "after")]).unwrap();
+        }
+        let (all, replay) = reopen(&dir);
+        assert_eq!((all.len(), replay.torn_bytes, replay.damaged_segments), (4_501, 0, 0));
+        assert_eq!(all.last().unwrap().span_id, "after");
         fs::remove_dir_all(dir).unwrap();
     }
 
