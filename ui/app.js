@@ -768,6 +768,8 @@ async function render(quiet) {
     if (!quiet) view.classList.remove("fade"), void view.offsetWidth, view.classList.add("fade");
     if (focused) { const input = view.querySelector('input[type="search"]'); input?.focus(); input?.setSelectionRange(focused[0], focused[0]); }
     scrollTo(0, quiet ? top : scrollY);
+    // The tab and the history entry are named after the page, so several Vigil tabs can be told apart.
+    document.title = `${document.getElementById("title").textContent} · Vigil`;
   } catch (error) {
     if (ticket === drawing) view.replaceChildren(empty("Could not load this page", error.message));
   }
