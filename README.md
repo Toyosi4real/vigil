@@ -163,9 +163,11 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 cargo test
 ```
 
-91 tests cover the command line, the log (ordering, torn records, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+107 tests cover the command line, the log (ordering, torn records, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser, every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, and a prune that leaves the log holding only what remains; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 against its published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
+
+Five of them run the built binary itself: `serve` on a port the system picks, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, with or without anyone reading its output; each mistake on the command line named with a non-zero exit; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
 
 ## Limits
 
