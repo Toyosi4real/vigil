@@ -507,11 +507,10 @@ impl Engine {
     /// Marks an issue resolved, or open again. Returns false when there is no such issue.
     pub fn resolve(&self, fingerprint: &str, resolved: bool) -> bool {
         let mut inner = self.inner.write().unwrap();
-        if !inner.issues.contains_key(fingerprint) {
-            return false;
-        }
+        let Some(last_seen_ns) = inner.issues.get(fingerprint).map(|issue| issue.last_seen_ns) else { return false };
         if resolved {
-            inner.resolved.insert(fingerprint.to_string(), now_ns());
+            // An exporter whose clock runs ahead dates its runs after this moment. They are what was just resolved too.
+            inner.resolved.insert(fingerprint.to_string(), now_ns().max(last_seen_ns));
         } else {
             inner.resolved.remove(fingerprint);
         }
@@ -981,6 +980,20 @@ pub mod tests {
         assert_eq!((inner.issues[&fingerprint].count, inner.issues[&fingerprint].resolved), (3, false));
         drop(inner);
         assert!(!engine.resolve("no-such-issue", true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_issue_from_an_exporter_whose_clock_runs_ahead_can_be_resolved() {
+        let dir = scratch("ahead");
+        let engine = Engine::open(config(&dir)).unwrap();
+        let ahead = now_ns() + 120_000_000_000;
+        engine.ingest(failing_tool("t1", ahead)).unwrap();
+        let fingerprint = engine.inner.read().unwrap().issues.keys().next().unwrap().clone();
+        assert!(engine.resolve(&fingerprint, true));
+        assert!(engine.inner.read().unwrap().issues[&fingerprint].resolved);
+        engine.ingest(failing_tool("t2", ahead + 1)).unwrap();
+        assert!(!engine.inner.read().unwrap().issues[&fingerprint].resolved, "a later run with it still reopens it");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
