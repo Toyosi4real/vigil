@@ -177,12 +177,16 @@ fn matches_service(summary: &Summary, params: &HashMap<String, String>) -> bool 
     params.get("service").filter(|s| !s.is_empty()).map(|s| &summary.service == s).unwrap_or(true)
 }
 
-/// The search box: `needle`, already lower-cased, anywhere in the run's name, id, agent or error, whatever their case.
-fn matches_text(summary: &Summary, needle: &str) -> bool {
+/// The search box: `needle`, already lower-cased, anywhere in the run's name, id, agent, error, models or the titles
+/// of what was found on it (which name the tool or model at fault), whatever their case.
+fn matches_text(trace: &Trace, needle: &str) -> bool {
+    let summary = &trace.summary;
     summary.name.to_lowercase().contains(needle)
         || summary.trace_id.contains(needle)
         || summary.service.to_lowercase().contains(needle)
         || summary.error_message.as_deref().map(|m| m.to_lowercase().contains(needle)).unwrap_or(false)
+        || summary.models.iter().any(|model| model.to_lowercase().contains(needle))
+        || trace.findings.iter().any(|finding| finding.title.to_lowercase().contains(needle))
 }
 
 async fn overview(State(app): Shared, Query(params): Params) -> Json<Value> {
@@ -290,7 +294,7 @@ async fn traces(State(app): Shared, Query(params): Params) -> Json<Value> {
             && s.duration_ms >= min_ms
             && match status { "error" => s.error, "flagged" => s.severity >= 2, "ok" => !s.error && s.severity < 2, _ => true }
             && issue.map(|print| trace.findings.iter().any(|f| &f.fingerprint == print)).unwrap_or(true)
-            && needle.as_ref().map(|q| matches_text(s, q)).unwrap_or(true);
+            && needle.as_ref().map(|q| matches_text(trace, q)).unwrap_or(true);
         if !keep {
             continue;
         }
@@ -510,19 +514,22 @@ mod tests {
     }
 
     #[test]
-    fn search_finds_a_run_by_name_agent_or_error_whatever_the_case() {
+    fn search_finds_a_run_by_name_agent_error_model_or_finding_whatever_the_case() {
         use crate::engine::tests::{config, scratch, span};
         use crate::model::{Kind, Span};
         let dir = scratch("search");
         let engine = Engine::open(config(&dir)).unwrap();
         let root = Span { name: "Refund Flow".into(), service: "Billing-Agent".into(), error: Some("Upstream Timed Out".into()), ..span("t1", "root", None, Kind::Agent, 1_000) };
-        engine.ingest(vec![root]).unwrap();
+        let call = Span { model: Some("Claude-Haiku-5-5".into()), ..span("t1", "call", Some("root"), Kind::Llm, 2_000) };
+        let tool = Span { tool: Some("Charge_Card".into()), error: Some("declined".into()), ..span("t1", "tool", Some("root"), Kind::Tool, 3_000) };
+        engine.ingest(vec![root, call, tool]).unwrap();
         let inner = engine.inner.read().unwrap();
-        let summary = &inner.traces["t1"].summary;
-        for needle in ["refund", "billing-agent", "timed out", "t1"] {
-            assert!(matches_text(summary, needle), "{needle:?} should match");
+        let trace = &inner.traces["t1"];
+        // The last two: a model the run called, and the tool named in what was found on it.
+        for needle in ["refund", "billing-agent", "timed out", "t1", "haiku", "charge_card failed"] {
+            assert!(matches_text(trace, needle), "{needle:?} should match");
         }
-        assert!(!matches_text(summary, "checkout"));
+        assert!(!matches_text(trace, "checkout"));
         drop(inner);
         let _ = std::fs::remove_dir_all(&dir);
     }

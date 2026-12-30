@@ -132,7 +132,7 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 |---|---|
 | `POST /v1/traces` | OTLP/HTTP JSON ingest |
 | `GET /api/overview?range=24h&service=` | Headline figures, time series, per-model and per-agent totals |
-| `GET /api/traces?range=&service=&status=&model=&q=&min_ms=&issue=&before=&limit=` | Runs, newest first. `status` is `error`, `flagged` or `ok`; `before` is a start time in Unix milliseconds, for paging back; `limit` is at most 500 |
+| `GET /api/traces?range=&service=&status=&model=&q=&min_ms=&issue=&before=&limit=` | Runs, newest first. `q` is looked for in the run's name, id, agent, error, models and finding titles, whatever the case; `status` is `error`, `flagged` or `ok`; `before` is a start time in Unix milliseconds, for paging back; `limit` is at most 500 |
 | `GET /api/traces/{id}` | One run with its spans and findings |
 | `GET /api/compare/{id}?with=` | The run lined up against the most comparable healthy run of the same agent, or against the run named in `with`. `status` is `ok` (with `rows`, `divergence`, both runs' steps, and how the baseline was chosen), `no_baseline` or `not_enough`, the last two with a `message` saying why |
 | `GET /api/issues?status=open&service=` | Grouped findings. `status` is `open`, `resolved` or `all` |
