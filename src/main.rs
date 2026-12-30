@@ -172,7 +172,9 @@ fn serve(mut args: Args) -> Result<(), String> {
             let simulated = engine.clone();
             tokio::spawn(async move { simulate(simulated).await });
         }
-        println!("vigil: dashboard at http://{host}:{port}   ingest at http://{host}:{port}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
+        // The address as bound, not as asked for: with --port 0 the system picks the port, and this line is how anyone learns it.
+        let bound = listener.local_addr().map_err(|e| e.to_string())?;
+        println!("vigil: dashboard at http://{bound}   ingest at http://{bound}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
         let (stopping, stop) = tokio::sync::watch::channel(false);
         if admin.is_some() {
             println!("vigil: the Admin page and /api/admin require the key in {}", admin::KEY_VARIABLE);
