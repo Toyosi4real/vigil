@@ -17,12 +17,32 @@ pub const SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// A single record larger than this is treated as corruption, not as data.
 const RECORD_LIMIT: u32 = 64 * 1024 * 1024;
 
+/// The segment being written, behind the three operations the log needs of it, so that a test can stand in a disk
+/// that fails partway.
+trait Segment: Write + Send {
+    fn sync(&mut self) -> io::Result<()>;
+    /// Cuts the segment back to its first `length` bytes.
+    fn cut(&mut self, length: u64) -> io::Result<()>;
+}
+
+impl Segment for File {
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+    fn cut(&mut self, length: u64) -> io::Result<()> {
+        self.set_len(length)
+    }
+}
+
 pub struct Wal {
     dir: PathBuf,
-    file: File,
+    file: Box<dyn Segment>,
     number: u64,
     size: u64,
     dirty: bool,
+    /// The segment ends in part of a record that could not be cut off. Nothing more may be written to it: reading it
+    /// back stops at the damage, and whatever came after would be lost.
+    torn: bool,
     segment_bytes: u64,
 }
 
@@ -117,7 +137,7 @@ impl Wal {
         }
         let number = numbers.last().copied().unwrap_or(1);
         let file = OpenOptions::new().create(true).append(true).open(dir.join(name(number)))?;
-        Ok((Self { dir: dir.to_path_buf(), file, number, size: tail, dirty: false, segment_bytes }, replay))
+        Ok((Self { dir: dir.to_path_buf(), file: Box::new(file), number, size: tail, dirty: false, torn: false, segment_bytes }, replay))
     }
 
     /// Appends one batch. The bytes are handed to the operating system before this returns; `sync` makes them durable.
@@ -128,16 +148,20 @@ impl Wal {
         self.write(&serde_json::to_vec(spans).map_err(io::Error::other)?)
     }
 
-    /// Writes one record, starting a new segment first when this one is full.
+    /// Writes one record, starting a new segment first when this one is full or damaged. A write that fails, as on a
+    /// full disk, leaves the log as it was: what did reach the segment is cut off again.
     fn write(&mut self, payload: &[u8]) -> io::Result<()> {
-        if self.size > 0 && self.size + payload.len() as u64 + 8 > self.segment_bytes {
+        if self.torn || (self.size > 0 && self.size + payload.len() as u64 + 8 > self.segment_bytes) {
             self.roll()?;
         }
         let mut record = Vec::with_capacity(payload.len() + 8);
         record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         record.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
         record.extend_from_slice(payload);
-        self.file.write_all(&record)?;
+        if let Err(error) = self.file.write_all(&record) {
+            self.torn = self.file.cut(self.size).is_err();
+            return Err(error);
+        }
         self.size += record.len() as u64;
         self.dirty = true;
         Ok(())
@@ -146,16 +170,18 @@ impl Wal {
     /// Closes the segment being written and starts the next one.
     fn roll(&mut self) -> io::Result<()> {
         self.sync()?;
+        // The number moves on only once the file is there: it is what keeps a prune off the segment being written.
+        self.file = Box::new(OpenOptions::new().create(true).append(true).open(self.dir.join(name(self.number + 1)))?);
         self.number += 1;
-        self.file = OpenOptions::new().create(true).append(true).open(self.dir.join(name(self.number)))?;
         self.size = 0;
+        self.torn = false;
         Ok(())
     }
 
     /// Forces what has been appended onto the disk. Cheap to call when nothing is waiting.
     pub fn sync(&mut self) -> io::Result<()> {
         if self.dirty {
-            self.file.sync_data()?;
+            self.file.sync()?;
             self.dirty = false;
         }
         Ok(())
@@ -300,6 +326,57 @@ mod tests {
         assert_eq!(all.iter().map(|s| s.span_id.as_str()).collect::<Vec<_>>(), ["1", "3"]);
         assert_eq!(replay.torn_bytes, 0);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A disk with room for so many more bytes, which may also refuse to shorten a file.
+    struct Full {
+        file: File,
+        room: usize,
+        cuts: bool,
+    }
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::Error::other("no space left on device"));
+            }
+            let written = self.file.write(&bytes[..bytes.len().min(self.room)])?;
+            self.room -= written;
+            Ok(written)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+    impl Segment for Full {
+        fn sync(&mut self) -> io::Result<()> {
+            self.file.sync_data()
+        }
+        fn cut(&mut self, length: u64) -> io::Result<()> {
+            if self.cuts { self.file.set_len(length) } else { Err(io::Error::other("input/output error")) }
+        }
+    }
+
+    #[test]
+    fn batches_acknowledged_after_a_write_that_failed_partway_are_not_lost() {
+        for cuts in [true, false] {
+            let dir = scratch(if cuts { "full-cut" } else { "full-uncut" });
+            {
+                let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+                wal.append(&[span("a", "1")]).unwrap();
+                let file = OpenOptions::new().append(true).open(dir.join(name(1))).unwrap();
+                wal.file = Box::new(Full { file, room: 100, cuts });
+                assert!(wal.append(&[span("a", "2")]).is_err(), "the disk filled up inside this record");
+                // Room again: from here on every batch is acknowledged, so every one must be there after a restart.
+                wal.file = Box::new(OpenOptions::new().append(true).open(dir.join(name(1))).unwrap());
+                wal.append(&[span("a", "3")]).unwrap();
+                wal.append(&[span("a", "4")]).unwrap();
+            }
+            let (all, replay) = reopen(&dir);
+            assert_eq!(all.iter().map(|s| s.span_id.as_str()).collect::<Vec<_>>(), ["1", "3", "4"], "cuts: {cuts}");
+            // Where the damage could not be cut off, the log went on in a new segment and left it behind.
+            assert_eq!((replay.segments, replay.damaged_segments, replay.torn_bytes), if cuts { (1, 0, 0) } else { (2, 1, 0) });
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
