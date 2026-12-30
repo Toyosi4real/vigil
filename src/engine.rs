@@ -253,8 +253,9 @@ fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
         spans: spans.len(),
         llm_calls: calls.len(),
         tool_calls: spans.iter().filter(|s| s.kind == Kind::Tool).count(),
-        input_tokens: spans.iter().map(|s| s.input_tokens).sum(),
-        output_tokens: spans.iter().map(|s| s.output_tokens).sum(),
+        // Only model calls count: an agent span often carries the total of the calls beneath it, which would double it.
+        input_tokens: calls.iter().map(|c| c.input_tokens).sum(),
+        output_tokens: calls.iter().map(|c| c.output_tokens).sum(),
         cost,
         unpriced,
         error: root.error.is_some(),
@@ -836,6 +837,20 @@ pub mod tests {
         assert!((summary.cost - 6.0).abs() < 1e-9, "cost was {}", summary.cost);
         assert_eq!(inner.order.len(), 1, "the trace is indexed once, under its final start time");
         assert_eq!(inner.order.iter().next().unwrap().0, 1_000);
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tokens_an_agent_span_repeats_as_a_total_are_not_counted_twice() {
+        let dir = scratch("totals");
+        let engine = Engine::open(config(&dir)).unwrap();
+        // The agent span reports the usage of the two calls beneath it, as several frameworks do.
+        let root = Span { input_tokens: 2_000_000, output_tokens: 200_000, ..span("t1", "root", None, Kind::Agent, 1_000) };
+        engine.ingest(vec![root, chat("t1", "c1", 2_000), chat("t1", "c2", 3_000)]).unwrap();
+        let inner = engine.inner.read().unwrap();
+        let summary = &inner.traces["t1"].summary;
+        assert_eq!((summary.input_tokens, summary.output_tokens), (2_000_000, 200_000));
         drop(inner);
         std::fs::remove_dir_all(dir).unwrap();
     }
