@@ -73,6 +73,21 @@ fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
 }
 
 #[test]
+fn help_and_the_version_are_given_however_they_are_asked_for() {
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for args in [&[][..], &["help"], &["--help"], &["-h"], &["help", "serve"], &["serve", "--help"]] {
+        assert!(run(args).contains("SERVE OPTIONS"), "{args:?}");
+    }
+    for args in [&["version"][..], &["--version"], &["-V"]] {
+        assert_eq!(run(args), format!("vigil {}\n", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
 fn send_delivers_runs_and_says_what_to_do_when_it_cannot() {
     let dir = scratch("send");
     let (server, _out, base) = serve(&dir, &["--key", "s3cret-for-ingest"]);

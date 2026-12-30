@@ -25,6 +25,8 @@ Vigil: observability for AI agents
 USAGE
   vigil serve [options]      Run the collector and dashboard
   vigil send  [options]      Send simulated agent traces to a running Vigil over HTTP
+  vigil help                 Show this (also --help, -h)
+  vigil version              Show the version (also --version, -V)
 
 SERVE OPTIONS
   --port <n>           Port to listen on (default 4319)
@@ -116,19 +118,19 @@ impl Args {
 
 fn main() {
     let mut args = Args(std::env::args().skip(1).collect());
-    if args.0.is_empty() || args.flag("--help") || args.flag("-h") {
-        print!("{HELP}");
+    if args.0.is_empty() || args.0[0] == "help" || args.flag("--help") || args.flag("-h") {
+        say!("{}", HELP.trim_end());
         return;
     }
-    if args.flag("--version") {
-        println!("vigil {}", env!("CARGO_PKG_VERSION"));
+    if args.0[0] == "version" || args.flag("--version") || args.flag("-V") {
+        say!("vigil {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let command = args.0.remove(0);
     let result = match command.as_str() {
         "serve" => serve(args),
         "send" => send(args),
-        other => Err(format!("unknown command \"{other}\". Run vigil --help.")),
+        other => Err(format!("unknown command \"{other}\". The commands are serve and send; run vigil help for their options.")),
     };
     if let Err(message) = result {
         eprintln!("vigil: {message}");
