@@ -1,7 +1,8 @@
 //! Reads OpenTelemetry's OTLP/HTTP JSON trace export into spans.
 //!
 //! It understands the GenAI semantic conventions (`gen_ai.*`), which is what the common agent
-//! frameworks and SDK instrumentations emit, and keeps anything else as plain attributes.
+//! frameworks and SDK instrumentations emit, and the OpenInference names (`openinference.span.kind`, `llm.*`,
+//! `tool.name`) that other instrumentations use for the same things. Anything else is kept as plain attributes.
 
 use crate::model::{Kind, Span};
 use serde_json::Value;
@@ -100,14 +101,22 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let mut attrs = attributes(raw.get("attributes"));
                 let name = raw.get("name").and_then(Value::as_str).unwrap_or("span").to_string();
                 let operation = take(&mut attrs, &["gen_ai.operation.name"]);
-                let tool = take(&mut attrs, &["gen_ai.tool.name"]);
-                let model = take(&mut attrs, &["gen_ai.response.model"]).or_else(|| attrs.get("gen_ai.request.model").cloned());
+                // OpenInference says what a span is in one attribute of its own, in capitals.
+                let inference = take(&mut attrs, &["openinference.span.kind"]).map(|kind| kind.to_ascii_uppercase());
+                let tool = take(&mut attrs, &["gen_ai.tool.name", "tool.name"]);
+                let model = take(&mut attrs, &["gen_ai.response.model"]).or_else(|| attrs.get("gen_ai.request.model").cloned()).or_else(|| take(&mut attrs, &["llm.model_name"]));
                 attrs.remove("gen_ai.request.model");
-                let kind = match operation.as_deref() {
-                    Some("chat" | "text_completion" | "generate_content") => Kind::Llm,
-                    Some("execute_tool") => Kind::Tool,
-                    Some("invoke_agent" | "create_agent") => Kind::Agent,
-                    Some("embeddings") => Kind::Retrieval,
+                let kind = match (operation.as_deref(), inference.as_deref()) {
+                    (Some("chat" | "text_completion" | "generate_content"), _) => Kind::Llm,
+                    (Some("execute_tool"), _) => Kind::Tool,
+                    (Some("invoke_agent" | "create_agent"), _) => Kind::Agent,
+                    (Some("embeddings"), _) => Kind::Retrieval,
+                    (_, Some("LLM")) => Kind::Llm,
+                    (_, Some("TOOL")) => Kind::Tool,
+                    (_, Some("AGENT")) => Kind::Agent,
+                    (_, Some("RETRIEVER" | "EMBEDDING" | "RERANKER")) => Kind::Retrieval,
+                    // A chain or a guardrail that names a model is still not a model call.
+                    (_, Some(_)) => Kind::Other,
                     _ if tool.is_some() => Kind::Tool,
                     _ if model.is_some() => Kind::Llm,
                     _ => Kind::Other,
@@ -127,9 +136,12 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let end_ns = number(raw.get("endTimeUnixNano")).max(start_ns);
                 let parent_id = raw.get("parentSpanId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_lowercase);
                 let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.max(0.0) as u64).unwrap_or(0);
-                let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"]);
-                let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens"]);
-                let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens"]);
+                let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt"]);
+                let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"]);
+                let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens", "llm.token_count.prompt_details.cache_read"]);
+                // OpenInference has no attribute for a tool call's arguments: they are the tool span's input.
+                let tool_args = take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments"])
+                    .or_else(|| if kind == Kind::Tool && inference.is_some() { take(&mut attrs, &["input.value"]) } else { None });
                 spans.push(Span {
                     trace_id,
                     span_id,
@@ -145,7 +157,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     output_tokens,
                     cached_tokens,
                     tool,
-                    tool_args: take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments"]).map(clip),
+                    tool_args: tool_args.map(clip),
                     finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]),
                     input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value"]).map(clip),
                     output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value"]).map(clip),
@@ -232,6 +244,32 @@ mod tests {
         assert_eq!(failed(json!({ "code": 2 }), json!([raised("TimeoutError", "")])).as_deref(), Some("TimeoutError"));
         assert_eq!(failed(json!({ "code": 2 }), json!([{ "name": "retry" }])).as_deref(), Some("500"), "with no exception, error.type still serves");
         assert_eq!(failed(json!({ "code": 1 }), events), None, "an exception that was handled does not fail the span");
+    }
+
+    #[test]
+    fn openinference_spans_are_read_as_model_calls_tool_calls_and_retrievals() {
+        let span = |attributes: Value| parse(&request(json!({ "traceId": "aa", "spanId": "bb", "name": "step", "startTimeUnixNano": 10, "endTimeUnixNano": 20, "attributes": attributes }))).unwrap().0.remove(0);
+        let attr = |key: &str, value: Value| json!({ "key": key, "value": value });
+        let call = span(json!([
+            attr("openinference.span.kind", json!({ "stringValue": "LLM" })), attr("llm.model_name", json!({ "stringValue": "claude-sonnet-5-6" })),
+            attr("llm.token_count.prompt", json!({ "intValue": "1200" })), attr("llm.token_count.completion", json!({ "intValue": 85 })),
+            attr("llm.token_count.prompt_details.cache_read", json!({ "intValue": "1000" })), attr("input.value", json!({ "stringValue": "hello" })),
+        ]));
+        assert_eq!((call.kind, call.model.as_deref(), call.input_tokens, call.output_tokens, call.cached_tokens), (Kind::Llm, Some("claude-sonnet-5-6"), 1200, 85, 1000));
+        assert_eq!((call.input.as_deref(), call.tool_args), (Some("hello"), None));
+        assert!(call.attrs.is_empty(), "recognised attributes are not stored twice: {:?}", call.attrs);
+
+        let tool = span(json!([attr("openinference.span.kind", json!({ "stringValue": "TOOL" })), attr("tool.name", json!({ "stringValue": "lookup_order" })), attr("input.value", json!({ "stringValue": "{\"id\":7}" }))]));
+        assert_eq!((tool.kind, tool.tool.as_deref(), tool.tool_args.as_deref(), tool.input), (Kind::Tool, Some("lookup_order"), Some("{\"id\":7}"), None), "a tool span's input is its arguments");
+
+        for (named, kind) in [("RETRIEVER", Kind::Retrieval), ("EMBEDDING", Kind::Retrieval), ("AGENT", Kind::Agent), ("CHAIN", Kind::Other), ("GUARDRAIL", Kind::Other)] {
+            // A chain often repeats the model's name; that does not make it a model call.
+            let read = span(json!([attr("openinference.span.kind", json!({ "stringValue": named })), attr("llm.model_name", json!({ "stringValue": "claude-sonnet-5-6" }))]));
+            assert_eq!(read.kind, kind, "{named}");
+        }
+        // Where a span carries both conventions, the GenAI operation decides.
+        let both = span(json!([attr("openinference.span.kind", json!({ "stringValue": "CHAIN" })), attr("gen_ai.operation.name", json!({ "stringValue": "chat" }))]));
+        assert_eq!(both.kind, Kind::Llm);
     }
 
     #[test]

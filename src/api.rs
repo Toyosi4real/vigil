@@ -346,7 +346,7 @@ async fn compare_runs(State(app): Shared, Path(id): Path<String>, Query(params):
     let mut a = compare::steps(&subject.spans, &subject.findings);
     let chosen = if picked.is_some() { "picked" } else { "auto" };
     let unrecorded = |which: &str, trace: &Trace| format!(
-        "{which} has no model call, tool call or retrieval recorded ({} held, none marked as one), so there are no steps to line up. Vigil tells them apart by gen_ai.operation.name on each span.",
+        "{which} has no model call, tool call or retrieval recorded ({} held, none marked as one), so there are no steps to line up. Vigil tells them apart by gen_ai.operation.name, or openinference.span.kind, on each span.",
         plural(trace.spans.len(), "span is", "spans are"));
     if a.is_empty() {
         return Json(json!({ "status": "not_enough", "chosen": chosen, "message": unrecorded("This run", subject), "subject": side(subject, &a) })).into_response();

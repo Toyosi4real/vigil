@@ -18,7 +18,7 @@ Open http://127.0.0.1:4319. `--demo` fills the store with a day of simulated age
 
 ## Send it your own agent's traces
 
-Vigil accepts OpenTelemetry traces over HTTP as JSON and understands the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), so any SDK or framework that emits them works without a Vigil-specific library:
+Vigil accepts OpenTelemetry traces over HTTP as JSON and understands the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), so any SDK or framework that emits them works without a Vigil-specific library. Spans that follow the [OpenInference](https://github.com/Arize-ai/openinference) conventions instead (`openinference.span.kind`, `llm.model_name`, `llm.token_count.*`, `tool.name`) are read the same way:
 
 ```bash
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
