@@ -292,6 +292,16 @@ async function traceDetail(id) {
       rows.set(span.span_id, row);
       return row;
     }));
+  // Up and Down walk the timeline a step at a time, Home and End jump to its ends; the inspector follows.
+  fall.addEventListener("keydown", (event) => {
+    const list = [...rows.values()], at = list.indexOf(event.target);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: list.length - 1 }[event.key];
+    if (at < 0 || to == null || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    const next = list[Math.max(0, Math.min(list.length - 1, to))];
+    next.focus();
+    next.click();
+  });
   queueMicrotask(() => select(state.selected));
   return [
     h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), copyId(t.trace_id), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
