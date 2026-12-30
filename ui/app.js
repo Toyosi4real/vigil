@@ -67,6 +67,16 @@ function pressable(el) {
   return el;
 }
 
+// A run id, shortened, that copies the whole id when pressed: comparing two runs by id needs all of it.
+function copyId(id) {
+  const button = h("button", { class: "copyid num", type: "button", title: `${id}\nPress to copy the whole id`, "aria-label": `Copy run id ${id}` }, id.slice(0, 16));
+  button.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(id); button.textContent = "Copied"; setTimeout(() => { button.textContent = id.slice(0, 16); }, 1400); }
+    catch { button.textContent = id; getSelection().selectAllChildren(button); } // no clipboard here: show it all, selected
+  });
+  return button;
+}
+
 // ---------- charts ----------
 // One shared time axis and one value axis per chart. `bars` stack; `lines` overlay.
 function chart(series, { bars = [], lines = [], height = 190, value = fmt.count }) {
@@ -280,7 +290,7 @@ async function traceDetail(id) {
     }));
   queueMicrotask(() => select(state.selected));
   return [
-    h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), h("span", { class: "num" }, t.trace_id.slice(0, 16)), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
+    h("div", { class: "crumbs" }, h("a", { href: "#/traces" }, "Runs"), h("span", null, "›"), copyId(t.trace_id), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
       h("a", { class: "btn act", href: `#/compare/${t.trace_id}` }, t.error || t.severity >= 2 ? "Where did it go wrong?" : "Compare with a healthy run")),
     h("div", { class: "facts" },
       h("div", null, h("label", null, "Outcome"), h("span", { style: `color:var(${t.error ? "--bad" : t.severity >= 2 ? "--warn" : "--good"});font-family:var(--sans)` }, t.error ? "Failed" : t.severity >= 2 ? "Problem found" : "Healthy")),
