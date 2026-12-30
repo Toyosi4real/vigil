@@ -453,8 +453,20 @@ async function issues() {
   const badge = document.getElementById("issue-count");
   badge.hidden = !data.open; badge.textContent = data.open;
   const colour = (severity) => css(severity >= 3 ? "--bad" : severity === 2 ? "--warn" : "--ink-3");
-  const act = async (issue) => { await fetch("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) }); render(); };
-  return [h("div", { class: "card" },
+  // A change that did not go through is said so, in place: the list must not look as if it had.
+  const failed = h("div");
+  const act = async (issue, button) => {
+    button.disabled = true;
+    try {
+      const response = await fetch("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) });
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `${response.status} from the server`);
+      render();
+    } catch (error) {
+      button.disabled = false;
+      failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message === "Failed to fetch" ? "The server could not be reached" : error.message}. Nothing was changed.`));
+    }
+  };
+  return [failed, h("div", { class: "card" },
     h("div", { class: "tabs" }, [["open", "Open", data.open], ["resolved", "Resolved", data.resolved]].map(([key, label, count]) => h("button", { class: state.tab === key ? "on" : "", "aria-pressed": String(state.tab === key), onclick: () => { state.tab = key; render(); } }, label, h("span", null, count)))),
     data.issues.length ? data.issues.map((issue) => h("div", { class: "issue" },
       h("div", { style: "min-width:0" },
@@ -463,7 +475,7 @@ async function issues() {
         h("div", { class: "meta" }, h("span", { class: `tag s${issue.severity}` }, severityWord[issue.severity]), h("span", null, issue.service), h("span", { class: "num" }, `${fmt.count(issue.count)} ${issue.count === 1 ? "run" : "runs"}`), h("span", null, `first ${fmt.ago(issue.first_seen_ms)}`), h("span", null, `last ${fmt.ago(issue.last_seen_ms)}`),
           h("a", { href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}` }, "See the runs"), issue.samples[0] && h("a", { href: `#/traces/${issue.samples[0]}` }, "Open the latest"), issue.samples[0] && h("a", { href: `#/compare/${issue.samples[0]}` }, "Where did it go wrong?"))),
       trend(issue.trend, colour(issue.severity)),
-      h("button", { class: "btn", onclick: () => act(issue) }, issue.resolved ? "Reopen" : "Mark resolved")))
+      h("button", { class: "btn", type: "button", onclick: (event) => act(issue, event.currentTarget) }, issue.resolved ? "Reopen" : "Mark resolved")))
       : empty(state.tab === "open" ? "No open issues" : "Nothing resolved yet", state.tab === "open" ? "Vigil has not found a problem in the runs it holds." : "Issues you mark resolved are listed here, and reopen by themselves if they happen again."))];
 }
 
