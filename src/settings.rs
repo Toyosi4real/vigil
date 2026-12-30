@@ -56,6 +56,13 @@ pub fn key_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Where new critical issues are announced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alerts {
+    pub url: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -67,11 +74,14 @@ pub struct Settings {
     /// While this is empty, and no `--key` was given, ingest is open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ingest_keys: Vec<IngestKey>,
+    /// Absent while alerts are off, as they are until someone gives an address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<Alerts>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { format: FORMAT, retention: Retention::default(), detectors: None, ingest_keys: Vec::new() }
+        Self { format: FORMAT, retention: Retention::default(), detectors: None, ingest_keys: Vec::new(), alerts: None }
     }
 }
 
@@ -92,6 +102,9 @@ impl Settings {
             if crate::keys::digest(&key.hash).is_none() {
                 return Err(format!("ingest key \"{}\" has no usable hash", key.name));
             }
+        }
+        if let Some(alerts) = &self.alerts {
+            crate::alerts::address(&alerts.url).map_err(|e| format!("alerts: {e}"))?;
         }
         self.detectors.as_ref().map(Limits::validate).unwrap_or(Ok(()))
     }

@@ -100,6 +100,8 @@ pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/api/admin/detectors", put(set_detectors))
         .route("/api/admin/detectors/preview", post(preview_detectors))
         .route("/api/admin/prices", put(set_prices).delete(reset_prices))
+        .route("/api/admin/alerts", put(set_alerts).delete(alerts_off))
+        .route("/api/admin/alerts/test", post(test_alert))
         .route("/api/admin/keys", post(create_key))
         .route("/api/admin/keys/{id}", delete(revoke_key))
         .route_layer(middleware::from_fn_with_state(app, guard))
@@ -123,6 +125,7 @@ fn snapshot(app: &App) -> Value {
     };
     let keys = engine.ingest_keys();
     let saved = engine.saved();
+    let (alert_url, alerts_waiting, last_alert) = engine.alerts();
     let source = |saved: bool| if saved { "saved" } else { "command line" };
     let limits = engine.limits();
     let prices = engine.prices();
@@ -157,6 +160,7 @@ fn snapshot(app: &App) -> Value {
             "open": keys.is_empty() && app.key.is_none(), "flag_key": app.key.is_some(), "most": crate::settings::MOST_KEYS,
             "keys": keys.iter().map(|(key, used)| json!({ "id": key.id, "name": key.name, "hint": key.hint, "created_ms": key.created_ms, "last_used_ms": used })).collect::<Vec<_>>(),
         },
+        "alerts": { "url": alert_url, "waiting": alerts_waiting, "last": last_alert },
         "audit": engine.audit(50),
     })
 }
@@ -276,6 +280,39 @@ fn replace_prices(app: &App, prices: Prices) -> Response {
     match tokio::task::block_in_place(|| app.engine.set_prices(prices)) {
         Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app))).into_response(),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn set_alerts(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let wanted: crate::settings::Alerts = match read(&headers, &body) {
+        Ok(wanted) => wanted,
+        Err(refusal) => return refusal,
+    };
+    let url = wanted.url.trim();
+    if let Err(error) = crate::alerts::address(url) {
+        return problem(StatusCode::BAD_REQUEST, error);
+    }
+    replace_alerts(&app, Some(url))
+}
+
+async fn alerts_off(State(app): State<Arc<App>>) -> Response {
+    replace_alerts(&app, None)
+}
+
+fn replace_alerts(app: &App, url: Option<&str>) -> Response {
+    match tokio::task::block_in_place(|| app.engine.set_alerts(url)) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app))).into_response(),
+        Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+/// Sends a test message to the saved address, so a mistake in it shows now and not when something is wrong.
+async fn test_alert(State(app): State<Arc<App>>) -> Response {
+    let Some(url) = app.engine.alerts().0 else { return problem(StatusCode::CONFLICT, "alerts are off: save an address first") };
+    let sent = tokio::task::spawn_blocking(move || crate::alerts::post(&url, &crate::alerts::test_message())).await;
+    match sent.map_err(|e| e.to_string()).and_then(|sent| sent) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => problem(StatusCode::BAD_GATEWAY, error),
     }
 }
 
@@ -700,6 +737,41 @@ pub mod tests {
         assert_eq!(export(&base, "cc05", &[("x-vigil-key", &key)]).await, 200);
         assert_eq!(call("DELETE", format!("{base}/api/admin/keys/{id}"), &admin, None).await.0, 200);
         assert_eq!((export(&base, "cc06", &[("x-vigil-key", &key)]).await, export(&base, "cc07", &[("x-vigil-key", "from-the-flag")]).await), (401, 200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alerts_are_off_until_an_address_is_saved_and_a_test_says_whether_it_arrived() {
+        let (base, dir, _engine) = serve("alerts", None, None).await;
+        let (put, test) = (format!("{base}/api/admin/alerts"), format!("{base}/api/admin/alerts/test"));
+        let (_, state) = call("GET", format!("{base}/api/admin/state"), &[], None).await;
+        assert_eq!(state["alerts"], json!({ "url": null, "waiting": 0, "last": null }));
+        assert_eq!(call("POST", test.clone(), &[], None).await.0, 409);
+        for bad in [json!({ "url": "https://hooks.example/x" }), json!({ "url": "" }), json!({}), json!({ "url": "http://a", "to": "b" })] {
+            let (status, answer) = call("PUT", put.clone(), &[], Some(bad.clone())).await;
+            assert!(status == 400 && answer["error"].is_string(), "{bad}: {status} {answer}");
+        }
+        // An address that turns the message down (ingest, which wants traces), and one where nothing listens.
+        let (status, state) = call("PUT", put.clone(), &[], Some(json!({ "url": format!("{base}/v1/traces?token=s3cret") }))).await;
+        assert_eq!((status, state["alerts"]["url"].as_str()), (200, Some(format!("{base}/v1/traces?token=s3cret").as_str())));
+        assert!(state["audit"][0]["action"] == "alerts.update" && !state["audit"].to_string().contains("s3cret"));
+        let (status, answer) = call("POST", test.clone(), &[], None).await;
+        assert!(status == 502 && answer["error"].as_str().unwrap().contains("answered 400"), "{status} {answer}");
+        call("PUT", put.clone(), &[], Some(json!({ "url": "http://127.0.0.1:9/x" }))).await;
+        let (status, answer) = call("POST", test.clone(), &[], None).await;
+        assert!(status == 502 && answer["error"].as_str().unwrap().contains("could not reach 127.0.0.1:9"), "{status} {answer}");
+        // A receiver that takes it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (sender, heard) = std::sync::mpsc::channel::<Value>();
+        let receiver = Router::new().route("/", post(move |Json(body): Json<Value>| async move { let _ = sender.send(body); }));
+        tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+        call("PUT", put.clone(), &[], Some(json!({ "url": url }))).await;
+        assert_eq!(call("POST", test.clone(), &[], None).await.0, 200);
+        assert_eq!(heard.try_recv().unwrap()["event"], "test");
+        let (status, state) = call("DELETE", put, &[], None).await;
+        assert_eq!((status, &state["alerts"]["url"], state["audit"][0]["detail"].as_str()), (200, &Value::Null, Some("turned off")));
+        assert_eq!(call("POST", test, &[], None).await.0, 409);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -715,6 +715,34 @@ function adminDetectors(state, apply, flash) {
   return [h("div", { class: "settings" }, rows), h("div", { class: "actions" }, preview, save, defaults), out];
 }
 
+function adminAlerts(state, apply, flash) {
+  const a = state.alerts;
+  const out = h("div", { class: "result" }, flash && note("ok", flash));
+  const url = h("input", { type: "text", inputmode: "url", value: a.url || "", placeholder: "http://127.0.0.1:9000/alerts", spellcheck: "false", autocomplete: "off", "aria-label": "Address new critical issues are sent to" });
+  const save = h("button", { class: "btn primary", type: "button", onclick: () => during(save, out, async () => {
+    if (!url.value.trim()) throw new Error(a.url ? "Give an address, or press Turn off." : "Give the address to send to.");
+    apply(await adminCall("PUT", "alerts", { url: url.value.trim() }), "alerts", "Saved. New critical issues will be sent there from now on. Send a test to see that it arrives.");
+  }) }, a.url ? "Save" : "Turn on");
+  url.addEventListener("keydown", (event) => { if (event.key === "Enter") save.click(); });
+  const test = h("button", { class: "btn", type: "button", onclick: () => during(test, out, async () => {
+    await adminCall("POST", "alerts/test");
+    out.replaceChildren(note("ok", "The test message was accepted."));
+  }) }, "Send a test");
+  const off = twice("Turn off", "Press again to turn off", (button) => during(button, out, async () => apply(await adminCall("DELETE", "alerts"), "alerts", "Alerts are off. Nothing is sent any more.")));
+  return [
+    h("p", { class: "hint" }, "When a critical issue appears that was not open before, Vigil posts it as JSON to this address, once, after it has stood for ten seconds. It sends the issue's title, agent, error and run id to that address and nothing anywhere else. ", a.url ? "" : "Alerts are off until you give one."),
+    h("div", { class: "inline grow" }, url, save, a.url && test, a.url && off), out,
+    a.url && h("div", { id: "admin-alerts" }, alertStatus(state)),
+  ];
+}
+function alertStatus(state) {
+  const { last, waiting } = state.alerts;
+  const held = waiting ? ` ${several(waiting, "issue is", "issues are")} waiting to be sent.` : "";
+  if (!last) return [h("p", { class: "hint" }, "Nothing has been sent since the server started or the address was set.", held)];
+  if (last.error) return [note("err", h("b", null, `The last alert did not get through, ${fmt.ago(last.at_ms)}`), `${last.error}. It is tried again, less and less often, for as long as the issue is open.`)];
+  return [h("p", { class: "hint" }, `Last sent ${fmt.ago(last.at_ms)}: ${several(last.issues, "issue", "issues")}.`, held)];
+}
+
 function adminPrices(state, apply, flash) {
   const p = state.prices;
   const rows = p.table.map((row) => ({ ...row }));
@@ -777,7 +805,7 @@ function adminKeys(state, apply, flash) {
 }
 
 function adminAudit(state) {
-  const words = { "detectors.update": "Detectors changed", "retention.update": "Retention changed", "retention.prune": "Pruned", "prices.update": "Prices changed", "prices.reset": "Prices reset", "key.create": "Ingest key created", "key.revoke": "Ingest key revoked" };
+  const words = { "detectors.update": "Detectors changed", "retention.update": "Retention changed", "retention.prune": "Pruned", "prices.update": "Prices changed", "prices.reset": "Prices reset", "alerts.update": "Alerts changed", "key.create": "Ingest key created", "key.revoke": "Ingest key revoked" };
   if (!state.audit.length) return [h("div", { class: "empty" }, h("b", null, "No changes yet"), "Every change made on this page is listed here, and kept in audit.jsonl in the data folder.")];
   return [h("div", { class: "scroll" }, h("table", { class: "small audit" }, h("thead", null, h("tr", null, h("th", null, "When"), h("th", null, "Change"), h("th", null, "Detail"))),
     h("tbody", null, state.audit.map((entry) => h("tr", null, h("td", { class: "num", title: new Date(entry.at_ms).toISOString() }, fmt.clock(entry.at_ms, true)), h("td", { style: "font-weight:550" }, words[entry.action] || entry.action), h("td", { class: "wrap" }, entry.detail))))))];
@@ -805,6 +833,7 @@ async function admin() {
     section("status", "Status", "refreshed every few seconds", adminStatus),
     section("retention", "Retention", "how long and how much is kept", adminRetention),
     section("detectors", "Detectors", "what counts as a problem", adminDetectors),
+    section("alerts", "Alerts", "who hears of a new critical issue", adminAlerts),
     section("prices", "Model prices", "what a model call costs", adminPrices),
     section("keys", "Ingest keys", "who may send traces", adminKeys),
     section("audit", "Audit trail", "the latest 50 changes", adminAudit),
@@ -812,7 +841,7 @@ async function admin() {
   adminUi.timer = setInterval(async () => {
     if (!parts.status.body.isConnected) return clearInterval(adminUi.timer);
     if (document.hidden) return;
-    try { const now = await adminCall("GET", "state"); parts.status.draw(now); parts.audit.draw(now); document.getElementById("admin-disk")?.replaceChildren(...diskMeter(now)); } catch { /* the live indicator already says the server is away */ }
+    try { const now = await adminCall("GET", "state"); parts.status.draw(now); parts.audit.draw(now); document.getElementById("admin-disk")?.replaceChildren(...diskMeter(now)); document.getElementById("admin-alerts")?.replaceChildren(...alertStatus(now)); } catch { /* the live indicator already says the server is away */ }
   }, 5000);
   return [h("div", { class: "stack admin" }, nodes)];
 }

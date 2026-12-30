@@ -1,6 +1,7 @@
 //! Vigil: observability for AI agents, in one binary.
 
 mod admin;
+mod alerts;
 mod api;
 mod compare;
 mod demo;
@@ -199,6 +200,13 @@ fn serve(mut args: Args) -> Result<(), String> {
                 let engine = keeper.clone();
                 let _ = tokio::task::spawn_blocking(move || engine.maintain()).await;
             }
+        });
+        // Alerts go out on a thread of their own: an address that is slow to answer holds up nothing else, and one that
+        // never answers does not hold up a shutdown.
+        let messenger = engine.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            messenger.deliver_alerts(now_ns());
         });
         if demo {
             let simulated = engine.clone();

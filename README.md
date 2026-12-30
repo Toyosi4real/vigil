@@ -69,6 +69,7 @@ The Admin page in the sidebar changes how Vigil behaves while it runs. Every cha
 
 - **Retention.** How long runs are kept, how many, and how large the log may grow, with the current disk use beside them. A preview says what a change would remove before you save it. "Prune now" removes runs once, older than a given age or all but the newest so many, and rewrites the log so they are gone from disk as well; it shows what it would remove first.
 - **Detectors.** Switch each detector on or off and set its limit: how many repeats make a loop, what a run may cost, how slow a tool may be, how many model calls, how many input tokens. Before saving, a preview judges the runs of the last 24 hours again and shows, detector by detector, how many it flags now and how many it would. Saving applies the settings to every run held, not only to new ones.
+- **Alerts.** Off until you give an address. From then on a critical issue that was not open before is sent there once, as JSON; see [Alerts](#alerts).
 - **Model prices.** The table used for cost, row by row. Change a price, add one for a model that showed up in traffic without a price, or go back to the built-in table. Runs already held are priced again on the spot.
 - **Ingest keys.** Create and revoke the keys `/v1/traces` asks for. A key is shown once, when it is made; Vigil keeps only its SHA-256 hash and last four characters, and compares keys without stopping at the first difference. With no keys, ingest is open, and the page says so.
 - **Status.** Version, uptime, what ingest took in over the last minute and how many requests it refused, storage size, and the format versions of the settings file and the log.
@@ -81,7 +82,27 @@ export VIGIL_ADMIN_KEY="$(openssl rand -hex 24)"   # keep it: the Admin page ask
 vigil serve --host 0.0.0.0
 ```
 
-The settings live beside the log: `settings.json` (retention, detectors, key hashes), `prices.json` and `audit.jsonl`. Each is written to a temporary file and renamed into place, so a crash leaves the old file or the new one, never half of each. A settings file that does not pass the checks stops Vigil from starting, with a message naming the file, instead of running on guessed values. Limits saved here take precedence over `--max-traces` and `--max-disk-mb`.
+### Alerts
+
+Give an `http://` address on the Admin page and Vigil posts to it when a critical issue (a loop, a swallowed tool error, a runaway or expensive run) appears that was not open before, or comes back after it was resolved. "Send a test" checks the address. Several issues at once make one message:
+
+```json
+{
+  "event": "issues.opened",
+  "text": "Vigil found a new critical issue: lookup_order failed but the run reported success (support-agent)",
+  "total": 1,
+  "issues": [{
+    "fingerprint": "tool_swallowed|support-agent|lookup_order|upstream down", "kind": "tool_swallowed",
+    "title": "lookup_order failed but the run reported success", "detail": "...", "service": "support-agent",
+    "reopened": false, "runs": 1, "first_seen_ms": 1767000000000, "last_seen_ms": 1767000000000, "latest_run": "5b8e...",
+    "path": "/#/traces/issue=tool_swallowed%7Csupport-agent%7Clookup_order%7Cupstream%20down"
+  }]
+}
+```
+
+`text` is the field chat tools show, and `path` leads to the issue's runs when added to the dashboard's address. An issue is held back for ten seconds and looked at again, so a failure whose retry arrives in the next batch is not announced; while its run is unfinished it is held for up to two minutes. A message that is refused or finds nobody there is tried again, after 15 seconds at first and at most every 10 minutes, for as long as the issue is open. Redirects are not followed, and the audit trail names only the host, since a webhook's path is often its secret.
+
+The settings live beside the log: `settings.json` (retention, detectors, the alert address, key hashes), `prices.json` and `audit.jsonl`. Each is written to a temporary file and renamed into place, so a crash leaves the old file or the new one, never half of each. A settings file that does not pass the checks stops Vigil from starting, with a message naming the file, instead of running on guessed values. Limits saved here take precedence over `--max-traces` and `--max-disk-mb`.
 
 ## How it works
 
@@ -99,6 +120,7 @@ OTLP/HTTP JSON ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 - **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
 - **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
 - **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint. Findings are never stored, so new limits apply to old runs as well.
+- **Alerts** (`src/alerts.rs`). Ingest notes the critical issues a batch opens; a thread of its own looks at them again once they have stood for a moment and sends one message, so a slow address holds up neither ingest nor a shutdown.
 - **Settings** (`src/settings.rs`, `src/admin.rs`, `src/keys.rs`). The saved settings, the audit trail, the admin API and its access rule, and key hashing. SHA-256 is implemented in the binary and tested against the published vectors, so keys add no dependency.
 - **Dashboard** (`ui/`). Plain HTML, CSS and JavaScript compiled into the binary. Charts are drawn as SVG by hand. Text from traces is always inserted as text, never as HTML. Behind that, every response carries a Content-Security-Policy that lets the page load Vigil's own files and nothing else, and forbids showing it inside another site's frame.
 
@@ -152,6 +174,9 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 | `POST /api/admin/prune/preview` | The same body; answers with what would be removed |
 | `PUT /api/admin/detectors` | Every detector's switch and limit, as `GET /api/admin/state` gives them under `detectors.limits` |
 | `POST /api/admin/detectors/preview?hours=24` | The same body; runs flagged now and under those settings, per detector |
+| `PUT /api/admin/alerts` | `{"url": "http://127.0.0.1:9000/alerts"}`. Where new critical issues are sent |
+| `DELETE /api/admin/alerts` | Turns alerts off |
+| `POST /api/admin/alerts/test` | Sends a test message to the saved address; 502 with the reason when it does not arrive |
 | `PUT /api/admin/prices` | `{"prices": [{"prefix": "claude-sonnet-5", "input": 2, "output": 10, "cache_read": 0.2}]}`, the whole table, in dollars per million tokens |
 | `DELETE /api/admin/prices` | Back to the built-in table |
 | `POST /api/admin/keys` | `{"name": "production exporter"}`. The answer holds the new key, the only time it is given |
@@ -176,6 +201,7 @@ Five of them run the built binary itself: `serve` on a port the system picks, sa
 - Ingest is OTLP JSON only; protobuf and gRPC are not implemented.
 - Only the Admin page and its API are protected by a key. The rest of the dashboard has no sign-in and anyone who can reach it can read the runs, so bind it to localhost or put it behind a proxy that asks who is there.
 - There is one admin key and no user accounts, so the audit trail says what changed and when, not who changed it.
+- Alerts are sent over plain HTTP, since the binary carries no TLS. To reach an https webhook, point Vigil at something nearby that passes the message on. An alert still waiting when the server stops is not sent after the restart.
 - Pruning rewrites the whole log, and ingest waits while it does.
 - The built-in price table covers current Claude models; add others on the Admin page.
 

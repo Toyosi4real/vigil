@@ -4,7 +4,8 @@ use crate::detect::{detect, Finding, Limits, DETECTORS};
 use crate::model::{Call, Kind, Span, Summary};
 use crate::pricing::{Price, Prices};
 use crate::keys::{digest, generate, hex, same, sha256};
-use crate::settings::{changes, key_name, write_atomically, Audit, Entry, IngestKey, Retention, Settings, MOST_KEYS};
+use crate::alerts::{self, Delivery, Outbox};
+use crate::settings::{changes, key_name, write_atomically, Alerts, Audit, Entry, IngestKey, Retention, Settings, MOST_KEYS};
 use crate::wal::{Replay, Wal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -85,6 +86,8 @@ pub struct Tuning {
     pub max_age_ns: Option<u64>,
     /// The digest of every saved ingest key, with the key's id.
     ingest: Vec<(String, [u8; 32])>,
+    /// Where new critical issues are announced, if anywhere.
+    alerts: Option<String>,
 }
 
 impl Tuning {
@@ -96,6 +99,7 @@ impl Tuning {
             max_disk_bytes: settings.retention.max_disk_mb.map(|mb| mb.saturating_mul(1024 * 1024)).unwrap_or(config.max_disk_bytes),
             max_age_ns: settings.retention.max_age_hours.map(|hours| hours.saturating_mul(HOUR_NS)),
             ingest: settings.ingest_keys.iter().filter_map(|key| Some((key.id.clone(), digest(&key.hash)?))).collect(),
+            alerts: settings.alerts.as_ref().map(|alerts| alerts.url.clone()),
         }
     }
 }
@@ -205,6 +209,8 @@ pub struct Engine {
     refused: AtomicU64,
     /// When each saved ingest key last let a request in, in Unix milliseconds. Not kept across restarts.
     used: Mutex<HashMap<String, u64>>,
+    /// New critical issues that have not been announced yet.
+    outbox: Mutex<Outbox>,
     pub config: Config,
     pub events: broadcast::Sender<String>,
     pub replay: Replay,
@@ -420,7 +426,7 @@ impl Engine {
         let (events, _) = broadcast::channel(256);
         let engine = Self {
             inner: RwLock::new(inner), wal: Mutex::new(wal), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
-            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), used: Mutex::new(HashMap::new()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
+            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), used: Mutex::new(HashMap::new()), outbox: Mutex::new(Outbox::default()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
         };
         for batch in loaded {
             engine.apply(batch, false);
@@ -452,6 +458,8 @@ impl Engine {
         let mut added = 0;
         let mut changed = Vec::new();
         let mut touched: HashSet<String> = HashSet::new();
+        // Issues this batch brings up that were not open before it, and whether they had been resolved.
+        let mut raised: Vec<(String, bool)> = Vec::new();
         let mut inner = self.inner.write().unwrap();
         let tuning = self.tuning.read().unwrap();
         for (id, incoming) in by_trace {
@@ -481,6 +489,12 @@ impl Engine {
                     }
                 }
             }
+            if announce && tuning.alerts.is_some() {
+                raised.extend(findings.iter().filter(|f| f.severity >= 3).filter_map(|f| match inner.issues.get(&f.fingerprint) {
+                    Some(issue) => issue.resolved.then(|| (f.fingerprint.clone(), true)),
+                    None => Some((f.fingerprint.clone(), false)),
+                }));
+            }
             file(&mut inner.issues, &id, &summary, &findings);
             touched.extend(old_prints);
             touched.extend(findings.iter().map(|f| f.fingerprint.clone()));
@@ -493,6 +507,13 @@ impl Engine {
         let over = excess(&inner, tuning.max_traces, tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)));
         refresh_issues(&mut inner, touched.iter().map(String::as_str));
         forget(&mut inner, over);
+        raised.retain(|(print, _)| inner.issues.get(print).is_some_and(|issue| !issue.resolved));
+        if !raised.is_empty() {
+            let mut outbox = self.outbox.lock().unwrap();
+            for (print, reopened) in raised {
+                outbox.add(print, reopened, now_ns());
+            }
+        }
         drop(tuning);
         drop(inner);
         for line in changed.into_iter().take(50) {
@@ -563,6 +584,53 @@ impl Engine {
         if let Err(error) = wal.prune(max_disk_bytes, before) {
             eprintln!("vigil: could not prune the log: {error}");
         }
+    }
+
+    /// Run regularly: announces the critical issues that have come up and still stand, in one message. Does nothing
+    /// while alerts are off. A message that does not get through is tried again later, for as long as the issue is open.
+    pub fn deliver_alerts(&self, now_ns: u64) {
+        let Some(url) = self.tuning.read().unwrap().alerts.clone() else { return };
+        let due = {
+            let inner = self.inner.read().unwrap();
+            let due = self.outbox.lock().unwrap().due(&inner, now_ns);
+            due
+        };
+        if due.is_empty() {
+            return;
+        }
+        let (prints, issues): (Vec<String>, Vec<serde_json::Value>) = due.into_iter().unzip();
+        let result = alerts::post(&url, &alerts::message(&issues));
+        if let Err(error) = &result {
+            eprintln!("vigil: could not announce {} new critical issue(s): {error}", prints.len());
+        }
+        // The address may have been changed while the old one was being tried; how that went no longer matters.
+        if self.tuning.read().unwrap().alerts.as_ref() == Some(&url) {
+            self.outbox.lock().unwrap().settle(&prints, result, now_ns);
+        }
+    }
+
+    /// The address alerts go to, how many issues wait to be announced, and how the last message went.
+    pub fn alerts(&self) -> (Option<String>, usize, Option<Delivery>) {
+        let url = self.tuning.read().unwrap().alerts.clone();
+        let outbox = self.outbox.lock().unwrap();
+        (url, outbox.waiting(), outbox.last.clone())
+    }
+
+    /// Saves where new critical issues are announced, or with `None` turns alerts off.
+    pub fn set_alerts(&self, url: Option<&str>) -> Result<(), String> {
+        if let Some(url) = url {
+            alerts::address(url)?;
+        }
+        let mut settings = self.settings.lock().unwrap();
+        let next = Settings { alerts: url.map(|url| Alerts { url: url.to_string() }), ..settings.clone() };
+        next.save(&self.config.dir)?;
+        *settings = next;
+        self.tuning.write().unwrap().alerts = url.map(str::to_string);
+        self.outbox.lock().unwrap().clear();
+        drop(settings);
+        // The path of a webhook is often its secret, so the trail names only the host.
+        self.record("alerts.update", url.map(|url| format!("new critical issues are announced to {}", alerts::host(url))).unwrap_or_else(|| "turned off".into()));
+        Ok(())
     }
 
     pub fn disk(&self) -> (usize, u64) {
