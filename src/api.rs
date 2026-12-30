@@ -453,12 +453,11 @@ async fn issues(State(app): Shared, Query(params): Params) -> Json<Value> {
     let now = now_ns();
     let status = params.get("status").map(String::as_str).unwrap_or("open");
     let inner = app.engine.inner.read().unwrap();
-    let mut list: Vec<&Issue> = inner.issues.values()
-        .filter(|i| match status { "open" => !i.resolved, "resolved" => i.resolved, _ => true })
-        .filter(|i| matches_issue(i, &params))
-        .collect();
+    // Both counts are of the agent asked for, like the list: a tab saying 12 above a list of 3 helps no one.
+    let of_agent = || inner.issues.values().filter(|i| matches_issue(i, &params));
+    let mut list: Vec<&Issue> = of_agent().filter(|i| match status { "open" => !i.resolved, "resolved" => i.resolved, _ => true }).collect();
     list.sort_by(|a, b| b.severity.cmp(&a.severity).then(b.last_seen_ns.cmp(&a.last_seen_ns)));
-    let (open, resolved) = inner.issues.values().fold((0, 0), |(o, r), i| if i.resolved { (o, r + 1) } else { (o + 1, r) });
+    let (open, resolved) = of_agent().fold((0, 0), |(o, r), i| if i.resolved { (o, r + 1) } else { (o + 1, r) });
     Json(json!({ "issues": list.iter().map(|i| issue_json(i, now)).collect::<Vec<_>>(), "open": open, "resolved": resolved }))
 }
 
@@ -549,6 +548,25 @@ mod tests {
         }
         assert!(!matches_text(trace, "checkout"));
         drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn issues_are_listed_and_counted_for_the_agent_asked_for() {
+        use crate::admin::tests::{call, serve};
+        use crate::engine::tests::span;
+        use crate::model::{Kind, Span};
+        let (base, dir, engine) = serve("counts", None, None).await;
+        for (id, service, tool) in [("a", "support-agent", "lookup"), ("b", "support-agent", "refund"), ("c", "billing-agent", "invoice")] {
+            let failed = Span { service: service.into(), tool: Some(tool.into()), error: Some("down".into()), ..span(id, "tool", Some("root"), Kind::Tool, now_ns()) };
+            engine.ingest(vec![Span { service: service.into(), ..span(id, "root", None, Kind::Agent, now_ns() - 1_000) }, failed]).unwrap();
+        }
+        let refund = { let inner = engine.inner.read().unwrap(); inner.issues.values().find(|i| i.title.contains("refund")).unwrap().fingerprint.clone() };
+        assert_eq!(call("POST", format!("{base}/api/issues/resolve"), &[], Some(json!({ "fingerprint": refund }))).await.0, 200);
+        for (query, listed, open, resolved) in [("", 2, 2, 1), ("?service=support-agent", 1, 1, 1), ("?service=billing-agent", 1, 1, 0), ("?status=all&service=support-agent", 2, 1, 1)] {
+            let (_, answer) = call("GET", format!("{base}/api/issues{query}"), &[], None).await;
+            assert_eq!((answer["issues"].as_array().unwrap().len(), answer["open"].as_u64(), answer["resolved"].as_u64()), (listed, Some(open), Some(resolved)), "{query}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

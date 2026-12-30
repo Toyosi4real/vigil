@@ -481,8 +481,6 @@ async function comparison(arg) {
 
 async function issues() {
   const data = await api("issues", { status: state.tab, service: state.service });
-  const badge = document.getElementById("issue-count");
-  badge.hidden = !data.open; badge.textContent = data.open;
   const colour = (severity) => css(severity >= 3 ? "--bad" : severity === 2 ? "--warn" : "--ink-3");
   // A change that did not go through is said so, in place: the list must not look as if it had.
   const failed = h("div");
@@ -494,6 +492,7 @@ async function issues() {
       const response = await fetch("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) });
       if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `${response.status} from the server`);
       render();
+      refreshMeta(); // the sidebar counts the open issues of every agent
     } catch (error) {
       button.removeAttribute("aria-disabled");
       failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message === "Failed to fetch" ? "The server could not be reached" : error.message}. Nothing was changed.`));
