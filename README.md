@@ -25,7 +25,7 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ```
 
-Protobuf-encoded and compressed requests are refused with a 415 and a message saying which setting to change. Ingest is open until a key exists. Create keys on the Admin page, or start with `--key <secret>`, and from then on a request must carry one as `Authorization: Bearer <key>`; an `x-vigil-key: <key>` header is accepted as well, for exporters that cannot set `Authorization`.
+Protobuf-encoded and compressed requests are refused with a 415 and a message saying which setting to change. Ingest is open until a key exists. Create keys on the Admin page, or start with `--key <secret>` (or `VIGIL_INGEST_KEY` in the environment, which keeps the key out of the process list), and from then on a request must carry one as `Authorization: Bearer <key>`; an `x-vigil-key: <key>` header is accepted as well, for exporters that cannot set `Authorization`.
 
 ## What it finds
 
@@ -122,7 +122,7 @@ vigil serve [--port 4319] [--host 127.0.0.1] [--data ./vigil-data] [--demo]
 vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 ```
 
-`VIGIL_ADMIN_KEY` in the environment protects the Admin page and `/api/admin`; it is required to listen on a non-loopback address.
+`VIGIL_ADMIN_KEY` in the environment protects the Admin page and `/api/admin`; it is required to listen on a non-loopback address. `VIGIL_INGEST_KEY` is read by `serve` and `send` when `--key` is not given.
 
 `vigil send` posts simulated runs to a running Vigil over HTTP, which is a quick way to check an installation end to end.
 

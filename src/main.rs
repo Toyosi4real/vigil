@@ -31,16 +31,18 @@ SERVE OPTIONS
   --host <addr>        Address to bind (default 127.0.0.1)
   --data <dir>         Where the log is kept (default ./vigil-data)
   --demo               Fill with a day of simulated traffic and keep it flowing
-  --key <secret>       Require this key on ingest (Authorization: Bearer <secret>)
+  --key <secret>       Require this key on ingest (Authorization: Bearer <secret>).
+                       VIGIL_INGEST_KEY does the same and keeps it out of the process list
   --max-traces <n>     Traces kept in memory (default 200000)
   --max-disk-mb <n>    Size the log is pruned to (default 2048)
 
 SEND OPTIONS
   --url <url>          Where Vigil is (default http://127.0.0.1:4319)
   --count <n>          How many traces to send (default 50)
-  --key <secret>       Ingest key, if the server wants one
+  --key <secret>       Ingest key, if the server wants one (or VIGIL_INGEST_KEY)
 
 ENVIRONMENT
+  VIGIL_INGEST_KEY     The ingest key, for serve and send, when --key is not given.
   VIGIL_ADMIN_KEY      Key the Admin page and /api/admin must present (at least 16 characters).
                        Needed to listen on anything but a loopback address.
 
@@ -48,6 +50,9 @@ Point any OpenTelemetry exporter at it:
   OTEL_EXPORTER_OTLP_PROTOCOL=http/json
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ";
+
+/// The environment variable that holds the ingest key when `--key` is not given.
+const KEY_VARIABLE: &str = "VIGIL_INGEST_KEY";
 
 struct Args(Vec<String>);
 
@@ -80,6 +85,11 @@ impl Args {
             Some(key) if key.trim().is_empty() => Err(format!("{name} was given an empty value; give the key, or leave {name} out")),
             other => Ok(other),
         }
+    }
+    /// The ingest key: `--key`, or else the environment, where a secret does not show in the process list. A variable
+    /// set to nothing is the same as one not set.
+    fn ingest_key(&mut self, environment: Option<String>) -> Result<Option<String>, String> {
+        Ok(self.secret("--key")?.or(environment.filter(|key| !key.trim().is_empty())))
     }
     fn number<T: std::str::FromStr>(&mut self, name: &str, default: T) -> Result<T, String> {
         match self.value(name)? {
@@ -124,7 +134,7 @@ fn serve(mut args: Args) -> Result<(), String> {
     let demo = args.flag("--demo");
     let flagged = |name: &str| args.0.iter().any(|a| a == name);
     let (runs_given, disk_given) = (flagged("--max-traces"), flagged("--max-disk-mb"));
-    let key = args.secret("--key")?;
+    let key = args.ingest_key(std::env::var(KEY_VARIABLE).ok())?;
     let max_traces: usize = args.number("--max-traces", 200_000)?;
     let max_disk_mb: u64 = args.number("--max-disk-mb", 2_048)?;
     args.done()?;
@@ -246,7 +256,7 @@ async fn simulate(engine: Arc<Engine>) {
 fn send(mut args: Args) -> Result<(), String> {
     let url = args.value("--url")?.unwrap_or_else(|| "http://127.0.0.1:4319".into());
     let count: u64 = args.number("--count", 50)?;
-    let key = args.secret("--key")?;
+    let key = args.ingest_key(std::env::var(KEY_VARIABLE).ok())?;
     args.done()?;
     let endpoint = format!("{}/v1/traces", url.trim_end_matches('/'));
     let mut rng = demo::Rng::new(now_ns() | 1);
@@ -311,5 +321,14 @@ mod tests {
         assert!(args(&["--key", "  "]).secret("--key").is_err());
         assert_eq!(args(&["--key", "s3cret"]).secret("--key"), Ok(Some("s3cret".into())));
         assert_eq!(args(&["--demo"]).secret("--key"), Ok(None));
+    }
+
+    #[test]
+    fn the_ingest_key_comes_from_the_option_first_and_the_environment_otherwise() {
+        assert_eq!(args(&["--key", "typed"]).ingest_key(Some("from-env".into())), Ok(Some("typed".into())));
+        assert_eq!(args(&[]).ingest_key(Some("from-env".into())), Ok(Some("from-env".into())));
+        assert_eq!(args(&[]).ingest_key(Some("".into())), Ok(None), "a variable set to nothing is no key");
+        assert_eq!(args(&[]).ingest_key(None), Ok(None));
+        assert!(args(&["--key", ""]).ingest_key(Some("from-env".into())).is_err(), "an empty --key is still a mistake");
     }
 }

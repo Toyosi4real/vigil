@@ -14,7 +14,7 @@ fn scratch(label: &str) -> std::path::PathBuf {
 fn serve(dir: &std::path::Path, more: &[&str]) -> (std::process::Child, BufReader<std::process::ChildStdout>, String) {
     let mut server = Command::new(env!("CARGO_BIN_EXE_vigil"))
         .args(["serve", "--port", "0", "--data"]).arg(dir).args(more)
-        .env_remove("VIGIL_ADMIN_KEY").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut out = BufReader::new(server.stdout.take().unwrap());
     let mut line = String::new();
     out.read_line(&mut line).unwrap();
@@ -37,7 +37,7 @@ fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
     assert_eq!((meta["version"].as_str(), meta["traces"].as_u64()), (Some(env!("CARGO_PKG_VERSION")), Some(0)));
 
     // A second server on the same folder is turned away, and says which folder.
-    let second = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir).env_remove("VIGIL_ADMIN_KEY").output().unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").output().unwrap();
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another Vigil"), "{second:?}");
 
@@ -52,7 +52,7 @@ fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
 #[test]
 fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(args).env_remove("VIGIL_ADMIN_KEY").output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(args).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     for (args, said) in [
@@ -77,7 +77,7 @@ fn send_delivers_runs_and_says_what_to_do_when_it_cannot() {
     let dir = scratch("send");
     let (server, _out, base) = serve(&dir, &["--key", "s3cret-for-ingest"]);
     let send = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["send", "--count", "3"]).args(args).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["send", "--count", "3"]).args(args).env_remove("VIGIL_INGEST_KEY").output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
     };
     let (ok, said) = send(&["--url", &base]);
@@ -88,11 +88,34 @@ fn send_delivers_runs_and_says_what_to_do_when_it_cannot() {
     assert!(ok && said.contains("sent 3 simulated trace(s)"), "{said}");
     let meta: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/api/meta")).call().unwrap().into_string().unwrap()).unwrap();
     assert_eq!(meta["traces"], 3);
+    // The key can come from the environment instead, where it does not show in the process list.
+    let from_env = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["send", "--count", "2", "--url", &base]).env("VIGIL_INGEST_KEY", "s3cret-for-ingest").output().unwrap();
+    assert!(from_env.status.success(), "{from_env:?}");
     // Something that is not Vigil at that address, and nothing at all.
     let (ok, said) = send(&["--url", &format!("{base}/api/meta")]);
     assert!(!ok && said.contains("answered 404") && said.contains("--url"), "{said}");
     stop(server);
     let (ok, said) = send(&["--url", &base]);
     assert!(!ok && said.contains("could not reach") && said.contains("vigil serve"), "{said}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_ingest_key_in_the_environment_is_required_like_one_given_with_the_option() {
+    let dir = scratch("envkey");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir)
+        .env_remove("VIGIL_ADMIN_KEY").env("VIGIL_INGEST_KEY", "kept-out-of-ps").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // Kept open to the end: the server still has its parting line to write.
+    let mut out = BufReader::new(server.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let base = line.split_whitespace().find(|word| word.starts_with("http://")).unwrap().to_string();
+    let post = |key: Option<&str>| {
+        let mut request = ureq::post(&format!("{base}/v1/traces")).set("content-type", "application/json");
+        if let Some(key) = key { request = request.set("x-vigil-key", key); }
+        match request.send_string(r#"{"resourceSpans":[]}"#) { Ok(response) => response.status(), Err(ureq::Error::Status(code, _)) => code, Err(other) => panic!("{other}") }
+    };
+    assert_eq!((post(None), post(Some("a-guess")), post(Some("kept-out-of-ps"))), (401, 401, 200));
+    stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }
