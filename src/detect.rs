@@ -31,6 +31,8 @@ pub struct Limits {
     pub model_errors_enabled: bool,
     pub truncated_enabled: bool,
     pub empty_enabled: bool,
+    /// Answers the model declined to give, or that a content filter withheld.
+    pub refused_enabled: bool,
     pub slow_tool_enabled: bool,
     pub slow_tool_ms: u64,
     pub cost_enabled: bool,
@@ -47,7 +49,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            loop_enabled: true, loop_repeats: 3, tool_errors_enabled: true, model_errors_enabled: true, truncated_enabled: true, empty_enabled: true,
+            loop_enabled: true, loop_repeats: 3, tool_errors_enabled: true, model_errors_enabled: true, truncated_enabled: true, empty_enabled: true, refused_enabled: true,
             slow_tool_enabled: true, slow_tool_ms: 20_000, cost_enabled: true, cost_usd: 1.0, runaway_enabled: true, model_calls: 25,
             context_enabled: true, context_tokens: 150_000,
         }
@@ -70,6 +72,7 @@ pub const DETECTORS: &[Detector] = &[
     Detector { id: "model_errors", name: "Model failures", about: "The model provider returned an error, whether or not a retry succeeded.", kinds: &["model_retry", "model_error"], limit: None },
     Detector { id: "truncated", name: "Truncated answer", about: "The model stopped because it hit its output limit.", kinds: &["truncated"], limit: None },
     Detector { id: "empty", name: "Empty answer", about: "The model returned nothing and asked for no tool.", kinds: &["empty"], limit: None },
+    Detector { id: "refused", name: "Refused answer", about: "The model declined to answer, or a content filter withheld what it wrote.", kinds: &["refused"], limit: None },
     Detector { id: "slow_tool", name: "Slow tool", about: "One tool call took at least this long.", kinds: &["slow_tool"], limit: Some(("slow_tool_ms", "ms", 1.0, 86_400_000.0)) },
     Detector { id: "cost", name: "Expensive run", about: "One run cost more than this.", kinds: &["cost"], limit: Some(("cost_usd", "US dollars", 0.0001, 1_000_000.0)) },
     Detector { id: "runaway", name: "Runaway run", about: "One run made at least this many model calls.", kinds: &["runaway"], limit: Some(("model_calls", "model calls", 2.0, 100_000.0)) },
@@ -232,6 +235,17 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
                 fingerprint: format!("empty|{service}|{}", span.name),
             });
         }
+        if limits.refused_enabled && stop(span.finish.as_deref()) == Stop::Refused {
+            let reason = span.finish.as_deref().unwrap_or("");
+            found.push(Finding {
+                kind: "refused",
+                severity: 2,
+                title: "Model refused to answer".into(),
+                detail: format!("The call succeeded, but the model declined or a content filter withheld its answer (stop reason: {}). A run that carries on from here does so without one.", reason.chars().take(60).collect::<String>()),
+                span_id: Some(span.span_id.clone()),
+                fingerprint: format!("refused|{service}|{}", span.name),
+            });
+        }
         if limits.context_enabled && !pressed && span.input_tokens >= limits.context_tokens {
             pressed = true;
             found.push(Finding {
@@ -379,6 +393,9 @@ mod tests {
         for reason in ["length", "max_tokens", "MAX_TOKENS", "max_output_tokens", "model_context_window_exceeded", "[\"length\"]"] {
             assert_eq!(kinds(&detect(&[chat("c", 0, 500, 4096, reason)], false, 0.0, &limits)), ["truncated"], "{reason}");
         }
+        for (reason, tokens) in [("refusal", 12), ("content_filter", 0), ("SAFETY", 0), ("PROHIBITED_CONTENT", 0)] {
+            assert_eq!(kinds(&detect(&[chat("c", 0, 500, tokens, reason)], false, 0.0, &limits)), ["refused"], "{reason}: refused, and not empty as well");
+        }
         for reason in ["tool_use", "tool_calls", "TOOL_CALLS", "function_call"] {
             assert!(detect(&[chat("c", 0, 500, 0, reason)], false, 0.0, &limits).is_empty(), "{reason} asks for a tool");
         }
@@ -445,11 +462,11 @@ mod tests {
         slow.end_ns = slow.start_ns + 25_000_000_000;
         let mut refused = chat("m", 7, 100, 0, "");
         refused.error = Some("529 overloaded".into());
-        let spans = [repeat("a", 0), repeat("b", 1), repeat("c", 2), failing, slow, refused, chat("blank", 8, 100, 0, "stop"), chat("cut", 9, 160_000, 4_096, "length")];
+        let spans = [repeat("a", 0), repeat("b", 1), repeat("c", 2), failing, slow, refused, chat("blank", 8, 100, 0, "stop"), chat("cut", 9, 160_000, 4_096, "length"), chat("declined", 10, 100, 4, "refusal")];
         let all = detect(&spans, false, 2.0, &Limits { model_calls: 3, ..Limits::default() });
         let mut every: Vec<&str> = kinds(&all);
         every.sort_unstable();
-        assert_eq!(every, ["context", "cost", "empty", "loop", "model_retry", "runaway", "slow_tool", "tool_swallowed", "truncated"]);
+        assert_eq!(every, ["context", "cost", "empty", "loop", "model_retry", "refused", "runaway", "slow_tool", "tool_swallowed", "truncated"]);
         for detector in DETECTORS {
             let mut limits = Limits { model_calls: 3, ..Limits::default() };
             match detector.id {
@@ -458,6 +475,7 @@ mod tests {
                 "model_errors" => limits.model_errors_enabled = false,
                 "truncated" => limits.truncated_enabled = false,
                 "empty" => limits.empty_enabled = false,
+                "refused" => limits.refused_enabled = false,
                 "slow_tool" => limits.slow_tool_enabled = false,
                 "cost" => limits.cost_enabled = false,
                 "runaway" => limits.runaway_enabled = false,

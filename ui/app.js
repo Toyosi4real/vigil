@@ -355,8 +355,8 @@ function pretty(text) { try { return JSON.stringify(JSON.parse(text), null, 2); 
 const apart = (ms) => { const sec = Math.round(ms / 1000); return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.round(sec / 60)}m` : sec < 172800 ? `${Math.floor(sec / 3600)}h ${Math.round((sec % 3600) / 60)}m` : `${Math.round(sec / 86400)}d`; };
 const several = (n, one, many) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 const outcomeWord = (t) => (t.error ? "Failed" : t.severity >= 2 ? "Problem found" : "Healthy");
-const stepBadge = { failed: ["s3", "failed"], truncated: ["s2", "cut off"], empty: ["s2", "empty"], repeat: ["s2", "repeat"] };
-const turnWord = (finish) => (!finish ? "" : /length|max_(output_)?tokens|context_window/i.test(finish) ? "hit the output limit" : /tool|function/i.test(finish) ? "asked for a tool" : /stop|end_turn/i.test(finish) ? "answered" : finish);
+const stepBadge = { failed: ["s3", "failed"], truncated: ["s2", "cut off"], empty: ["s2", "empty"], refused: ["s2", "refused"], repeat: ["s2", "repeat"] };
+const turnWord = (finish) => (!finish ? "" : /length|max_(output_)?tokens|context_window/i.test(finish) ? "hit the output limit" : /refusal|content.filter|safety|prohibited_content|blocklist|guardrail/i.test(finish) ? "refused" : /tool|function/i.test(finish) ? "asked for a tool" : /stop|end_turn/i.test(finish) ? "answered" : finish);
 
 function comparePicker(id, data) {
   const paste = h("input", { type: "search", placeholder: "Paste a run id", "aria-label": "Id of the run to compare with", spellcheck: "false" });

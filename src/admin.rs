@@ -504,7 +504,7 @@ pub mod tests {
         assert!(state["status"]["disk_bytes"].as_u64().unwrap() > 0);
         assert_eq!(state["retention"]["limits"], json!({ "max_age_hours": null, "max_runs": 1000, "max_disk_mb": 1024 }));
         assert_eq!(state["retention"]["source"]["max_runs"], "command line");
-        assert_eq!((state["detectors"]["limits"]["loop_repeats"].as_u64(), state["detectors"]["saved"].as_bool(), state["detectors"]["list"].as_array().unwrap().len()), (Some(3), Some(false), 9));
+        assert_eq!((state["detectors"]["limits"]["loop_repeats"].as_u64(), state["detectors"]["saved"].as_bool(), state["detectors"]["list"].as_array().unwrap().len()), (Some(3), Some(false), 10));
         assert_eq!((state["prices"]["custom"].as_bool(), state["prices"]["table"].as_array().unwrap().len()), (Some(false), 10));
         assert_eq!(state["prices"]["unpriced"], json!([{ "model": "local-llama-3", "calls": 4, "tokens_in": 400_000, "tokens_out": 200_000 }]));
         assert_eq!(state["audit"], json!([]));

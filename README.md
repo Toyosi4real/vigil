@@ -37,6 +37,7 @@ Protobuf-encoded and compressed requests are refused with a 415 and a message sa
 | Model retry / model error | The model provider returned an error (overloaded, rate limited) |
 | Truncated answer | The model stopped because it hit its output limit |
 | Empty answer | The model returned nothing |
+| Refused answer | The model declined to answer, or a content filter withheld what it wrote, and the call still counted as a success |
 | Context pressure | A single call's input passed the context threshold |
 | Runaway run | More model calls in one run than the limit |
 | Expensive run | One run cost more than the limit |
@@ -56,7 +57,7 @@ A finding says what happened. The comparison shows where. Open it from any run o
 
 - **Choosing the healthy run.** Vigil looks at up to 200 healthy runs of the same agent doing the same job, nearest in time first, and takes the one that begins with the most steps in common, then the one that lines up best overall, then the nearest. The view says which run it chose and why, and offers the runners-up.
 - **Lining the runs up.** Each run is reduced to its model calls, tool calls and retrievals in order, and the two lists are aligned the way a diff aligns two texts (Needleman–Wunsch). A step that only one run has leaves a gap beside it and does not push everything after it out of line.
-- **The first divergence.** Two steps that line up still differ if one failed, was cut off, returned nothing, repeated the call before it with identical arguments, was flagged by a detector, used another model, or asked for a tool where the other gave its answer. The first such row, or the first step only one run has, is the divergence, stated in a sentence: "The call to web_search was repeated here with the same arguments as the call before it. The healthy run did not repeat it."
+- **The first divergence.** Two steps that line up still differ if one failed, was cut off, was refused, returned nothing, repeated the call before it with identical arguments, was flagged by a detector, used another model, or asked for a tool where the other gave its answer. The first such row, or the first step only one run has, is the divergence, stated in a sentence: "The call to web_search was repeated here with the same arguments as the call before it. The healthy run did not repeat it."
 - **From there on.** What each run did after that point (model calls, tool calls, failures, tokens, time), and the difference in cost, duration, tokens and calls between the two runs as a whole. Click any row for both steps' arguments, error, tokens and cost.
 - **Any two runs.** Paste a run id to compare with a run of your choice, healthy or not, and swap sides.
 

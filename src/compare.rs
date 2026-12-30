@@ -29,7 +29,7 @@ pub struct Step {
     pub args: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// `ok`, `failed`, `truncated`, `empty` or `repeat` (the same tool with the same arguments as the call before).
+    /// `ok`, `failed`, `truncated`, `refused`, `empty` or `repeat` (the same tool with the same arguments as the call before).
     pub outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish: Option<String>,
@@ -86,6 +86,8 @@ pub fn steps(spans: &[Span], findings: &[Finding]) -> Vec<Step> {
             "failed"
         } else if span.kind == Kind::Llm && stop(span.finish.as_deref()) == Stop::CutOff {
             "truncated"
+        } else if span.kind == Kind::Llm && stop(span.finish.as_deref()) == Stop::Refused {
+            "refused"
         } else if span.answered_nothing() {
             "empty"
         } else if repeat {
@@ -244,6 +246,7 @@ fn outcome_words(step: &Step) -> String {
     match step.outcome {
         "failed" => format!("failed{}", step.error.as_deref().map(|e| format!(" ({})", clip(e, 120))).unwrap_or_default()),
         "truncated" => "was cut off at the output token limit".into(),
+        "refused" => "was refused by the model or a content filter".into(),
         "empty" => "returned nothing".into(),
         "repeat" => "repeated the call before it with identical arguments".into(),
         _ => "succeeded".into(),

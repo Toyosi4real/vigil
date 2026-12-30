@@ -71,6 +71,8 @@ pub enum Stop {
     Tool,
     /// It ran into the output limit or the end of the context window.
     CutOff,
+    /// It declined to answer, or a content filter withheld the answer.
+    Refused,
     Unknown,
 }
 
@@ -81,6 +83,8 @@ pub fn stop(reason: Option<&str>) -> Stop {
     let says = |words: &[&str]| words.iter().any(|word| reason.contains(word));
     if says(&["length", "max_tokens", "max_output_tokens", "context_window"]) {
         Stop::CutOff
+    } else if says(&["refusal", "content_filter", "content-filter", "safety", "prohibited_content", "blocklist", "guardrail"]) {
+        Stop::Refused
     } else if says(&["tool", "function"]) {
         Stop::Tool
     } else if says(&["stop", "end_turn"]) {
