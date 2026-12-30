@@ -66,6 +66,20 @@ fn take(attrs: &mut BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| attrs.remove(*key))
 }
 
+/// What the last exception recorded on a span said. SDKs record a raised exception as a span event named
+/// `exception`, and many set the status to error without repeating the message there.
+fn exception(events: Option<&Value>) -> Option<String> {
+    events.and_then(Value::as_array)?.iter().rev().filter(|event| event.get("name").and_then(Value::as_str) == Some("exception")).find_map(|event| {
+        let attrs = attributes(event.get("attributes"));
+        let kind = attrs.get("exception.type").filter(|t| !t.is_empty());
+        match (attrs.get("exception.message").filter(|m| !m.is_empty()), kind) {
+            (Some(message), Some(kind)) => Some(format!("{kind}: {message}")),
+            (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+            (None, None) => None,
+        }
+    })
+}
+
 /// Turns an `ExportTraceServiceRequest` into spans. Spans without a trace id, a span id or a start time are skipped
 /// and counted: a span dated to 1970 would sit outside every time range, held and never shown.
 pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
@@ -106,9 +120,10 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 };
                 let error = failed.then(|| {
                     status.and_then(|s| s.get("message")).and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_string)
+                        .or_else(|| exception(raw.get("events")))
                         .or_else(|| attrs.get("error.type").cloned())
                         .unwrap_or_else(|| "error".into())
-                });
+                }).map(clip);
                 let end_ns = number(raw.get("endTimeUnixNano")).max(start_ns);
                 let parent_id = raw.get("parentSpanId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_lowercase);
                 let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.max(0.0) as u64).unwrap_or(0);
@@ -200,6 +215,23 @@ mod tests {
         assert_eq!(span.tool_args.as_deref(), Some("{\"id\":7}"));
         assert_eq!(span.error.as_deref(), Some("upstream timed out"));
         assert_eq!(span.parent_id, None);
+    }
+
+    #[test]
+    fn a_failed_span_with_no_status_message_takes_it_from_the_exception_it_recorded() {
+        let failed = |status: Value, events: Value| {
+            let body = request(json!({ "traceId": "aa", "spanId": "bb", "startTimeUnixNano": 10, "endTimeUnixNano": 20, "status": status, "events": events,
+                "attributes": [{ "key": "error.type", "value": { "stringValue": "500" } }] }));
+            parse(&body).unwrap().0[0].error.clone()
+        };
+        let raised = |kind: &str, message: &str| json!({ "name": "exception", "attributes": [
+            { "key": "exception.type", "value": { "stringValue": kind } }, { "key": "exception.message", "value": { "stringValue": message } }] });
+        let events = json!([raised("ValueError", "first try"), { "name": "retry" }, raised("TimeoutError", "upstream took 30 s")]);
+        assert_eq!(failed(json!({ "code": 2 }), events.clone()).as_deref(), Some("TimeoutError: upstream took 30 s"), "the last exception is the one that ended the span");
+        assert_eq!(failed(json!({ "code": 2, "message": "gave up" }), events.clone()).as_deref(), Some("gave up"), "the status message comes first");
+        assert_eq!(failed(json!({ "code": 2 }), json!([raised("TimeoutError", "")])).as_deref(), Some("TimeoutError"));
+        assert_eq!(failed(json!({ "code": 2 }), json!([{ "name": "retry" }])).as_deref(), Some("500"), "with no exception, error.type still serves");
+        assert_eq!(failed(json!({ "code": 1 }), events), None, "an exception that was handled does not fail the span");
     }
 
     #[test]
