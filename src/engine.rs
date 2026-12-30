@@ -328,18 +328,40 @@ fn removal(inner: &Inner, count: usize) -> Removal {
     out
 }
 
-/// Drops the `count` oldest runs from memory. The caller refreshes the issues.
+/// Drops the `count` oldest runs from memory, and brings the issues they were filed under up to date.
 fn forget(inner: &mut Inner, count: usize) {
+    let mut touched = HashSet::new();
     for _ in 0..count {
         let Some(key) = inner.order.pop_first() else { break };
         if let Some(trace) = inner.traces.remove(&key.1) {
             inner.spans -= trace.spans.len();
-            for finding in &trace.findings {
+            for finding in trace.findings {
                 if let Some(issue) = inner.issues.get_mut(&finding.fingerprint) {
                     issue.traces.remove(&key);
+                    touched.insert(finding.fingerprint);
                 }
             }
         }
+    }
+    refresh_issues(inner, touched.iter().map(String::as_str));
+}
+
+/// Brings the named issues up to date with the runs filed under them: count, first and last seen, samples, and
+/// whether a resolution still holds. One with no runs left is removed. Only issues a change touched are named, so
+/// taking in a run costs the same however many issues there are.
+fn refresh_issues<'a>(inner: &mut Inner, prints: impl Iterator<Item = &'a str>) {
+    let Inner { issues, resolved, .. } = inner;
+    for print in prints {
+        let Some(issue) = issues.get_mut(print) else { continue };
+        if issue.traces.is_empty() {
+            issues.remove(print);
+            continue;
+        }
+        issue.count = issue.traces.len();
+        issue.first_seen_ns = issue.traces.iter().next().map(|t| t.0).unwrap_or(0);
+        issue.last_seen_ns = issue.traces.iter().next_back().map(|t| t.0).unwrap_or(0);
+        issue.samples = issue.traces.iter().rev().take(20).map(|t| t.1.clone()).collect();
+        issue.resolved = resolved.get(print).map(|at| issue.last_seen_ns <= *at).unwrap_or(false);
     }
 }
 
@@ -410,6 +432,7 @@ impl Engine {
         }
         let mut added = 0;
         let mut changed = Vec::new();
+        let mut touched: HashSet<String> = HashSet::new();
         let mut inner = self.inner.write().unwrap();
         let tuning = self.tuning.read().unwrap();
         for (id, incoming) in by_trace {
@@ -433,17 +456,21 @@ impl Engine {
             spans.sort_by_key(|s| (s.start_ns, s.end_ns));
             let (findings, summary) = evaluate(&mut spans, &tuning.prices, &tuning.limits);
 
-            if let Some(key) = old_key {
-                inner.order.remove(&key);
+            if let Some(key) = &old_key {
+                inner.order.remove(key);
             }
             inner.order.insert((summary.start_ns, id.clone()));
             // Issues: take this trace out of any it no longer has, and put it into those it has now.
-            for print in &old_prints {
-                if let Some(issue) = inner.issues.get_mut(print) {
-                    issue.traces.retain(|(_, trace)| trace != &id);
+            if let Some(key) = &old_key {
+                for print in &old_prints {
+                    if let Some(issue) = inner.issues.get_mut(print) {
+                        issue.traces.remove(key);
+                    }
                 }
             }
             file(&mut inner.issues, &id, &summary, &findings);
+            touched.extend(old_prints);
+            touched.extend(findings.iter().map(|f| f.fingerprint.clone()));
             if announce {
                 changed.push(serde_json::to_string(&summary).unwrap_or_default());
             }
@@ -451,26 +478,14 @@ impl Engine {
         }
         // Keep memory bounded: the oldest traces go first, and so does anything older than the age limit.
         let over = excess(&inner, tuning.max_traces, tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)));
+        refresh_issues(&mut inner, touched.iter().map(String::as_str));
         forget(&mut inner, over);
-        Self::refresh_issues(&mut inner);
         drop(tuning);
         drop(inner);
         for line in changed.into_iter().take(50) {
             let _ = self.events.send(line);
         }
         added
-    }
-
-    fn refresh_issues(inner: &mut Inner) {
-        let Inner { issues, resolved, .. } = inner;
-        issues.retain(|_, issue| !issue.traces.is_empty());
-        for issue in issues.values_mut() {
-            issue.count = issue.traces.len();
-            issue.first_seen_ns = issue.traces.iter().next().map(|t| t.0).unwrap_or(0);
-            issue.last_seen_ns = issue.traces.iter().next_back().map(|t| t.0).unwrap_or(0);
-            issue.samples = issue.traces.iter().rev().take(20).map(|t| t.1.clone()).collect();
-            issue.resolved = resolved.get(&issue.fingerprint).map(|at| issue.last_seen_ns <= *at).unwrap_or(false);
-        }
     }
 
     /// Prices and judges every run held again, after the price table or the detectors changed, and regroups the issues.
@@ -485,7 +500,8 @@ impl Engine {
             trace.findings = findings;
             trace.summary = summary;
         }
-        Self::refresh_issues(inner);
+        let all: Vec<String> = inner.issues.keys().cloned().collect();
+        refresh_issues(inner, all.iter().map(String::as_str));
     }
 
     /// Marks an issue resolved, or open again. Returns false when there is no such issue.
@@ -499,7 +515,7 @@ impl Engine {
         } else {
             inner.resolved.remove(fingerprint);
         }
-        Self::refresh_issues(&mut inner);
+        refresh_issues(&mut inner, std::iter::once(fingerprint));
         let text = serde_json::to_string(&inner.resolved).unwrap_or_default();
         drop(inner);
         // The change already holds in memory; if it cannot be saved it will not outlive a restart, and that should not pass unseen.
@@ -521,7 +537,6 @@ impl Engine {
             let mut inner = self.inner.write().unwrap();
             let over = excess(&inner, max_traces, cutoff_ns);
             forget(&mut inner, over);
-            Self::refresh_issues(&mut inner);
         }
         let mut wal = self.wal.lock().unwrap();
         if let Err(error) = wal.sync() {
@@ -791,7 +806,6 @@ impl Engine {
         // Counted again from the first run kept: the regular trim may have taken some of the oldest in the meantime.
         let count = first_kept.map(|key| inner.order.range(..key).count()).unwrap_or(inner.order.len());
         forget(&mut inner, count);
-        Self::refresh_issues(&mut inner);
         drop(inner);
         let after = wal.usage().1;
         drop(wal);
@@ -857,6 +871,26 @@ pub mod tests {
         assert!((summary.cost - 6.0).abs() < 1e-9, "cost was {}", summary.cost);
         assert_eq!(inner.order.len(), 1, "the trace is indexed once, under its final start time");
         assert_eq!(inner.order.iter().next().unwrap().0, 1_000);
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_whose_finding_changes_as_more_of_it_arrives_moves_from_one_issue_to_the_other() {
+        let dir = scratch("moves");
+        let engine = Engine::open(config(&dir)).unwrap();
+        engine.ingest(failing_tool("t1", 1_000)).unwrap();
+        engine.ingest(failing_tool("t2", 2_000)).unwrap();
+        let kinds = |engine: &Engine| { let inner = engine.inner.read().unwrap(); let mut all: Vec<(&str, usize)> = inner.issues.values().map(|i| (i.kind, i.count)).collect(); all.sort_unstable(); all };
+        assert_eq!(kinds(&engine), [("tool_swallowed", 2)]);
+        // The end of t1 arrives late and says the run failed after all: the tool error was not swallowed.
+        engine.ingest(vec![Span { error: Some("gave up".into()), ..span("t1", "root", None, Kind::Agent, 1_000) }]).unwrap();
+        assert_eq!(kinds(&engine), [("tool_error", 1), ("tool_swallowed", 1)]);
+        engine.ingest(vec![Span { error: Some("gave up".into()), ..span("t2", "root", None, Kind::Agent, 2_000) }]).unwrap();
+        assert_eq!(kinds(&engine), [("tool_error", 2)], "an issue with no runs left is gone");
+        let inner = engine.inner.read().unwrap();
+        let issue = inner.issues.values().next().unwrap();
+        assert_eq!((issue.first_seen_ns, issue.last_seen_ns, issue.samples.as_slice()), (1_000, 2_000, &["t2".to_string(), "t1".to_string()][..]));
         drop(inner);
         std::fs::remove_dir_all(dir).unwrap();
     }
