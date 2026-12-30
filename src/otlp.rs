@@ -66,7 +66,8 @@ fn take(attrs: &mut BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| attrs.remove(*key))
 }
 
-/// Turns an `ExportTraceServiceRequest` into spans. Spans without a trace or span id are skipped and counted.
+/// Turns an `ExportTraceServiceRequest` into spans. Spans without a trace id, a span id or a start time are skipped
+/// and counted: a span dated to 1970 would sit outside every time range, held and never shown.
 pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
     let resources = body.get("resourceSpans").and_then(Value::as_array).ok_or("expected an object with a \"resourceSpans\" array")?;
     let (mut spans, mut skipped) = (Vec::new(), 0);
@@ -77,7 +78,8 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
             for raw in scope.get("spans").and_then(Value::as_array).into_iter().flatten() {
                 let trace_id = raw.get("traceId").and_then(Value::as_str).unwrap_or("").to_lowercase();
                 let span_id = raw.get("spanId").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                if trace_id.is_empty() || span_id.is_empty() {
+                let start_ns = number(raw.get("startTimeUnixNano"));
+                if trace_id.is_empty() || span_id.is_empty() || start_ns == 0 {
                     skipped += 1;
                     continue;
                 }
@@ -107,7 +109,6 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                         .or_else(|| attrs.get("error.type").cloned())
                         .unwrap_or_else(|| "error".into())
                 });
-                let start_ns = number(raw.get("startTimeUnixNano"));
                 let end_ns = number(raw.get("endTimeUnixNano")).max(start_ns);
                 let parent_id = raw.get("parentSpanId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_lowercase);
                 let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.max(0.0) as u64).unwrap_or(0);
@@ -209,6 +210,14 @@ mod tests {
     }
 
     #[test]
+    fn a_span_without_a_start_time_is_skipped_and_counted() {
+        for start in [json!(null), json!("0"), json!(0), json!("soon")] {
+            let (spans, skipped) = parse(&request(json!({ "traceId": "a", "spanId": "b", "startTimeUnixNano": start, "endTimeUnixNano": "20" }))).unwrap();
+            assert_eq!((spans.len(), skipped), (0, 1), "{start}");
+        }
+    }
+
+    #[test]
     fn a_body_that_is_not_a_trace_export_is_refused() {
         assert!(parse(&json!({ "hello": 1 })).is_err());
     }
@@ -222,7 +231,7 @@ mod tests {
     #[test]
     fn very_long_text_is_clipped_on_a_character_boundary() {
         let long = "é".repeat(40_000);
-        let body = request(json!({ "traceId": "a", "spanId": "b", "attributes": [{ "key": "gen_ai.prompt", "value": { "stringValue": long } }] }));
+        let body = request(json!({ "traceId": "a", "spanId": "b", "startTimeUnixNano": "5", "attributes": [{ "key": "gen_ai.prompt", "value": { "stringValue": long } }] }));
         let input = parse(&body).unwrap().0[0].input.clone().unwrap();
         assert!(input.len() < 33_000 && input.ends_with("[truncated]"));
     }

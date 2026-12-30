@@ -109,7 +109,7 @@ async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response
     match tokio::task::block_in_place(move || engine.ingest(spans)) {
         // The OTLP success body; rejected spans are reported the way the protocol defines.
         Ok(_) if skipped == 0 => Json(json!({})).into_response(),
-        Ok(_) => Json(json!({ "partialSuccess": { "rejectedSpans": skipped, "errorMessage": "spans without a trace id or span id were skipped" } })).into_response(),
+        Ok(_) => Json(json!({ "partialSuccess": { "rejectedSpans": skipped, "errorMessage": "spans without a trace id, a span id or a start time were skipped" } })).into_response(),
         Err(error) => problem(StatusCode::INSUFFICIENT_STORAGE, format!("could not write to the log: {error}")),
     }
 }
@@ -673,10 +673,10 @@ mod tests {
         .unwrap();
         assert_eq!(statuses, (401, 415, 415, 400, 200));
 
-        // The other way to send the key, and a batch in which one span has no ids: accepted, with the skipped span reported.
+        // The other way to send the key, and a batch in which one span has no ids and one no start time: accepted, with the skipped spans reported.
         let url = format!("{base}/v1/traces");
         let (wrong_key, partial) = tokio::task::spawn_blocking(move || {
-            let batch = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"no ids"},{"traceId":"ab","spanId":"cd","name":"kept"}]}]}]}"#;
+            let batch = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"no ids"},{"traceId":"ab","spanId":"cd","name":"kept","startTimeUnixNano":"1700000000000000000"},{"traceId":"ab","spanId":"ce","name":"no start time"}]}]}]}"#;
             let wrong_key = match ureq::post(&url).set("x-vigil-key", "guess").send_string(batch) {
                 Err(ureq::Error::Status(code, _)) => code,
                 other => panic!("{other:?}"),
@@ -687,7 +687,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(wrong_key, 401);
-        assert_eq!(partial["partialSuccess"]["rejectedSpans"], 1);
+        assert_eq!(partial["partialSuccess"]["rejectedSpans"], 2);
+        assert!(partial["partialSuccess"]["errorMessage"].as_str().unwrap().contains("start time"));
         assert_eq!(get(format!("{base}/api/traces/ab")).await["summary"]["name"], "kept");
 
         let list = get(format!("{base}/api/traces?range=1h&status=flagged")).await;
