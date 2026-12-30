@@ -133,6 +133,11 @@ fn seconds(micros: u64) -> String {
     if s < 9.95 { format!("{s:.1} s") } else { format!("{s:.0} s") }
 }
 
+/// What a tool call is known by: the tool's name, or the span's own name where the exporter recorded no tool name.
+fn tool_name(span: &Span) -> &str {
+    span.tool.as_deref().unwrap_or(&span.name)
+}
+
 /// `spans` must be in start order. `failed` is whether the trace as a whole reported an error.
 pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<Finding> {
     let mut found = Vec::new();
@@ -145,12 +150,12 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     let mut i = 0;
     while i < tools.len() {
         let mut j = i + 1;
-        while j < tools.len() && tools[i].tool_args.is_some() && tools[j].tool == tools[i].tool && tools[j].tool_args == tools[i].tool_args {
+        while j < tools.len() && tools[i].tool_args.is_some() && tool_name(tools[j]) == tool_name(tools[i]) && tools[j].tool_args == tools[i].tool_args {
             j += 1;
         }
         let run = j - i;
         if limits.loop_enabled && run >= limits.loop_repeats {
-            let tool = tools[i].tool.as_deref().unwrap_or(&tools[i].name);
+            let tool = tool_name(tools[i]);
             found.push(Finding {
                 kind: "loop",
                 severity: 3,
@@ -166,8 +171,8 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     // Tool failures, and what became of them.
     for (index, span) in tools.iter().enumerate().filter(|_| limits.tool_errors_enabled) {
         let Some(message) = &span.error else { continue };
-        let tool = span.tool.as_deref().unwrap_or(&span.name);
-        let recovered = tools[index + 1..].iter().any(|later| later.tool == span.tool && later.error.is_none());
+        let tool = tool_name(span);
+        let recovered = tools[index + 1..].iter().any(|later| tool_name(later) == tool && later.error.is_none());
         let (kind, severity, title, detail) = if recovered {
             ("tool_retry", 1, format!("{tool} failed, then succeeded on a retry"), "A later call to the same tool worked. Worth watching if it becomes frequent.")
         } else if !failed {
@@ -255,7 +260,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     }
     for span in &tools {
         if limits.slow_tool_enabled && span.error.is_none() && span.duration_us() / 1_000 >= limits.slow_tool_ms {
-            let tool = span.tool.as_deref().unwrap_or(&span.name);
+            let tool = tool_name(span);
             found.push(Finding {
                 kind: "slow_tool",
                 severity: 2,
@@ -315,6 +320,19 @@ mod tests {
     fn repeated_calls_whose_arguments_were_not_recorded_are_not_called_a_loop() {
         let spans: Vec<Span> = (0..5).map(|i| Span { tool_args: None, ..tool(&format!("t{i}"), "search", "", i, None) }).collect();
         assert!(detect(&spans, false, 0.0, &Limits::default()).is_empty());
+    }
+
+    #[test]
+    fn tool_calls_recorded_without_a_tool_name_are_told_apart_by_their_span_names() {
+        // Some exporters mark a span as a tool call and put the tool's name only in the span's name.
+        let unnamed = |id: &str, name: &str, at: u64, error: Option<&str>| Span { tool: None, name: name.into(), ..tool(id, "", "{}", at, error) };
+        let different = [unnamed("a", "execute_tool list_files", 0, None), unnamed("b", "execute_tool read_config", 1, None), unnamed("c", "execute_tool run_tests", 2, None)];
+        assert!(detect(&different, false, 0.0, &Limits::default()).is_empty(), "three different tools with empty arguments are not a loop");
+        let same: Vec<Span> = (0..3).map(|i| unnamed(&format!("s{i}"), "execute_tool list_files", i, None)).collect();
+        assert_eq!(kinds(&detect(&same, false, 0.0, &Limits::default())), ["loop"]);
+        // Another tool succeeding afterwards is not a retry of the one that failed.
+        let unrelated = [unnamed("f", "execute_tool charge_card", 0, Some("declined")), unnamed("g", "execute_tool send_email", 1, None)];
+        assert_eq!(kinds(&detect(&unrelated, false, 0.0, &Limits::default())), ["tool_swallowed"]);
     }
 
     #[test]
