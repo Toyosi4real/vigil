@@ -318,7 +318,12 @@ async fn traces(State(app): Shared, Query(params): Params) -> Response {
         }
     }
     let next = last.filter(|_| matched > limit).map(|(start, id)| format!("{start}-{id}"));
-    Json(json!({ "traces": rows, "matched": matched, "more": matched > limit, "next": next })).into_response()
+    let mut answer = json!({ "traces": rows, "matched": matched, "more": matched > limit, "next": next });
+    if let Some(print) = issue {
+        // Which issue the list is of, or null when no run held has it any more.
+        answer["issue"] = inner.issues.get(print).map(|i| json!({ "title": i.title, "severity": i.severity, "service": i.service, "resolved": i.resolved, "count": i.count })).unwrap_or(Value::Null);
+    }
+    Json(answer).into_response()
 }
 
 async fn trace(State(app): Shared, Path(id): Path<String>) -> Response {
@@ -761,6 +766,13 @@ mod tests {
         assert!(overview["kpis"]["cost"].as_f64().unwrap() > 0.0);
         let issues = get(format!("{base}/api/issues?status=open")).await;
         assert!(issues["open"].as_u64().unwrap() >= 1);
+        // The runs of one issue come with the issue's name, and a list of all runs with none.
+        let looped = issues["issues"].as_array().unwrap().iter().find(|i| i["kind"] == "loop").unwrap();
+        let print = looped["fingerprint"].as_str().unwrap().replace('|', "%7C").replace(' ', "%20");
+        let of_issue = get(format!("{base}/api/traces?range=1h&issue={print}")).await;
+        assert_eq!((of_issue["matched"].as_u64(), &of_issue["issue"]["title"], of_issue["issue"]["count"].as_u64()), (Some(1), &looped["title"], Some(1)));
+        assert!(list.get("issue").is_none());
+        assert!(get(format!("{base}/api/traces?range=1h&issue=gone")).await["issue"].is_null());
 
         // Every answer, page or data, says what the browser may load beside it and that no other site may frame it.
         let (page, data) = tokio::task::spawn_blocking({

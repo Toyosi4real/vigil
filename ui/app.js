@@ -235,7 +235,9 @@ async function traces() {
   const f = state.filters;
   // On a first load the list of models may not be here yet, and the filter below would offer none.
   state.meta ??= await api("meta");
-  const query = { range: state.range, service: state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, issue: state.arg.startsWith("issue=") ? decodeURIComponent(state.arg.slice(6)) : "" };
+  const issue = state.arg.startsWith("issue=") ? decodeURIComponent(state.arg.slice(6)) : "";
+  // The runs of an issue are all of them: one last seen on Monday would otherwise list nothing under "last 24 hours", or under another agent.
+  const query = { range: issue ? "10000d" : state.range, service: issue ? "" : state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, issue };
   // The server gives at most 500 at a time; a longer list is read page by page, each starting where the last one ended.
   const data = await api("traces", { ...query, limit: Math.min(500, state.limit) });
   while (data.next && data.traces.length < state.limit) {
@@ -259,10 +261,14 @@ async function traces() {
       h("td", { class: "r num", title: `${t.llm_calls} model calls, ${t.tool_calls} tool calls` }, `${t.llm_calls} · ${t.tool_calls}`),
       h("td", { class: "r num" }, fmt.count(t.input_tokens + t.output_tokens)),
       h("td", { class: "r num" }, t.unpriced && !t.cost ? "no price" : fmt.usd(t.cost)),
-      h("td", null, t.findings ? h("span", { class: `tag s${t.severity}` }, `${t.findings} ${t.findings === 1 ? "finding" : "findings"}`) : ""))))) : empty("No runs match", "Try a wider time range or fewer filters.");
+      h("td", null, t.findings ? h("span", { class: `tag s${t.severity}` }, `${t.findings} ${t.findings === 1 ? "finding" : "findings"}`) : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")
+    : empty("No runs match", issue ? "Try fewer filters." : "Try a wider time range or fewer filters.");
+  if (issue) document.getElementById("title").textContent = data.issue ? data.issue.title : "Runs with this issue";
   state.fresh.clear();
   return [
-    state.arg.startsWith("issue=") && h("div", { class: "crumbs" }, h("a", { href: "#/issues" }, "Issues"), h("span", null, "›"), h("span", null, "Runs with this issue"), h("a", { href: "#/traces" }, "Clear")),
+    issue && h("div", { class: "crumbs" }, h("a", { href: "#/issues" }, "Issues"), h("span", null, "›"),
+      data.issue ? [h("span", null, h("i", { class: `dot s${data.issue.severity}` }), `${data.issue.resolved ? "Resolved" : severityWord[data.issue.severity]} · ${data.issue.service} · every run held with this issue`)] : h("span", null, "Runs with this issue"),
+      h("a", { href: "#/traces" }, "Show all runs")),
     h("div", { class: "card" },
       h("div", { class: "filters" }, search, h("div", { class: "seg", role: "group", "aria-label": "Outcome" }, statuses.map(([value, label]) => h("button", { class: f.status === value ? "on" : "", "aria-pressed": String(f.status === value), onclick: () => { f.status = value; rerun(); } }, label))), model, slow,
         h("span", { class: "count num" }, data.more ? `first ${whole(data.traces.length)}${data.matched <= 2000 ? ` of ${fmt.count(data.matched)}` : data.traces.length < 2000 ? " of 2,000+" : ""}` : `${fmt.count(data.matched)} ${data.matched === 1 ? "run" : "runs"}`)),
@@ -815,8 +821,8 @@ async function render(quiet) {
   const [title, page] = pages[state.page] || pages.overview;
   const detail = state.page === "traces" && state.arg && !state.arg.startsWith("issue=");
   const comparing = state.page === "compare" && state.arg;
-  if (!detail && !comparing) document.getElementById("title").textContent = title;
-  document.body.dataset.page = pages[state.page] ? state.page : "overview";
+  if (!detail && !comparing && !state.arg.startsWith("issue=")) document.getElementById("title").textContent = title;
+  document.body.dataset.page = state.arg.startsWith("issue=") ? "issue" : pages[state.page] ? state.page : "overview";
   for (const link of document.querySelectorAll("#nav a")) link.classList.toggle("on", link.dataset.page === (comparing ? "traces" : state.page));
   try {
     const nodes = detail ? await traceDetail(state.arg) : comparing ? await comparison(state.arg) : await page();

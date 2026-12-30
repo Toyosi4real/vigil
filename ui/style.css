@@ -232,7 +232,7 @@ pre.err { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, tr
 .notes { margin: 12px 2px 0; padding-left: 18px; color: var(--ink-3); font-size: 12.5px; display: grid; gap: 4px; }
 
 /* Admin */
-body[data-page="admin"] #service, body[data-page="admin"] #range { display: none; }
+body:is([data-page="admin"], [data-page="issue"]) :is(#service, #range) { display: none; }
 .admin { max-width: 1080px; }
 .admin-card > header { padding-bottom: 2px; }
 .admin-card .body { display: grid; gap: 14px; padding-top: 14px; }
