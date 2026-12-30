@@ -76,10 +76,16 @@ pub fn span_of(text: Option<&String>) -> u64 {
     amount * seconds * 1_000_000_000
 }
 
+/// The token of an `Authorization: Bearer <token>` header. The scheme's name is matched whatever its case, as HTTP
+/// defines it, since some exporters and proxies write `bearer`.
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim_start_matches(' '))
+}
+
 async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
     // A key is wanted once one exists: given with --key, or made on the Admin page. Until then ingest is open.
-    let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    let given = bearer.or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
+    let given = bearer(&headers).or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
     if !app.engine.admits(given, app.key.as_deref()) {
         return problem(StatusCode::UNAUTHORIZED, "missing or wrong ingest key");
     }

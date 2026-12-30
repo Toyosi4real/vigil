@@ -63,7 +63,7 @@ fn text<'a>(headers: &'a HeaderMap, name: impl header::AsHeaderName) -> Option<&
 /// Lets a request through to an admin route, or says why not.
 pub fn allowed(admin: Option<&[u8; 32]>, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     if let Some(expected) = admin {
-        let given = text(headers, header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer ")).or_else(|| text(headers, "x-vigil-admin-key"));
+        let given = crate::api::bearer(headers).or_else(|| text(headers, "x-vigil-admin-key"));
         return match given {
             Some(given) if same(&sha256(given.as_bytes()), expected) => Ok(()),
             Some(_) => Err((StatusCode::UNAUTHORIZED, "wrong admin key")),
@@ -400,6 +400,8 @@ pub mod tests {
         let key = sha256(b"a-long-enough-secret");
         assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("authorization", "Bearer a-long-enough-secret")])).is_ok());
         assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("x-vigil-admin-key", "a-long-enough-secret")])).is_ok());
+        assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("authorization", "bearer a-long-enough-secret")])).is_ok(), "the scheme is not case-sensitive");
+        assert_eq!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("authorization", "Basic a-long-enough-secret")])).unwrap_err().0, StatusCode::UNAUTHORIZED);
         for pairs in [&[("host", "127.0.0.1:4319")][..], &[("host", "127.0.0.1"), ("authorization", "Bearer a-long-enough-secre")], &[("host", "127.0.0.1"), ("authorization", "a-long-enough-secret")]] {
             assert_eq!(allowed(Some(&key), &with(pairs)).unwrap_err().0, StatusCode::UNAUTHORIZED);
         }
@@ -620,6 +622,8 @@ pub mod tests {
         assert_eq!(export(&base, "aa05", &[("authorization", &key)]).await, 401, "the key without the Bearer scheme");
         assert_eq!(export(&base, "aa06", &[("authorization", &format!("Bearer {key}"))]).await, 200);
         assert_eq!(export(&base, "aa07", &[("x-vigil-key", &key)]).await, 200);
+        assert_eq!(export(&base, "aa08", &[("authorization", &format!("bearer {key}"))]).await, 200, "the scheme in any case");
+        assert_eq!(export(&base, "aa09", &[("authorization", &format!("Basic {key}"))]).await, 401);
         let held = |base: String, id: &'static str| async move { call("GET", format!("{base}/api/traces/{id}"), &[], None).await.0 };
         assert_eq!((held(base.clone(), "aa02").await, held(base.clone(), "aa04").await, held(base.clone(), "aa06").await, held(base.clone(), "aa07").await), (404, 404, 200, 200));
 
@@ -628,7 +632,7 @@ pub mod tests {
         let listed = &now["ingest"]["keys"][0];
         assert_eq!((listed["name"].as_str(), listed["hint"].as_str(), listed["last_used_ms"].is_u64()), (Some("production exporter"), Some(&key[48..]), true));
         assert!(listed.get("hash").is_none() && listed.get("key").is_none());
-        assert_eq!(now["status"]["intake"]["refused_total"], 4);
+        assert_eq!(now["status"]["intake"]["refused_total"], 5);
         let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
         let trail = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
         assert!(!now.to_string().contains(&key) && !saved.contains(&key) && !trail.contains(&key));
