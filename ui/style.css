@@ -246,7 +246,7 @@ dl.plain dt { color: var(--ink-3); } dl.plain dd { margin: 0; color: var(--ink-2
 .btn.danger { border-color: color-mix(in srgb, var(--bad) 45%, transparent); background: color-mix(in srgb, var(--bad) 10%, var(--panel)); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
 .btn.primary:hover { color: var(--bg); filter: brightness(1.08); }
-.btn:disabled, .linkish:disabled { opacity: .55; cursor: progress; }
+.btn:disabled, .btn[aria-disabled="true"], .linkish:disabled { opacity: .55; cursor: progress; }
 input:disabled { opacity: .45; }
 .fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .field { display: grid; gap: 6px; align-content: start; min-width: 0; }

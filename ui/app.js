@@ -487,13 +487,15 @@ async function issues() {
   // A change that did not go through is said so, in place: the list must not look as if it had.
   const failed = h("div");
   const act = async (issue, button) => {
-    button.disabled = true;
+    // Marked busy and not disabled, which would take the keyboard's focus off it.
+    if (button.getAttribute("aria-disabled")) return;
+    button.setAttribute("aria-disabled", "true");
     try {
       const response = await fetch("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) });
       if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `${response.status} from the server`);
       render();
     } catch (error) {
-      button.disabled = false;
+      button.removeAttribute("aria-disabled");
       failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message === "Failed to fetch" ? "The server could not be reached" : error.message}. Nothing was changed.`));
     }
   };
@@ -506,7 +508,7 @@ async function issues() {
         h("div", { class: "meta" }, h("span", { class: `tag s${issue.severity}` }, severityWord[issue.severity]), h("span", null, issue.service), h("span", { class: "num" }, `${fmt.count(issue.count)} ${issue.count === 1 ? "run" : "runs"}`), h("span", null, `first ${fmt.ago(issue.first_seen_ms)}`), h("span", null, `last ${fmt.ago(issue.last_seen_ms)}`),
           h("a", { href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}` }, "See the runs"), issue.samples[0] && h("a", { href: `#/traces/${issue.samples[0]}` }, "Open the latest"), issue.samples[0] && h("a", { href: `#/compare/${issue.samples[0]}` }, "Where did it go wrong?"))),
       trend(issue.trend, colour(issue.severity)),
-      h("button", { class: "btn", type: "button", onclick: (event) => act(issue, event.currentTarget) }, issue.resolved ? "Reopen" : "Mark resolved")))
+      h("button", { class: "btn", type: "button", "data-key": issue.fingerprint, onclick: (event) => act(issue, event.currentTarget) }, issue.resolved ? "Reopen" : "Mark resolved")))
       : empty(state.tab === "open" ? "No open issues" : "Nothing resolved yet", state.tab === "open" ? "Vigil has not found a problem in the runs it holds." : "Issues you mark resolved are listed here, and reopen by themselves if they happen again."))];
 }
 
@@ -816,6 +818,21 @@ async function admin() {
 // ---------- shell ----------
 const pages = { overview: ["Overview", overview], traces: ["Runs", traces], issues: ["Issues", issues], models: ["Models", models], admin: ["Admin", admin] };
 let drawing = 0;
+// A redraw replaces everything on the page. Whoever is on it with the keyboard is put back on the same control, and what
+// they have typed but not yet searched for stays in the box.
+function keepFocus(was, quiet) {
+  const key = (el) => el.dataset.key || el.getAttribute("href") || el.getAttribute("aria-label") || el.textContent;
+  const like = () => [...view.querySelectorAll(was.tagName)], same = (el) => key(el) === key(was), alike = (el) => el.textContent === was.textContent;
+  const at = like().filter(same).indexOf(was), place = like().filter(alike).indexOf(was);
+  return () => {
+    // Gone, because pressing it moved its row to another list: the one now in its place. Never on a live redraw, where
+    // the next press would land on a row nobody chose.
+    const next = like().filter(same)[at] || (!quiet && was.tagName === "BUTTON" && like().filter(alike).slice(0, place + 1).pop());
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    if (was.type === "search" && state.page === "traces") { next.value = was.value; next.setSelectionRange(was.selectionStart, was.selectionEnd); }
+  };
+}
 async function render(quiet) {
   const ticket = ++drawing;
   const [title, page] = pages[state.page] || pages.overview;
@@ -827,14 +844,11 @@ async function render(quiet) {
   try {
     const nodes = detail ? await traceDetail(state.arg) : comparing ? await comparison(state.arg) : await page();
     if (ticket !== drawing) return;
-    const focused = document.activeElement?.getAttribute?.("type") === "search" ? [document.activeElement.selectionStart] : null;
-    // A live redraw replaces every row; whoever is tabbing through the links should not be thrown back to the top.
-    const link = view.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
+    const refocus = view.contains(document.activeElement) ? keepFocus(document.activeElement, quiet) : null;
     const top = scrollY;
     view.replaceChildren(...nodes.flat(Infinity).filter(Boolean));
-    if (link) [...view.querySelectorAll("a")].find((a) => a.getAttribute("href") === link)?.focus({ preventScroll: true });
+    refocus?.();
     if (!quiet) view.classList.remove("fade"), void view.offsetWidth, view.classList.add("fade");
-    if (focused) { const input = view.querySelector('input[type="search"]'); input?.focus(); input?.setSelectionRange(focused[0], focused[0]); }
     scrollTo(0, quiet ? top : scrollY);
     // The tab and the history entry are named after the page, so several Vigil tabs can be told apart.
     document.title = `${document.getElementById("title").textContent} · Vigil`;
