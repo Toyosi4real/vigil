@@ -131,6 +131,12 @@ fn serve(mut args: Args) -> Result<(), String> {
     if max_traces == 0 {
         return Err("--max-traces must be at least 1, or every run would be dropped as soon as it arrived".into());
     }
+    if max_disk_mb == 0 {
+        return Err("--max-disk-mb must be at least 1, or every log segment would be deleted as soon as it was full".into());
+    }
+    // The same ceilings the Admin page keeps to, so that what starts the server can also be saved from the page.
+    settings::Retention { max_age_hours: None, max_runs: Some(max_traces), max_disk_mb: Some(max_disk_mb) }.validate()
+        .map_err(|error| error.replace("max_runs", "--max-traces").replace("max_disk_mb", "--max-disk-mb"))?;
 
     let admin = admin::access(&host, std::env::var(admin::KEY_VARIABLE).ok().as_deref())?;
 

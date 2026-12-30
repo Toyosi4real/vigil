@@ -60,6 +60,9 @@ fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
         (&["serve", "--port", "http"], "--port needs a number"),
         (&["serve", "--key", ""], "--key was given an empty value"),
         (&["serve", "--max-traces", "0"], "--max-traces must be at least 1"),
+        (&["serve", "--max-disk-mb", "0"], "--max-disk-mb must be at least 1"),
+        (&["serve", "--max-traces", "50000001"], "--max-traces must be between 1 and 50000000 runs"),
+        (&["serve", "--max-disk-mb", "4000001"], "--max-disk-mb must be between 1 and 4000000 MB"),
         (&["serve", "--host", "0.0.0.0"], "VIGIL_ADMIN_KEY"),
         (&["launch"], "unknown command \"launch\""),
     ] {
