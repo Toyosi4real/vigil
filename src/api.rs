@@ -631,13 +631,7 @@ mod tests {
         use crate::engine::{now_ns, Config};
         let dir = std::env::temp_dir().join(format!("vigil-api-{}-{}", std::process::id(), now_ns()));
         let config = || Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() };
-        let serve = |engine: Arc<Engine>| async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let app = Arc::new(App { engine, key: Some("secret".into()), demo: false, admin: None, stop: tokio::sync::watch::channel(false).1 });
-            tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
-            base
-        };
+        let serve = |engine: Arc<Engine>| crate::admin::tests::listen(engine, None, Some("secret"));
         let get = |url: String| async move { tokio::task::spawn_blocking(move || serde_json::from_str::<Value>(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()).await.unwrap() };
 
         let engine = Arc::new(Engine::open(config()).unwrap());
@@ -711,7 +705,7 @@ mod tests {
         // Stop, reopen the same folder, and the run is still there.
         engine.maintain();
         drop(engine);
-        let again = Arc::new(Engine::open(config()).unwrap());
+        let again = crate::admin::tests::restart(&base, &dir).await;
         assert!(again.replay.spans >= 9);
         let base = serve(again).await;
         let detail = get(format!("{base}/api/traces/{trace_id}")).await;

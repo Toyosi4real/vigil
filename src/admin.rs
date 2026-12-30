@@ -332,8 +332,28 @@ pub mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Arc::new(App { engine, key: key.map(str::to_string), demo: false, admin: admin.map(|k| sha256(k.as_bytes())), stop: tokio::sync::watch::channel(false).1 });
-        tokio::spawn(async move { axum::serve(listener, crate::api::router(app)).await.unwrap() });
+        let server = tokio::spawn(async move { axum::serve(listener, crate::api::router(app)).await.unwrap() });
+        SERVERS.lock().unwrap().push((base.clone(), server));
         base
+    }
+
+    static SERVERS: std::sync::Mutex<Vec<(String, tokio::task::JoinHandle<()>)>> = std::sync::Mutex::new(Vec::new());
+
+    /// A restart: stops the server at `base` and opens its data folder again, once the stopped server has let go of
+    /// it. The caller must have dropped its own handle on the first store.
+    pub async fn restart(base: &str, dir: &std::path::Path) -> Arc<Engine> {
+        let server = { let mut servers = SERVERS.lock().unwrap(); let at = servers.iter().position(|(known, _)| known == base).unwrap(); servers.swap_remove(at).1 };
+        server.abort();
+        let _ = server.await;
+        for _ in 0..400 {
+            match Engine::open(Config { dir: dir.to_path_buf(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }) {
+                Ok(engine) => return Arc::new(engine),
+                // Connections the stopped server had open take a moment to close and release the store.
+                Err(error) if error.contains("in use") => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        panic!("the stopped server never released {}", dir.display());
     }
 
     /// One request, the way a browser or a script would make it: the status and the JSON that came back.
@@ -582,8 +602,8 @@ pub mod tests {
 
         // A restart keeps the detectors, the retention and the audit trail; the pruned runs stay gone.
         engine.maintain();
-        let again = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }).unwrap());
-        let base = listen(again, None, None).await;
+        drop(engine);
+        let base = listen(restart(&base, &dir).await, None, None).await;
         let (_, state) = call("GET", format!("{base}/api/admin/state"), &[], None).await;
         assert_eq!((state["status"]["runs"].as_u64(), state["detectors"]["limits"]["loop_repeats"].as_u64(), state["detectors"]["limits"]["tool_errors_enabled"].as_bool()), (Some(1), Some(2), Some(false)));
         assert_eq!(state["retention"]["limits"]["max_age_hours"], 12);
@@ -640,8 +660,8 @@ pub mod tests {
 
         // A restart keeps the key working, and a second key works beside it.
         engine.maintain();
-        let again = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }).unwrap());
-        let base = listen(again, None, None).await;
+        drop(engine);
+        let base = listen(restart(&base, &dir).await, None, None).await;
         assert_eq!((export(&base, "bb01", &[]).await, export(&base, "bb02", &[("x-vigil-key", &key)]).await), (401, 200));
         let (_, second) = call("POST", format!("{base}/api/admin/keys"), &[], Some(json!({ "name": "staging" }))).await;
         let other = second["key"].as_str().unwrap().to_string();

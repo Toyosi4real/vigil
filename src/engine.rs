@@ -209,6 +209,8 @@ pub struct Engine {
     pub events: broadcast::Sender<String>,
     pub replay: Replay,
     pub started: std::time::Instant,
+    /// Held locked for as long as this store is open, so a second server cannot append to the same log.
+    _lock: std::fs::File,
 }
 
 pub fn now_ns() -> u64 {
@@ -341,9 +343,27 @@ fn forget(inner: &mut Inner, count: usize) {
     }
 }
 
+/// Takes the data folder for this process. Two servers appending to one log would interleave their records and
+/// each would hold runs the other never saw, so the second is refused. The lock goes when the process does, however it ends.
+fn claim(dir: &std::path::Path) -> Result<std::fs::File, String> {
+    let path = dir.join("lock");
+    let open = || {
+        std::fs::create_dir_all(dir)?;
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+    };
+    let file = open().map_err(|e| format!("could not use the data folder {}: {e}", dir.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!("the data folder {} is in use by another Vigil. Stop that one first, or give this one its own folder with --data", dir.display())),
+        // A file system that cannot lock (some network mounts) is no reason not to start.
+        Err(std::fs::TryLockError::Error(_)) => Ok(file),
+    }
+}
+
 impl Engine {
     /// Opens the data folder and loads everything in the log back into memory.
     pub fn open(config: Config) -> Result<Self, String> {
+        let lock = claim(&config.dir)?;
         let prices = Prices::load(&config.dir)?;
         let settings = Settings::load(&config.dir)?;
         let mut loaded: Vec<Vec<Span>> = Vec::new();
@@ -359,7 +379,7 @@ impl Engine {
         let (events, _) = broadcast::channel(256);
         let engine = Self {
             inner: RwLock::new(inner), wal: Mutex::new(wal), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
-            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), used: Mutex::new(HashMap::new()), config, events, replay, started: std::time::Instant::now(),
+            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), used: Mutex::new(HashMap::new()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
         };
         for batch in loaded {
             engine.apply(batch, false);
@@ -838,6 +858,18 @@ pub mod tests {
         assert_eq!(inner.order.len(), 1, "the trace is indexed once, under its final start time");
         assert_eq!(inner.order.iter().next().unwrap().0, 1_000);
         drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_data_folder_is_used_by_one_store_at_a_time() {
+        let dir = scratch("claimed");
+        let first = Engine::open(config(&dir)).unwrap();
+        first.ingest(vec![chat("t1", "c1", 1)]).unwrap();
+        let error = Engine::open(config(&dir)).err().expect("a second store on the same folder");
+        assert!(error.contains("in use by another Vigil") && error.contains("--data"), "{error}");
+        drop(first);
+        assert_eq!(Engine::open(config(&dir)).unwrap().inner.read().unwrap().traces.len(), 1, "free again once the first has stopped");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
