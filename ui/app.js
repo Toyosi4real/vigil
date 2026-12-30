@@ -956,10 +956,19 @@ addEventListener("resize", debounce(() => { if (chartRoom() !== room) { room = c
 // however busy the server is: waiting for a pause between runs would mean never redrawing at all under steady traffic.
 const live = document.getElementById("live");
 const redraw = throttle(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && state.page !== "compare" && state.page !== "admin" && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
+// More steps of the run being looked at: a long run is sent in pieces, and its page follows it, on the same step.
+const grown = throttle(() => { if (state.page === "traces" && state.arg && !state.arg.startsWith("issue=") && !document.hidden && getSelection().isCollapsed) render(true); }, 1500);
 function connect() {
   const source = new EventSource("/api/stream");
   source.onopen = () => { live.classList.add("on"); live.lastElementChild.textContent = "Live"; };
-  source.addEventListener("trace", (event) => { try { state.fresh.add(JSON.parse(event.data).trace_id); } catch {} redraw(); });
+  source.addEventListener("trace", (event) => {
+    try {
+      const id = JSON.parse(event.data).trace_id;
+      state.fresh.add(id);
+      if (state.page === "traces" && state.arg.toLowerCase() === id) grown();
+    } catch {}
+    redraw();
+  });
   source.onerror = () => { live.classList.remove("on"); live.lastElementChild.textContent = "Reconnecting"; };
 }
 connect();
