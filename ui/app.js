@@ -80,7 +80,8 @@ function copyId(id) {
 // ---------- charts ----------
 // One shared time axis and one value axis per chart. `bars` stack; `lines` overlay.
 function chart(series, { bars = [], lines = [], height = 190, value = fmt.count, label = "Chart" }) {
-  const width = 760, pad = { l: 44, r: 8, t: 8, b: 22 };
+  // Drawn no wider than it is shown, with fewer times under it where they would run together: shrunk to fit, its labels could not be read.
+  const width = chartRoom(), ticks = width < 460 ? 2 : 5, pad = { l: 44, r: 8, t: 8, b: 22 };
   const inner = { w: width - pad.l - pad.r, h: height - pad.t - pad.b };
   const top = Math.max(1e-9, ...series.map((p) => Math.max(bars.reduce((sum, b) => sum + p[b.key], 0), ...lines.map((l) => p[l.key]), 0)));
   const nice = niceMax(top);
@@ -94,9 +95,9 @@ function chart(series, { bars = [], lines = [], height = 190, value = fmt.count,
     svg.append(s("line", { class: "gridline", x1: pad.l, x2: width - pad.r, y1: y(v), y2: y(v) }), s("text", { x: pad.l - 8, y: y(v) + 3.5, "text-anchor": "end" }, value(v)));
   }
   const spanMs = series.length > 1 ? series[series.length - 1].t - series[0].t : 0;
-  for (let g = 0; g < 6; g++) {
-    const i = Math.round((g / 5) * (series.length - 1));
-    svg.append(s("text", { x: x(i + 0.5), y: height - 5, "text-anchor": g === 0 ? "start" : g === 5 ? "end" : "middle" }, fmt.clock(series[i].t, spanMs > 36 * 3600e3)));
+  for (let g = 0; g <= ticks; g++) {
+    const i = Math.round((g / ticks) * (series.length - 1));
+    svg.append(s("text", { x: x(i + 0.5), y: height - 5, "text-anchor": g === 0 ? "start" : g === ticks ? "end" : "middle" }, fmt.clock(series[i].t, spanMs > 36 * 3600e3)));
   }
   const band = inner.w / series.length;
   const gap = Math.min(2, band * 0.2);
@@ -130,6 +131,8 @@ function chart(series, { bars = [], lines = [], height = 190, value = fmt.count,
   svg.addEventListener("mouseleave", leave);
   return svg;
 }
+// How wide a chart is on the overview: inside a card that takes the page's width, or its left column on a wide screen (see `.two`).
+function chartRoom() { return Math.round(Math.min(760, Math.max(240, (innerWidth <= 1180 ? view.clientWidth : (view.clientWidth - 14) * (1.75 / 2.75)) - 34))); }
 function niceMax(v) {
   const power = Math.pow(10, Math.floor(Math.log10(v)));
   for (const step of [1, 1.5, 2, 3, 5, 7.5, 10]) if (v <= step * power) return step * power;
@@ -910,6 +913,10 @@ document.getElementById("theme").addEventListener("click", () => {
 document.documentElement.dataset.theme = localStorage.getItem("vigil-theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
 state.filters = readFilters("");
 addEventListener("hashchange", route);
+
+// Turning a phone, or resizing the window, changes how much room the charts have.
+let room = chartRoom();
+addEventListener("resize", debounce(() => { if (chartRoom() !== room) { room = chartRoom(); if (state.page === "overview") render(true); } }, 150));
 
 // Live updates: the server pushes a line for every run that changes; the page redraws at most every few seconds, and that often
 // however busy the server is: waiting for a pause between runs would mean never redrawing at all under steady traffic.
