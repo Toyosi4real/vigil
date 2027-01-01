@@ -1005,7 +1005,8 @@ function connect() {
   source.addEventListener("trace", (event) => {
     try {
       const id = JSON.parse(event.data).trace_id;
-      state.fresh.add(id);
+      // Only the list of runs marks the new ones, and it forgets them once shown; collected elsewhere they would pile up for days.
+      if (state.page === "traces" && !document.hidden) state.fresh.add(id);
       if (state.page === "traces" && state.arg.toLowerCase() === id) grown();
     } catch {}
     redraw();
