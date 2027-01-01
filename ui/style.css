@@ -327,7 +327,7 @@ tr.fresh td { animation: fresh 1.6s ease; }
 
 @media (max-width: 1180px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } .two, .detail { grid-template-columns: minmax(0, 1fr); } .facts { grid-template-columns: repeat(3, minmax(0, 1fr)); } .inspect { position: static; } }
 @media (max-width: 760px) {
-  body { grid-template-columns: minmax(0, 1fr); }
+  body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .side { position: static; height: auto; flex-direction: row; align-items: center; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
   .brand { padding: 0 8px 0 4px; } .brand span, .side-foot .store, .ghost span { display: none; }
   nav { grid-auto-flow: column; } .side-foot { margin: 0 0 0 auto; padding: 0; }
