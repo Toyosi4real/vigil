@@ -283,6 +283,12 @@ impl Wal {
         Ok(())
     }
 
+    /// Puts a full disk under the log.
+    #[cfg(test)]
+    pub fn break_disk(&mut self) {
+        self.file = Box::new(tests::Full { file: OpenOptions::new().append(true).open(self.dir.join(name(self.number))).unwrap(), room: 0, cuts: true });
+    }
+
     /// Segment count and total bytes on disk.
     pub fn usage(&self) -> (usize, u64) {
         let numbers = segments(&self.dir).unwrap_or_default();
@@ -376,10 +382,10 @@ mod tests {
     }
 
     /// A disk with room for so many more bytes, which may also refuse to shorten a file.
-    struct Full {
-        file: File,
-        room: usize,
-        cuts: bool,
+    pub struct Full {
+        pub file: File,
+        pub room: usize,
+        pub cuts: bool,
     }
     impl Write for Full {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

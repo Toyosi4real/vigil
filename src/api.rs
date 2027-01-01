@@ -132,7 +132,8 @@ async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response
     };
     let engine = app.engine.clone();
     if let Err(error) = tokio::task::block_in_place(move || engine.ingest(spans)) {
-        return problem(StatusCode::INSUFFICIENT_STORAGE, format!("could not write to the log: {error}"));
+        // Of the answers that say so, this is one an OTLP exporter waits and tries again after; on any other it drops the batch.
+        return ([(header::RETRY_AFTER, "5")], problem(StatusCode::SERVICE_UNAVAILABLE, format!("could not write to the log: {error}"))).into_response();
     }
     // The OTLP success body, in the encoding of the request; rejected spans are reported the way the protocol defines.
     const LEFT_OUT: &str = "spans without a trace id, a span id or a start time were skipped";
@@ -842,6 +843,18 @@ mod tests {
         let base = serve(again).await;
         let detail = get(format!("{base}/api/traces/{trace_id}")).await;
         assert_eq!(detail["summary"]["trace_id"], trace_id.as_str());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_that_cannot_be_written_is_answered_so_that_the_exporter_sends_it_again() {
+        use crate::admin::tests::{call, serve};
+        let (base, dir, engine) = serve("unwritable", None, None).await;
+        engine.break_log();
+        let body = json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [{ "traceId": "ab", "spanId": "01", "startTimeUnixNano": now_ns().to_string() }] }] }] });
+        let (status, answer) = call("POST", format!("{base}/v1/traces"), &[], Some(body)).await;
+        assert!(status == 503 && answer["error"].as_str().unwrap().contains("could not write to the log"), "{status} {answer}");
+        assert!(engine.inner.read().unwrap().traces.is_empty(), "what is not on disk is not shown either");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

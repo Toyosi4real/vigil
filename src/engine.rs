@@ -434,6 +434,12 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Makes every further write to the log fail, as a full disk would.
+    #[cfg(test)]
+    pub fn break_log(&self) {
+        self.wal.lock().unwrap().break_disk();
+    }
+
     /// Stores a batch: onto disk first, then into memory. Returns how many spans were new.
     pub fn ingest(&self, spans: Vec<Span>) -> std::io::Result<usize> {
         if spans.is_empty() {
