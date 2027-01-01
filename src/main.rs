@@ -225,6 +225,8 @@ fn serve(mut args: Args) -> Result<(), String> {
             let simulated = engine.clone();
             tokio::spawn(async move { simulate(simulated).await });
         }
+        // Before the address is announced: whoever reads it may stop the server at once, and is owed a clean stop then too.
+        let asked_to_stop = stop_signal();
         // The address as bound, not as asked for: with --port 0 the system picks the port, and this line is how anyone learns it.
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
         say!("vigil: dashboard at http://{bound}   ingest at http://{bound}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
@@ -235,7 +237,7 @@ fn serve(mut args: Args) -> Result<(), String> {
         let mut asked = stop.clone();
         let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, stop });
         let stop = async move {
-            stop_signal().await;
+            asked_to_stop.await;
             let _ = stopping.send(true);
         };
         // Requests under way are let finish, but not waited for without end: a client that stalled halfway through sending
@@ -254,20 +256,25 @@ fn serve(mut args: Args) -> Result<(), String> {
     })
 }
 
-/// Resolves on Ctrl-C, and on Unix also on SIGTERM, which is what `kill`, systemd and container runtimes send.
-async fn stop_signal() {
+/// Resolves on Ctrl-C, and on Unix also on SIGTERM, which is what `kill`, systemd and container runtimes send. They are
+/// listened for from the moment this is called, not from when the answer is first awaited.
+fn stop_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
-    {
+    let signals = {
         use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+        (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
+    };
+    async move {
+        #[cfg(unix)]
+        if let (Ok(mut interrupt), Ok(mut terminate)) = signals {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
             return;
         }
+        let _ = tokio::signal::ctrl_c().await;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Fills an empty store with a day of simulated history, then keeps a trickle of new traces arriving.

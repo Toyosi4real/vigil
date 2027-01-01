@@ -50,6 +50,16 @@ fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
 }
 
 #[test]
+fn a_server_stopped_the_moment_it_says_where_it_listens_still_stops_cleanly() {
+    for round in 0..12 {
+        let dir = scratch(&format!("at-once-{round}"));
+        let (server, _out, _) = serve(&dir, &[]);
+        stop(server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
     let run = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(args).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").output().unwrap();
