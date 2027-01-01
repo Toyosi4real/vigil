@@ -28,7 +28,11 @@ function s(tag, props, ...kids) {
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 // A browser words a request that got no answer in its own way ("Failed to fetch", "Load failed"). Here it reads the same everywhere.
 async function reach(path, options) {
-  try { return await fetch(path, options); } catch { throw Object.assign(new Error("The server could not be reached"), { away: true }); }
+  let response;
+  try { response = await fetch(path, options); } catch { throw Object.assign(new Error("The server could not be reached"), { away: true }); }
+  // The sign-in ran out, or its key was taken away: asked for again, this address gives the sign-in page.
+  if (response.status === 401 && (response.headers.get("www-authenticate") || "").includes("vigil-read")) { location.reload(); return new Promise(() => {}); }
+  return response;
 }
 async function api(path, params) {
   const query = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== "" && v != null));
@@ -1049,6 +1053,7 @@ async function refreshMeta() {
   try {
     const meta = (state.meta = await api("meta"));
     document.getElementById("demo").hidden = !meta.demo;
+    document.getElementById("sign-out").hidden = !meta.read_key;
     // Said on every page for as long as it lasts: until the disk works again, runs may be lost at the next restart.
     const box = document.getElementById("trouble");
     if (box.dataset.said !== (meta.log_trouble || "")) {
@@ -1087,6 +1092,12 @@ document.getElementById("theme").addEventListener("click", () => {
   localStorage.setItem("vigil-theme", next);
   // Charts take their colours as they are drawn. The Admin page has none, and redrawing it would lose what is being typed there.
   if (state.page !== "admin") render(true);
+});
+document.getElementById("sign-out").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  // The admin key goes with it: whoever sits down here next should find neither.
+  try { await reach("/api/sign-out", { method: "POST" }); sessionStorage.removeItem("vigil-admin-key"); location.reload(); } catch { button.disabled = false; }
 });
 state.filters = readFilters("");
 addEventListener("hashchange", route);
@@ -1127,7 +1138,7 @@ function connect() {
   source.onerror = () => {
     live.classList.remove("on"); live.lastElementChild.textContent = "Reconnecting"; missed = true;
     // The browser tries again by itself after a dropped connection, but gives up for good on an error page, such as a proxy's while the server restarts.
-    if (source.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+    if (source.readyState === EventSource.CLOSED) { setTimeout(connect, 3000); refreshMeta(); }
   };
 }
 connect();

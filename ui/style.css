@@ -46,7 +46,7 @@ nav a b { margin-left: auto; font: 600 11px var(--mono); padding: 1px 7px; borde
 .store span:last-child { color: var(--ink-2); font-family: var(--mono); }
 .ghost { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid transparent; border-radius: 8px; background: none; color: var(--ink-3); cursor: pointer; }
 .ghost:hover { color: var(--ink); background: var(--panel-2); }
-.ghost svg { fill: currentColor; }
+.ghost svg { fill: currentColor; } .ghost[hidden] { display: none; }
 
 /* Top bar */
 main { min-width: 0; padding: 0 28px 48px; }
@@ -329,12 +329,18 @@ td.wrap { white-space: normal; color: var(--ink-2); overflow-wrap: anywhere; min
 tr.fresh td { animation: fresh 1.6s ease; }
 @keyframes fresh { from { background: var(--accent-soft); } }
 
+/* The sign-in page: one card in the middle, in the dashboard's own colours. */
+.gate { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 100vh; place-items: center; background: radial-gradient(900px 420px at 50% 0, var(--accent-soft), transparent 70%), var(--bg); }
+.gate main { width: min(380px, 100%); padding: 24px 16px 56px; } .gate .brand { justify-content: center; padding: 0 0 18px; }
+.gate form { display: grid; gap: 14px; padding: 24px; } .gate h1 { font-size: 19px; font-weight: 600; letter-spacing: -.015em; } .gate p { margin-top: -8px; color: var(--ink-2); } .gate small { font-size: 12px; color: var(--ink-3); }
+.gate input { width: 100%; height: 38px; font-family: var(--mono); } .gate .btn { height: 38px; font-size: 13.5px; } .gate #said:empty { display: none; }
+
 @media (max-width: 1180px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } .two, .detail { grid-template-columns: minmax(0, 1fr); } .facts { grid-template-columns: repeat(3, minmax(0, 1fr)); } .inspect { position: static; } }
 @media (max-width: 760px) {
   body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .side { position: static; height: auto; flex-direction: row; align-items: center; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
   .brand { padding: 0 8px 0 4px; } .brand span, .side-foot .store, .ghost span { display: none; }
-  nav { grid-auto-flow: column; } .side-foot { margin: 0 0 0 auto; padding: 0; }
+  nav { grid-auto-flow: column; } .side-foot { margin: 0 0 0 auto; padding: 0; display: flex; gap: 0; } .gate .brand span { display: inline; }
   main { padding: 0 14px 40px; } .top { flex-wrap: wrap; position: static; } .controls { flex-wrap: wrap; width: 100%; } .controls select { flex: 1; min-width: 150px; } .seg button { padding: 5px 8px; }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tabs { flex-wrap: wrap; } .tabs input { width: 100%; margin: 4px 0 10px; } .issue { grid-template-columns: minmax(0, 1fr); } .issue h3 { align-items: baseline; } .issue h3 span { white-space: normal; overflow-wrap: anywhere; } .trend { display: none; }

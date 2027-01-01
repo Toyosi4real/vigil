@@ -14,7 +14,7 @@ fn scratch(label: &str) -> std::path::PathBuf {
 fn serve(dir: &std::path::Path, more: &[&str]) -> (std::process::Child, BufReader<std::process::ChildStdout>, String) {
     let mut server = Command::new(env!("CARGO_BIN_EXE_vigil"))
         .args(["serve", "--port", "0", "--data"]).arg(dir).args(more)
-        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut out = BufReader::new(server.stdout.take().unwrap());
     let mut line = String::new();
     out.read_line(&mut line).unwrap();
@@ -37,7 +37,7 @@ fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
     assert_eq!((meta["version"].as_str(), meta["traces"].as_u64()), (Some(env!("CARGO_PKG_VERSION")), Some(0)));
 
     // A second server on the same folder is turned away, and says which folder.
-    let second = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").output().unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").output().unwrap();
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another Vigil"), "{second:?}");
 
@@ -62,7 +62,7 @@ fn a_server_stopped_the_moment_it_says_where_it_listens_still_stops_cleanly() {
 #[test]
 fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(args).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(args).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     for (args, said) in [
@@ -102,7 +102,7 @@ fn send_delivers_runs_and_says_what_to_do_when_it_cannot() {
     let dir = scratch("send");
     let (server, _out, base) = serve(&dir, &["--key", "s3cret-for-ingest"]);
     let send = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["send", "--count", "3"]).args(args).env_remove("VIGIL_INGEST_KEY").output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["send", "--count", "3"]).args(args).env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
     };
     let (ok, said) = send(&["--url", &base]);
@@ -191,4 +191,26 @@ fn an_ipv6_address_may_be_given_with_or_without_its_brackets() {
         stop(server);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn a_read_key_in_the_environment_is_required_to_look_and_a_short_one_stops_the_start() {
+    let dir = scratch("read-key");
+    let start = |key: &str| Command::new(env!("CARGO_BIN_EXE_vigil"))
+        .args(["serve", "--port", "0", "--data"]).arg(&dir)
+        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env("VIGIL_READ_KEY", key).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let refused = start("short").wait_with_output().unwrap();
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("VIGIL_READ_KEY must be at least 16 characters"), "{refused:?}");
+
+    let mut server = start("a-long-enough-read-key");
+    let mut out = BufReader::new(server.stdout.take().unwrap());
+    let (mut line, mut told) = (String::new(), String::new());
+    out.read_line(&mut line).unwrap();
+    out.read_line(&mut told).unwrap();
+    assert!(told.contains("require a key from VIGIL_READ_KEY") && !told.contains("a-long-enough"), "{told}");
+    let meta = format!("{}/api/meta", line.split_whitespace().find(|word| word.starts_with("http://")).unwrap());
+    assert!(matches!(ureq::get(&meta).call(), Err(ureq::Error::Status(401, _))));
+    assert_eq!(ureq::get(&meta).set("authorization", "Bearer a-long-enough-read-key").call().unwrap().status(), 200);
+    stop(server);
+    std::fs::remove_dir_all(dir).unwrap();
 }

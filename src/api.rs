@@ -29,6 +29,8 @@ pub struct App {
     pub demo: bool,
     /// The digest of the admin key, when the server was started with one. Admin routes then require it.
     pub admin: Option<[u8; 32]>,
+    /// Who may look at the dashboard and its API: everyone, unless read keys were given.
+    pub read: crate::signin::Readers,
     /// Turns true when the server is shutting down, so that open event streams end and let it.
     pub stop: tokio::sync::watch::Receiver<bool>,
 }
@@ -48,12 +50,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/meta", get(meta))
         .route("/api/stream", get(stream))
         .route("/metrics", get(metrics))
+        .route("/api/sign-in", post(crate::signin::sign_in))
+        .route("/api/sign-out", post(crate::signin::sign_out))
         .merge(crate::admin::routes(app.clone()))
         .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
         .route("/theme.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/theme.js")) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
+        .route("/sign-in.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/sign-in.js")) }))
         .layer(DefaultBodyLimit::max(MOST_SENT))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), crate::signin::guard))
         .layer(axum::middleware::from_fn(explain))
         .layer(axum::middleware::map_response(harden))
         .with_state(app)
@@ -102,7 +108,7 @@ async fn harden(mut response: Response) -> Response {
     response
 }
 
-fn asset(kind: &'static str, body: &'static str) -> Response {
+pub fn asset(kind: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
@@ -629,7 +635,7 @@ async fn meta(State(app): Shared) -> Json<Value> {
     models.sort_unstable();
     let limits = app.engine.limits();
     Json(json!({
-        "version": env!("CARGO_PKG_VERSION"), "demo": app.demo, "services": services, "models": models,
+        "version": env!("CARGO_PKG_VERSION"), "demo": app.demo, "read_key": !app.read.open(), "services": services, "models": models,
         "traces": inner.traces.len(), "spans": inner.spans, "segments": segments, "disk_bytes": bytes,
         "uptime_s": app.engine.started.elapsed().as_secs(),
         "log_trouble": app.engine.trouble(),
@@ -739,7 +745,7 @@ mod tests {
         let (stopping, stop) = tokio::sync::watch::channel(false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = Arc::new(App { engine, key: None, demo: false, admin: None, stop: stop.clone() });
+        let app = Arc::new(App { engine, key: None, demo: false, admin: None, read: Default::default(), stop: stop.clone() });
         let mut asked = stop;
         let server = tokio::spawn(async move { axum::serve(listener, router(app)).with_graceful_shutdown(async move { let _ = asked.wait_for(|s| *s).await; }).await.unwrap() });
 
@@ -788,7 +794,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Arc::new(App { engine, key: None, demo: false, admin: None, stop: tokio::sync::watch::channel(false).1 });
+        let app = Arc::new(App { engine, key: None, demo: false, admin: None, read: Default::default(), stop: tokio::sync::watch::channel(false).1 });
         tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
         let get = |path: &str| {
             let url = format!("{base}{path}");

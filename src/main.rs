@@ -15,6 +15,7 @@ mod otlp;
 mod pricing;
 mod protobuf;
 mod settings;
+mod signin;
 mod wal;
 
 use engine::{now_ns, Config, Engine};
@@ -51,6 +52,8 @@ ENVIRONMENT
   VIGIL_INGEST_KEY     The ingest key, for serve and send, when --key is not given.
   VIGIL_ADMIN_KEY      Key the Admin page and /api/admin must present (at least 16 characters).
                        Needed to listen on anything but a loopback address.
+  VIGIL_READ_KEY       Key every page and the read API require (at least 16 characters; several
+                       are separated by commas). Without it anyone who can reach Vigil can read the runs.
 
 Point any OpenTelemetry exporter at it:
   OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf      (or http/json)
@@ -179,6 +182,7 @@ fn serve(mut args: Args) -> Result<(), String> {
         .map_err(|error| error.replace("max_runs", "--max-traces").replace("max_disk_mb", "--max-disk-mb"))?;
 
     let admin = admin::access(&host, std::env::var(admin::KEY_VARIABLE).ok().as_deref())?;
+    let read = signin::Readers::from(std::env::var(signin::KEY_VARIABLE).ok().as_deref())?;
 
     let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024), limits: Default::default() })?);
     let replay = engine.replay;
@@ -234,8 +238,13 @@ fn serve(mut args: Args) -> Result<(), String> {
         if admin.is_some() {
             say!("vigil: the Admin page and /api/admin require the key in {}", admin::KEY_VARIABLE);
         }
+        if !read.open() {
+            say!("vigil: every page and the API require a key from {}", signin::KEY_VARIABLE);
+        } else if !admin::is_loopback(&host) {
+            say!("vigil: anyone who can reach {host} can read the runs. Set {} to require a key", signin::KEY_VARIABLE);
+        }
         let mut asked = stop.clone();
-        let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, stop });
+        let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, read, stop });
         let stop = async move {
             asked_to_stop.await;
             let _ = stopping.send(true);

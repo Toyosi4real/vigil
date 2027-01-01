@@ -108,7 +108,7 @@ pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
 }
 
 /// Reads a JSON body into what the endpoint takes. Anything else is refused with a message, not half applied.
-fn read<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T, Response> {
+pub fn read<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T, Response> {
     if !text(headers, header::CONTENT_TYPE).is_some_and(|kind| kind.starts_with("application/json")) {
         return Err(problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send the body as application/json"));
     }
@@ -366,9 +366,14 @@ pub mod tests {
     }
 
     pub async fn listen(engine: Arc<Engine>, admin: Option<&str>, key: Option<&str>) -> String {
+        listen_reading(engine, admin, key, "").await
+    }
+
+    /// The same with read keys, as they stand in the environment.
+    pub async fn listen_reading(engine: Arc<Engine>, admin: Option<&str>, key: Option<&str>, read: &str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Arc::new(App { engine, key: key.map(str::to_string), demo: false, admin: admin.map(|k| sha256(k.as_bytes())), stop: tokio::sync::watch::channel(false).1 });
+        let app = Arc::new(App { engine, key: key.map(str::to_string), demo: false, admin: admin.map(|k| sha256(k.as_bytes())), read: crate::signin::Readers::from(Some(read)).unwrap(), stop: tokio::sync::watch::channel(false).1 });
         let server = tokio::spawn(async move { axum::serve(listener, crate::api::router(app)).await.unwrap() });
         SERVERS.lock().unwrap().push((base.clone(), server));
         base
@@ -487,7 +492,7 @@ pub mod tests {
         let (status, state) = call("GET", format!("{base}/api/admin/state"), &[("authorization", "Bearer a-long-enough-secret")], None).await;
         assert_eq!((status, state["access"]["admin_key"].as_bool()), (200, Some(true)));
         assert_eq!(call("PUT", format!("{base}/api/admin/detectors"), &[("x-vigil-admin-key", "a-long-enough-secret")], Some(limits)).await.0, 200);
-        // The dashboard's own API has no sign-in, as before.
+        // The dashboard's own API has keys of its own, and none was set here.
         let (status, meta) = call("GET", format!("{base}/api/meta"), &[], None).await;
         assert_eq!((status, meta["limits"]["loop_repeats"].as_u64()), (200, Some(4)));
         assert_eq!(call("GET", format!("{base}/api/overview"), &[], None).await.0, 200);
