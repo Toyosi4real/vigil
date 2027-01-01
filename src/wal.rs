@@ -56,7 +56,7 @@ pub struct Replay {
     pub spans: usize,
     /// Bytes cut from the end of the newest segment because a record was only partly written.
     pub torn_bytes: u64,
-    /// Segments, other than the newest, that had a damaged record; everything before the damage is kept.
+    /// Segments with a damaged record inside them. Every record that can still be found is kept.
     pub damaged_segments: usize,
 }
 
@@ -90,35 +90,52 @@ fn frame(payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
-/// Reads one segment. Returns the offset just past the last good record and whether the file ended cleanly there.
-fn read_segment(path: &Path, mut each: impl FnMut(Vec<Span>)) -> io::Result<(u64, bool, usize)> {
+/// One record's place in a segment: where its payload begins and ends, if that much of it is there.
+fn record(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    let length = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+    let end = at + 8 + length as usize;
+    (length <= RECORD_LIMIT && end <= bytes.len()).then_some((at + 8, end))
+}
+
+/// Whether a whole record with the right checksum starts at `at`.
+fn sound(bytes: &[u8], at: usize) -> bool {
+    record(bytes, at).is_some_and(|(from, to)| crc32fast::hash(&bytes[from..to]).to_le_bytes() == bytes[at + 4..at + 8])
+}
+
+/// What reading one segment found.
+struct Found {
+    /// The offset just past the last good record.
+    good: u64,
+    /// The file goes on after that, with something that cannot be read.
+    torn: bool,
+    records: usize,
+    /// Damaged records that were stepped over, because good ones follow.
+    stepped_over: usize,
+}
+
+fn read_segment(path: &Path, mut each: impl FnMut(Vec<Span>)) -> io::Result<Found> {
     let mut bytes = Vec::new();
     File::open(path)?.read_to_end(&mut bytes)?;
-    let (mut at, mut records) = (0usize, 0usize);
-    loop {
-        if at == bytes.len() {
-            return Ok((at as u64, true, records));
+    let mut out = Found { good: 0, torn: false, records: 0, stepped_over: 0 };
+    let (mut at, mut passed) = (0, 0);
+    while at < bytes.len() {
+        let Some((from, to)) = record(&bytes, at) else { break };
+        let spans = if sound(&bytes, at) { serde_json::from_slice::<Vec<Span>>(&bytes[from..to]).ok() } else { None };
+        match spans {
+            Some(spans) => {
+                each(spans);
+                out.records += 1;
+                out.stepped_over += std::mem::take(&mut passed);
+                out.good = to as u64;
+            }
+            // A bad byte inside a record leaves its length right, and the next one in its place.
+            None if sound(&bytes, to) => passed += 1,
+            None => break,
         }
-        if bytes.len() - at < 8 {
-            return Ok((at as u64, false, records));
-        }
-        let length = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let crc = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
-        let end = at + 8 + length as usize;
-        if length > RECORD_LIMIT || end > bytes.len() {
-            return Ok((at as u64, false, records));
-        }
-        let payload = &bytes[at + 8..end];
-        if crc32fast::hash(payload) != crc {
-            return Ok((at as u64, false, records));
-        }
-        match serde_json::from_slice::<Vec<Span>>(payload) {
-            Ok(spans) => each(spans),
-            Err(_) => return Ok((at as u64, false, records)),
-        }
-        records += 1;
-        at = end;
+        at = to;
     }
+    out.torn = out.good < bytes.len() as u64;
+    Ok(out)
 }
 
 impl Wal {
@@ -135,23 +152,24 @@ impl Wal {
         for (position, number) in numbers.iter().enumerate() {
             let path = dir.join(name(*number));
             let mut spans = 0usize;
-            let (good, clean, records) = read_segment(&path, |batch| {
+            let read = read_segment(&path, |batch| {
                 spans += batch.len();
                 each(batch)
             })?;
-            replay.records += records;
+            replay.records += read.records;
             replay.spans += spans;
             let newest = position == numbers.len() - 1;
+            if read.stepped_over > 0 || (!newest && read.torn) {
+                replay.damaged_segments += 1;
+            }
             if newest {
-                tail = good;
-                if !clean {
+                tail = read.good;
+                if read.torn {
                     // A half-written record at the very end: cut it off so the next append starts on a clean boundary.
                     let length = fs::metadata(&path)?.len();
-                    replay.torn_bytes = length - good;
-                    OpenOptions::new().write(true).open(&path)?.set_len(good)?;
+                    replay.torn_bytes = length - read.good;
+                    OpenOptions::new().write(true).open(&path)?.set_len(read.good)?;
                 }
-            } else if !clean {
-                replay.damaged_segments += 1;
             }
         }
         let number = numbers.last().copied().unwrap_or(1);
@@ -566,6 +584,28 @@ mod tests {
             assert_eq!(wal.usage().1, 0);
         }
         assert!(reopen(&dir).0.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_record_costs_itself_and_not_the_good_ones_after_it() {
+        let dir = scratch("bitrot");
+        {
+            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            for id in ["1", "2", "3", "4"] {
+                wal.append(&[span("a", id)]).unwrap();
+            }
+        }
+        let path = dir.join(name(1));
+        let mut bytes = fs::read(&path).unwrap();
+        let (_, first) = record(&bytes, 0).unwrap();
+        bytes[first + 40] ^= 0x20;
+        fs::write(&path, &bytes).unwrap();
+        for _ in 0..2 {
+            let (all, replay) = reopen(&dir);
+            assert_eq!(all.iter().map(|s| s.span_id.as_str()).collect::<Vec<_>>(), ["1", "3", "4"]);
+            assert_eq!((replay.records, replay.damaged_segments, replay.torn_bytes), (3, 1, 0), "nothing good is cut off the newest segment");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

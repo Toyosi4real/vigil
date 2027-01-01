@@ -189,7 +189,7 @@ fn serve(mut args: Args) -> Result<(), String> {
         say!("vigil: the last write before shutdown was incomplete; dropped {} bytes", replay.torn_bytes);
     }
     if replay.damaged_segments > 0 {
-        say!("vigil: {} older segment(s) had damage; data after the damage in those files was skipped", replay.damaged_segments);
+        say!("vigil: {} segment(s) had damaged records, which were left out", replay.damaged_segments);
     }
 
     // Limits saved from the Admin page outlive the command line that started the server; say so when the two disagree.
