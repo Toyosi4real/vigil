@@ -147,8 +147,8 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let kind = match (operation.as_deref(), inference.as_deref()) {
                     (Some("chat" | "text_completion" | "generate_content"), _) => Kind::Llm,
                     (Some("execute_tool"), _) => Kind::Tool,
-                    (Some("invoke_agent" | "create_agent"), _) => Kind::Agent,
-                    (Some("embeddings"), _) => Kind::Retrieval,
+                    (Some("invoke_agent" | "create_agent" | "invoke_workflow"), _) => Kind::Agent,
+                    (Some("embeddings" | "retrieval"), _) => Kind::Retrieval,
                     (_, Some("LLM")) => Kind::Llm,
                     (_, Some("TOOL")) => Kind::Tool,
                     (_, Some("AGENT")) => Kind::Agent,
@@ -249,6 +249,15 @@ mod tests {
         assert_eq!(span.error, None);
         assert_eq!(span.attrs.get("http.status_code").map(String::as_str), Some("200"), "unknown attributes are kept");
         assert!(!span.attrs.contains_key("gen_ai.usage.input_tokens"), "recognised attributes are not stored twice");
+    }
+
+    #[test]
+    fn a_retrieval_or_a_workflow_that_names_a_model_is_not_a_model_call() {
+        for (operation, kind) in [("retrieval", Kind::Retrieval), ("embeddings", Kind::Retrieval), ("invoke_workflow", Kind::Agent), ("generate_content", Kind::Llm)] {
+            let body = request(json!({ "traceId": "aa", "spanId": "bb", "startTimeUnixNano": 10, "attributes": [
+                { "key": "gen_ai.operation.name", "value": { "stringValue": operation } }, { "key": "gen_ai.request.model", "value": { "stringValue": "claude-sonnet-5-6" } }] }));
+            assert_eq!(parse(&body).unwrap().0[0].kind, kind, "{operation}");
+        }
     }
 
     #[test]
