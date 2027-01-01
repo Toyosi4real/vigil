@@ -876,7 +876,7 @@ async function render(quiet) {
   const comparing = state.page === "compare" && state.arg;
   if (!detail && !comparing && !state.arg.startsWith("issue=")) document.getElementById("title").textContent = title;
   document.body.dataset.page = state.arg.startsWith("issue=") ? "issue" : pages[state.page] ? state.page : "overview";
-  for (const link of document.querySelectorAll("#nav a")) link.classList.toggle("on", link.dataset.page === (comparing ? "traces" : state.page));
+  for (const link of document.querySelectorAll("#nav a")) { const on = link.dataset.page === (comparing ? "traces" : pages[state.page] ? state.page : "overview"); link.classList.toggle("on", on); on ? link.setAttribute("aria-current", "page") : link.removeAttribute("aria-current"); }
   try {
     const nodes = detail ? await traceDetail(state.arg) : comparing ? await comparison(state.arg) : await page();
     if (ticket !== drawing) return;
@@ -945,6 +945,8 @@ document.getElementById("theme").addEventListener("click", () => {
 });
 state.filters = readFilters("");
 addEventListener("hashchange", route);
+// The address after the # is the page, so the link past the sidebar moves the focus itself instead of changing it.
+document.querySelector(".skip").addEventListener("click", (event) => { event.preventDefault(); view.focus(); });
 
 // Turning a phone, or resizing the window, changes how much room the charts have.
 let room = chartRoom();
