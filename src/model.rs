@@ -161,6 +161,9 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     pub models: Vec<String>,
+    /// The conversation the run belongs to, where the agent recorded one. Several runs may share it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// The worst finding on this trace: 0 none, 1 note, 2 warning, 3 critical.
     pub severity: u8,
     pub findings: usize,

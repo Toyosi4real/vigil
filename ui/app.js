@@ -318,7 +318,7 @@ async function traces() {
   const filtered = Object.keys(noFilters).some((key) => key !== "sort" && f[key] !== noFilters[key]);
   const longest = Math.max(1, ...data.traces.map((t) => t.duration_ms));
   const rerun = () => { state.limit = 100; history.replaceState(null, "", runsHref(state.arg)); render(); };
-  const search = h("input", { type: "search", "aria-keyshortcuts": "/", title: "Press / to search", placeholder: "Search by name, agent, model, id, error or finding", value: f.q, "aria-label": "Search runs" });
+  const search = h("input", { type: "search", "aria-keyshortcuts": "/", title: "Press / to search", placeholder: "Search by name, id, model, error or finding", value: f.q, "aria-label": "Search runs" });
   search.addEventListener("input", debounce(() => { f.q = search.value; rerun(); }, 250));
   const models = state.meta.models.includes(f.model) || !f.model ? state.meta.models : [f.model, ...state.meta.models];
   const model = h("select", { "aria-label": "Model", onchange: (e) => { f.model = e.target.value; rerun(); } }, h("option", { value: "" }, "Any model"), models.map((m) => h("option", { value: m, selected: m === f.model }, m)));
@@ -428,6 +428,7 @@ async function traceDetail(id) {
   queueMicrotask(() => select(state.selected));
   return [
     h("div", { class: "crumbs" }, h("a", { href: runsHref() }, "Runs"), h("span", null, "›"), copyId(t.trace_id), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
+      t.session && [h("span", null, "·"), h("a", { class: "session", href: `#/traces?q=${encodeURIComponent(t.session)}`, title: `Conversation ${t.session}` }, "All runs of this conversation")],
       h("button", { class: "btn act", type: "button", title: "Save everything recorded about this run as a JSON file", onclick: () => download(`run-${t.trace_id}.json`, data) }, "Download"),
       h("a", { class: "btn", href: `#/compare/${t.trace_id}` }, t.error || t.severity >= 2 ? "Where did it go wrong?" : "Compare with a healthy run")),
     h("div", { class: "facts" },

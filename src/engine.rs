@@ -235,6 +235,9 @@ pub fn root(spans: &[Span]) -> &Span {
     }).unwrap_or(&spans[0])
 }
 
+/// The attributes that name the conversation a span belongs to: the GenAI conventions', OpenInference's and OpenLLMetry's.
+const SESSION: [&str; 3] = ["gen_ai.conversation.id", "session.id", "traceloop.association.properties.session_id"];
+
 fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
     let root = root(spans);
     let start_ns = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
@@ -271,6 +274,7 @@ fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
         error: root.error.is_some(),
         error_message: root.error.clone(),
         models,
+        session: spans.iter().find_map(|span| SESSION.iter().find_map(|key| span.attrs.get(*key))).filter(|id| !id.is_empty()).cloned(),
         severity: findings.iter().map(|f| f.severity).max().unwrap_or(0),
         findings: findings.len(),
         // The first of the worst, in the order the detectors list them.

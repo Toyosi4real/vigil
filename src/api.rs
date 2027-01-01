@@ -227,13 +227,14 @@ fn matches_service(summary: &Summary, params: &HashMap<String, String>) -> bool 
     params.get("service").filter(|s| !s.is_empty()).map(|s| &summary.service == s).unwrap_or(true)
 }
 
-/// The search box: `needle`, already lower-cased, anywhere in the run's name, id, agent, error, models or the titles
+/// The search box: `needle`, already lower-cased, anywhere in the run's name, id, agent, conversation, error, models or the titles
 /// of what was found on it (which name the tool or model at fault), whatever their case.
 fn matches_text(trace: &Trace, needle: &str) -> bool {
     let summary = &trace.summary;
     summary.name.to_lowercase().contains(needle)
         || summary.trace_id.contains(needle)
         || summary.service.to_lowercase().contains(needle)
+        || summary.session.as_deref().is_some_and(|id| id.to_lowercase().contains(needle))
         || summary.error_message.as_deref().map(|m| m.to_lowercase().contains(needle)).unwrap_or(false)
         || summary.models.iter().any(|model| model.to_lowercase().contains(needle))
         || trace.findings.iter().any(|finding| finding.title.to_lowercase().contains(needle))
@@ -1034,6 +1035,22 @@ mod tests {
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             assert!(line.rsplit_once(' ').is_some_and(|(_, value)| value.parse::<f64>().is_ok()), "{line}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runs_of_a_conversation_are_found_by_its_id() {
+        use crate::admin::tests::{call, serve};
+        use crate::engine::tests::span;
+        use crate::model::{Kind, Span};
+        let (base, dir, engine) = serve("session", None, None).await;
+        let at = now_ns() - 1_000_000_000;
+        for (trace, session) in [("t1", Some("Chat-77")), ("t2", Some("Chat-78")), ("t3", Some("Chat-77")), ("t4", None)] {
+            let attrs = session.map(|id| ("gen_ai.conversation.id".to_string(), id.to_string())).into_iter().collect();
+            engine.ingest(vec![span(trace, "1", None, Kind::Agent, at), Span { attrs, ..span(trace, "2", Some("1"), Kind::Llm, at + 1) }]).unwrap();
+        }
+        let (_, found) = call("GET", format!("{base}/api/traces?range=1h&q=chat-77"), &[], None).await;
+        assert_eq!((&found["matched"], &found["traces"][0]["session"]), (&json!(2), &json!("Chat-77")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
