@@ -44,7 +44,9 @@ const fmt = {
     if (ms < 999.5) return ms === 0 ? "0" : ms < 1 ? "<1 ms" : Math.round(ms) + " ms";
     if (ms < 59950) return (ms / 1000).toFixed(ms < 9995 ? 2 : 1) + " s";
     const seconds = Math.round(ms / 1000); // rounded before splitting, so 119.6 s is "2m 0s" and never "1m 60s"
-    return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+    if (seconds < 3600) return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+    const minutes = Math.round(seconds / 60);
+    return Math.floor(minutes / 60) + "h " + (minutes % 60) + "m";
   },
   usd(v) { return v === 0 ? "$0" : v < 0.00005 ? "<$0.0001" : v < 0.01 ? "$" + v.toFixed(4) : v < 100 ? "$" + v.toFixed(2) : "$" + Math.round(v).toLocaleString("en-US"); },
   pct(v) { return v > 0 && v < 0.0005 ? "<0.1%" : (v * 100).toFixed(v < 0.1 ? 1 : 0) + "%"; },
