@@ -413,8 +413,15 @@ impl Engine {
         let lock = claim(&config.dir)?;
         let prices = Prices::load(&config.dir)?;
         let settings = Settings::load(&config.dir)?;
-        let mut loaded: Vec<Vec<Span>> = Vec::new();
-        let (wal, replay) = Wal::open(&config.dir.join("log"), |batch| loaded.push(batch)).map_err(|e| format!("could not open the log in {}: {e}", config.dir.display()))?;
+        // Gathered by run, in the order they arrived, so that each run is put together and judged once however many
+        // batches it came in.
+        let mut loaded: HashMap<String, Vec<Span>> = HashMap::new();
+        let (wal, replay) = Wal::open(&config.dir.join("log"), |batch| for span in batch {
+            match loaded.get_mut(&span.trace_id) {
+                Some(spans) => spans.push(span),
+                None => { loaded.insert(span.trace_id.clone(), vec![span]); }
+            }
+        }).map_err(|e| format!("could not open the log in {}: {e}", config.dir.display()))?;
         let mut inner = Inner::default();
         let resolved = config.dir.join("resolved.json");
         if let Ok(text) = std::fs::read_to_string(&resolved) {
@@ -428,10 +435,35 @@ impl Engine {
             inner: RwLock::new(inner), wal: Mutex::new(wal), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
             audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), used: Mutex::new(HashMap::new()), outbox: Mutex::new(Outbox::default()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
         };
-        for batch in loaded {
-            engine.apply(batch, false);
-        }
+        engine.load(loaded);
         Ok(engine)
+    }
+
+    /// Takes in the runs read back from the log.
+    fn load(&self, loaded: HashMap<String, Vec<Span>>) {
+        let mut runs: Vec<(u64, String, Vec<Span>)> = loaded.into_iter().map(|(id, sent)| {
+            let mut spans = Vec::new();
+            merge(&mut spans, sent);
+            spans.sort_by_key(|s| (s.start_ns, s.end_ns));
+            (spans.first().map(|s| s.start_ns).unwrap_or(0), id, spans)
+        }).collect();
+        runs.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut inner = self.inner.write().unwrap();
+        let tuning = self.tuning.read().unwrap();
+        // The limits hold here too, and a run they would drop need not be judged first.
+        let cutoff = tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)).unwrap_or(0);
+        let over = runs.len().saturating_sub(tuning.max_traces).max(runs.partition_point(|(start, ..)| *start < cutoff));
+        let inner = &mut *inner;
+        // Oldest first, so that each issue ends up titled by its latest run.
+        for (start, id, mut spans) in runs.into_iter().skip(over) {
+            let (findings, summary) = evaluate(&mut spans, &tuning.prices, &tuning.limits);
+            file(&mut inner.issues, &id, &summary, &findings);
+            inner.order.insert((start, id.clone()));
+            inner.spans += spans.len();
+            inner.traces.insert(id, Trace { spans, summary, findings });
+        }
+        let all: Vec<String> = inner.issues.keys().cloned().collect();
+        refresh_issues(inner, all.iter().map(String::as_str));
     }
 
     /// Makes every further write to the log fail, as a full disk would.
@@ -450,13 +482,13 @@ impl Engine {
         // run in between and leave the batch out.
         let mut wal = self.wal.lock().unwrap();
         wal.append(&spans)?;
-        let added = self.apply(spans, true);
+        let added = self.apply(spans);
         drop(wal);
         self.rate.lock().unwrap().record(now_ns() / 1_000_000_000, count);
         Ok(added)
     }
 
-    fn apply(&self, spans: Vec<Span>, announce: bool) -> usize {
+    fn apply(&self, spans: Vec<Span>) -> usize {
         let mut by_trace: BTreeMap<String, Vec<Span>> = BTreeMap::new();
         for span in spans {
             by_trace.entry(span.trace_id.clone()).or_default().push(span);
@@ -495,7 +527,7 @@ impl Engine {
                     }
                 }
             }
-            if announce && tuning.alerts.is_some() {
+            if tuning.alerts.is_some() {
                 raised.extend(findings.iter().filter(|f| f.severity >= 3).filter_map(|f| match inner.issues.get(&f.fingerprint) {
                     Some(issue) => issue.resolved.then(|| (f.fingerprint.clone(), true)),
                     None => Some((f.fingerprint.clone(), false)),
@@ -504,9 +536,7 @@ impl Engine {
             file(&mut inner.issues, &id, &summary, &findings);
             touched.extend(old_prints);
             touched.extend(findings.iter().map(|f| f.fingerprint.clone()));
-            if announce {
-                changed.push(serde_json::to_string(&summary).unwrap_or_default());
-            }
+            changed.push(serde_json::to_string(&summary).unwrap_or_default());
             inner.traces.insert(id, Trace { spans, summary, findings });
         }
         // Keep memory bounded: the oldest traces go first, and so does anything older than the age limit.
