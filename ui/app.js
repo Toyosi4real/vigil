@@ -308,14 +308,24 @@ const cacheWords = (span) => {
 };
 async function traceDetail(id) {
   const data = await api(`traces/${id}`);
-  const t = data.summary, total = Math.max(1, ...data.spans.map((x) => x.offset_us + x.duration_us));
+  const t = data.summary, total = data.spans.reduce((end, x) => Math.max(end, x.offset_us + x.duration_us), 1);
   document.getElementById("title").textContent = shortName(t.name);
   // Order spans as a tree: each parent followed by its children, in start order.
   const children = new Map();
   const ids = new Set(data.spans.map((x) => x.span_id));
-  for (const span of data.spans) { const parent = ids.has(span.parent_id) ? span.parent_id : null; children.set(parent, [...(children.get(parent) || []), span]); }
+  for (const span of data.spans) { const parent = ids.has(span.parent_id) ? span.parent_id : null; if (children.has(parent)) children.get(parent).push(span); else children.set(parent, [span]); }
   const ordered = [], placed = new Set();
-  const walk = (parent, depth) => { for (const span of children.get(parent) || []) { if (placed.has(span.span_id)) continue; placed.add(span.span_id); ordered.push([span, depth]); walk(span.span_id, depth + 1); } };
+  // With a list of its own and not by calling itself: agents that call agents can nest deeper than a browser lets a function.
+  const walk = (parent, depth) => {
+    const waiting = [];
+    const queue = (id, at) => { const kids = children.get(id) || []; for (let i = kids.length - 1; i >= 0; i--) waiting.push([kids[i], at]); };
+    queue(parent, depth);
+    while (waiting.length) {
+      const [span, at] = waiting.pop();
+      if (placed.has(span.span_id)) continue;
+      placed.add(span.span_id); ordered.push([span, at]); queue(span.span_id, at + 1);
+    }
+  };
   walk(null, 0);
   // Steps that name themselves or each other as parent hang from no root. Show them at the top level rather than lose them.
   for (const span of data.spans) if (!placed.has(span.span_id)) { placed.add(span.span_id); ordered.push([span, 0]); walk(span.span_id, 1); }
@@ -349,7 +359,7 @@ async function traceDetail(id) {
     ordered.map(([span, depth]) => {
       const left = (span.offset_us / total) * 100, width = Math.max(0.35, (span.duration_us / total) * 100);
       const row = pressable(h("div", { class: "row", onclick: () => select(span.span_id) },
-        h("div", { class: "label", title: shortName(span.name), style: `padding-left:${depth * 14}px` }, h("i", { class: `k ${span.kind}`, role: "img", "aria-label": kindName[span.kind] }), h("span", null, shortName(span.name)), (span.error || flagged.get(span.span_id)?.[0].severity >= 2) && h("em", { title: span.error ? null : flagged.get(span.span_id).map((f) => f.title).join("\n"), "aria-label": span.error ? null : "problem found" }, span.error ? "failed" : "!")),
+        h("div", { class: "label", title: shortName(span.name), style: `--depth:${Math.min(depth, 10)}` }, h("i", { class: `k ${span.kind}`, role: "img", "aria-label": kindName[span.kind] }), h("span", null, shortName(span.name)), (span.error || flagged.get(span.span_id)?.[0].severity >= 2) && h("em", { title: span.error ? null : flagged.get(span.span_id).map((f) => f.title).join("\n"), "aria-label": span.error ? null : "problem found" }, span.error ? "failed" : "!")),
         h("div", { class: "track" }, h("i", { class: `${span.kind}${span.error ? " err" : ""}`, style: `left:${left}%;width:${width}%` }), width < 82 && h("small", { style: left + width > 82 ? `right:${100 - left}%;padding:0 6px 0 0` : `left:${left + width}%` }, fmt.ms(span.duration_us / 1000)))));
       rows.set(span.span_id, row);
       return row;
