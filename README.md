@@ -72,15 +72,25 @@ The Admin page in the sidebar changes how Vigil behaves while it runs. Every cha
 - **Alerts.** Off until you give an address. From then on a critical issue that was not open before is sent there once, as JSON; see [Alerts](#alerts).
 - **Model prices.** The table used for cost, row by row. Change a price, add one for a model that showed up in traffic without a price, or go back to the built-in table. Runs already held are priced again on the spot.
 - **Ingest keys.** Create and revoke the keys `/v1/traces` asks for. A key is shown once, when it is made; Vigil keeps only its SHA-256 hash and last four characters, and compares keys without stopping at the first difference. With no keys, ingest is open, and the page says so.
+- **Admin keys.** Give each person who may change settings a key of their own, under their name; see [Who can reach it](#who-can-reach-it).
 - **Status.** Version, uptime, what ingest took in over the last minute and how many requests it refused, storage size, and the format versions of the settings file and the log.
-- **Audit trail.** Each change with its time and what it changed, such as `loop_repeats: 3 → 2`. Keys never appear in it.
+- **Audit trail.** Each change with its time, who made it and what it changed, such as `loop_repeats: 3 → 2`. Keys never appear in it.
 
-**Who can reach it.** Set `VIGIL_ADMIN_KEY` (16 characters or more) and every admin request must carry it; the page asks for it and keeps it for that browser tab only. Without it Vigil refuses to start on anything but a loopback address, and the admin API answers only requests addressed to localhost from its own page, which keeps other sites and DNS tricks out.
+### Who can reach it
+
+Set `VIGIL_ADMIN_KEY` (16 characters or more) and every admin request must carry it, or a person's own admin key; the page asks for one and keeps it for that browser tab only. With neither, Vigil refuses to start on anything but a loopback address, and the admin API answers only requests addressed to localhost from its own page, which keeps other sites and DNS tricks out.
 
 ```bash
 export VIGIL_ADMIN_KEY="$(openssl rand -hex 24)"   # keep it: the Admin page asks for it
 vigil serve --host 0.0.0.0
 ```
+
+The key in `VIGIL_ADMIN_KEY` is one key for everybody, so what is done with it is listed in the audit trail as done by the "shared admin key". For a trail that names people, make each of them a key under "Admin keys" on the Admin page. It is shown once, when it is made; Vigil keeps its SHA-256 hash, its last four characters and the name. No two keys may have the same name. A change made with Ada's key is listed as Ada's.
+
+- A person's key opens the Admin page, and where a read key is required it signs in to the dashboard as well: one sign-in, no second key to type, and the changes made in that browser carry the name.
+- From the first such key on, the admin API asks for a key on localhost too, and Vigil may be started on a network address without `VIGIL_ADMIN_KEY`. The last one cannot be revoked while the network could reach a server that has no other lock.
+- Revoking a key ends every sign-in made with it. If all of them are lost, start Vigil with `VIGIL_ADMIN_KEY` set and make new ones.
+- Everyone with an admin key may change everything, other people's keys included; there are no lesser roles.
 
 ### Who can see the runs
 
@@ -94,7 +104,7 @@ curl -H "Authorization: Bearer $VIGIL_READ_KEY" http://127.0.0.1:4319/api/meta
 
 A browser is asked for the key once and stays signed in for 30 days, until "Sign out", or until the key is taken out of the variable and Vigil restarted. It holds a signed cookie, not the key. Only the sign-in page with its script and styles is served without one. Scripts and Prometheus (`/metrics`) send the key as a bearer token.
 
-The three kinds of key are separate. An ingest key only sends runs, and ingest stays open until one exists, whether or not there is a read key. A read key shows everything, and marks issues resolved. Where `VIGIL_ADMIN_KEY` is set the admin API wants that key, which opens nothing else; where it is not, a read key is enough for it on localhost.
+The kinds of key are separate. An ingest key only sends runs, and ingest stays open until one exists, whether or not there is a read key. A read key shows everything, and marks issues resolved. The admin API wants an admin key where there is one: `VIGIL_ADMIN_KEY`, which opens nothing else, or a person's own, which also reads. Where there is none, a read key is enough for it on localhost.
 
 Vigil speaks plain HTTP, so on a network put it behind a proxy that adds TLS, or keys and runs can be read on the way.
 
@@ -118,7 +128,7 @@ Give an `http://` address on the Admin page and Vigil posts to it when a critica
 
 `text` is the field chat tools show, and `path` leads to the issue's runs when added to the dashboard's address. An issue is held back for ten seconds and looked at again, so a failure whose retry arrives in the next batch is not announced; while its run is unfinished it is held for up to two minutes. A message that is refused or finds nobody there is tried again, after 15 seconds at first and at most every 10 minutes, for as long as the issue is open. Redirects are not followed, and the audit trail names only the host, since a webhook's path is often its secret.
 
-The settings live beside the log: `settings.json` (retention, detectors, the alert address, key hashes), `prices.json` and `audit.jsonl`. Each is written to a temporary file and renamed into place, so a crash leaves the old file or the new one, never half of each. A settings file that does not pass the checks stops Vigil from starting, with a message naming the file, instead of running on guessed values. Limits saved here take precedence over `--max-traces` and `--max-disk-mb`.
+The settings live beside the log: `settings.json` (retention, detectors, the alert address, names and hashes of keys), `prices.json` and `audit.jsonl`. Each is written to a temporary file and renamed into place, so a crash leaves the old file or the new one, never half of each. A settings file that does not pass the checks stops Vigil from starting, with a message naming the file, instead of running on guessed values. Limits saved here take precedence over `--max-traces` and `--max-disk-mb`.
 
 ## How it works
 
@@ -154,7 +164,7 @@ On an Apple-silicon laptop, release build, one client sending one run per reques
 | Recovery | After `kill -9` and a log cut mid-record: 24,398 of 24,410 spans loaded, the one torn record dropped |
 | Start | 100,000 runs (700,000 spans, a 222 MB log) loaded and judged in 0.7 s |
 | Prune | 100,000 of 200,000 runs taken out of a 478 MB log in 1.3 to 2.7 s, while a client went on sending: its slowest request took 7, 12 and 19 ms in three tries, and the median one under 1 ms |
-| Binary | 4.3 MB |
+| Binary | 4.4 MB |
 
 These are single runs on one machine, not a benchmark suite.
 
@@ -166,7 +176,7 @@ vigil serve [--port 4319] [--host 127.0.0.1] [--data ./vigil-data] [--demo]
 vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 ```
 
-`VIGIL_ADMIN_KEY` in the environment protects the Admin page and `/api/admin`; it is required to listen on a non-loopback address. `VIGIL_INGEST_KEY` is read by `serve` and `send` when `--key` is not given. `VIGIL_READ_KEY` makes every page and the read API require a key.
+`VIGIL_ADMIN_KEY` in the environment protects the Admin page and `/api/admin`; it is required to listen on a non-loopback address, unless people have admin keys of their own. `VIGIL_INGEST_KEY` is read by `serve` and `send` when `--key` is not given. `VIGIL_READ_KEY` makes every page and the read API require a key.
 
 `vigil send` posts simulated runs to a running Vigil over HTTP, which is a quick way to check an installation end to end.
 
@@ -185,14 +195,14 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 | `GET /api/stream` | Server-sent events, one per run that changes |
 | `GET /metrics` | The same figures for Prometheus: what ingest took in, the log's size and health, open issues by severity, and each agent's runs, failures, findings, cost and 95th percentile over the last hour |
 
-With `VIGIL_READ_KEY` set, everything but ingest requires `Authorization: Bearer <read key>` or the cookie of a sign-in, and answers 401 otherwise.
+With `VIGIL_READ_KEY` set, everything but ingest requires `Authorization: Bearer <key>`, with a read key or a person's admin key, or the cookie of a sign-in, and answers 401 otherwise.
 
 | | |
 |---|---|
-| `POST /api/sign-in` | `{"key": "..."}`. Answers with the cookie that stands for the read key, or 401 when it is not one |
+| `POST /api/sign-in` | `{"key": "..."}`. Takes a read key or a person's admin key and answers with the cookie that stands for it, or 401 when it is neither |
 | `POST /api/sign-out` | Takes the cookie away again |
 
-The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <key>` or `x-vigil-admin-key: <key>`. Bodies are JSON; a field Vigil does not know is refused, not ignored.
+The admin API. With `VIGIL_ADMIN_KEY` set, or once someone has an admin key, send one as `Authorization: Bearer <key>` or `x-vigil-admin-key: <key>`. Bodies are JSON; a field Vigil does not know is refused, not ignored.
 
 | | |
 |---|---|
@@ -210,7 +220,9 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 | `DELETE /api/admin/prices` | Back to the built-in table |
 | `POST /api/admin/keys` | `{"name": "production exporter"}`. The answer holds the new key, the only time it is given |
 | `DELETE /api/admin/keys/{id}` | Revokes a key |
-| `GET /api/admin/audit?limit=100` | The audit trail, newest first |
+| `POST /api/admin/people` | `{"name": "Ada Obi"}`. Makes that person's admin key; the answer holds it, the only time it is given |
+| `DELETE /api/admin/people/{id}` | Revokes a person's admin key and signs them out |
+| `GET /api/admin/audit?limit=100` | The audit trail, newest first. `by` is who made the change, and is left out where no key was asked for |
 
 ## Tests
 
@@ -218,22 +230,22 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 cargo test
 ```
 
-168 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+172 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, a prune that leaves the log holding only what remains, and the longest a batch waits while a large log is pruned; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 and HMAC against their published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
 
-The read key is tested on every route found in the source: each is refused without the key. So are the cookie (run out, altered, or made with a key since taken away), signing in and out, and the live stream.
+The read key is tested on every route found in the source: each is refused without the key. So are the cookie (run out, altered, or made with a key since taken away), signing in and out, and the live stream. Admin keys are tested with two people who change settings with keys of their own and are each named in the trail, before and after a restart, and with one who signs in, changes something from the page, and is shut out once the key is revoked.
 
 Alerts are tested against a listener on the same machine: a new critical issue announced once, a failure whose retry arrives held back, a message refused or redirected and tried again, nothing sent while alerts are off or for issues from before a restart, and no webhook path in the audit trail or an error.
 
-Ten of them run the built binary itself: `serve` on a port the system picks or on an IPv6 address, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, even one sent the moment it is up, with or without anyone reading its output and with a client stalled halfway through a request; help and the version; each mistake on the command line named with a non-zero exit; a read key from the environment asked for, and refused when it is too short; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
+Eleven of them run the built binary itself: `serve` on a port the system picks or on an IPv6 address, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, even one sent the moment it is up, with or without anyone reading its output and with a client stalled halfway through a request; help and the version; each mistake on the command line named with a non-zero exit; a read key from the environment asked for, and refused when it is too short; a server on a network address that only people's own admin keys open; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
 
 ## Limits
 
 - All runs held are also kept in memory, so one node holds what fits in RAM (`--max-traces` caps it). There is no clustering.
 - Ingest is OTLP over HTTP only; gRPC is not implemented.
 - The dashboard is open to anyone who can reach it until `VIGIL_READ_KEY` is set. A read key shows the runs of every agent; there is no narrower one. Signing out clears the browser's cookie; to end a sign-in from the server's side, take its key away.
-- There is one admin key and no user accounts, so the audit trail says what changed and when, not who changed it.
+- Admin keys have names but no roles: each of them may change everything. The audit trail covers the Admin page; marking an issue resolved is not in it.
 - Alerts are sent over plain HTTP, since the binary carries no TLS. To reach an https webhook, point Vigil at something nearby that passes the message on. An alert still waiting when the server stops is not sent after the restart.
 - Pruning needs free disk space for the part of the log that stays, until the old segments are replaced.
 - The built-in price table covers current Claude models; add others on the Admin page.

@@ -666,8 +666,12 @@ async function models() {
 // ---------- admin ----------
 // Settings that change how Vigil behaves. Every section saves by itself, so an edit in one is not lost when another is saved.
 const adminUi = { key: sessionStorage.getItem("vigil-admin-key") || "", timer: 0 };
+function useAdminKey(key) {
+  adminUi.key = key;
+  if (key) sessionStorage.setItem("vigil-admin-key", key); else sessionStorage.removeItem("vigil-admin-key");
+}
 async function adminCall(method, path, body) {
-  const headers = {};
+  const headers = { "x-vigil-page": "1" }; // what tells this page from another that made the browser send its cookie
   if (adminUi.key) headers.authorization = `Bearer ${adminUi.key}`;
   if (body !== undefined) headers["content-type"] = "application/json";
   const response = await reach(`/api/admin/${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -711,12 +715,12 @@ function removalText(removal, verb) {
 
 function adminLock(message) {
   const key = h("input", { type: "password", placeholder: "Admin key", "aria-label": "Admin key", autocomplete: "off", spellcheck: "false" });
-  const unlock = () => { adminUi.key = key.value.trim(); sessionStorage.setItem("vigil-admin-key", adminUi.key); render(); };
+  const unlock = () => { useAdminKey(key.value.trim()); render(); };
   key.addEventListener("keydown", (event) => { if (event.key === "Enter") unlock(); });
   return h("div", { class: "card verdict quiet lock" },
     h("div", { class: "eyebrow" }, "Admin key needed"),
-    h("h2", null, "This server was started with an admin key. Enter it to see and change the settings."),
-    h("div", { class: "basis" }, h("p", null, "The key is the value of VIGIL_ADMIN_KEY on the server. It is kept for this browser tab only and sent with each admin request."),
+    h("h2", null, "Enter your admin key to see and change the settings."),
+    h("div", { class: "basis" }, h("p", null, "It is the key that was made for you on this page, or else the value of VIGIL_ADMIN_KEY on the server. It is kept for this browser tab only and sent with each admin request."),
       h("div", { class: "picker" }, key, h("button", { class: "btn primary", type: "button", onclick: unlock }, "Unlock"))),
     adminUi.key && note("err", message));
 }
@@ -736,7 +740,7 @@ function adminStatus(state) {
       h("dt", null, "Loaded at start"), h("dd", null, `${several(st.recovered.spans, "step", "steps")} read back from the log` + (st.recovered.torn_bytes ? `, ${whole(st.recovered.torn_bytes)} bytes of an unfinished write dropped` : "") + (st.recovered.damaged_segments ? `, ${several(st.recovered.damaged_segments, "damaged segment", "damaged segments")} partly skipped` : "")),
       h("dt", null, "Taken in since start"), h("dd", null, `${several(intake.spans_total, "step", "steps")} in ${several(intake.batches_total, "batch", "batches")}`),
       h("dt", null, "Ingest refused"), h("dd", null, intake.refused_total ? `${several(intake.refused_total, "request", "requests")} with a missing or wrong key since start` : "none since start"),
-      h("dt", null, "Admin access"), h("dd", null, state.access.admin_key ? ["Protected by the admin key. ", h("button", { class: "linkish", type: "button", onclick: () => { adminUi.key = ""; sessionStorage.removeItem("vigil-admin-key"); render(); } }, "Lock this tab")] : `Open to this machine only. Set ${state.access.key_variable} on the server to require a key; Vigil will not listen on a network address without one.`)),
+      h("dt", null, "Admin access"), h("dd", null, state.access.admin_key ? [state.access.your_key ? `You are ${state.access.you}. ` : "You are using the key all admins share. ", adminUi.key && h("button", { class: "linkish", type: "button", onclick: () => { useAdminKey(""); render(); } }, "Lock this tab")] : `Open to this machine only. Set ${state.access.key_variable} on the server to require a key; Vigil will not listen on a network address without one.`)),
   ];
 }
 
@@ -918,6 +922,46 @@ function adminPrices(state, apply, flash) {
   ];
 }
 
+// What is shown once when a key has been made: the key, a button that copies it, and what to do with it.
+function newKey(made, ...advice) {
+  const secret = h("code", { class: "secret num", tabindex: 0 }, made.key);
+  const copy = h("button", { class: "btn", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(made.key); copy.textContent = "Copied"; } catch { getSelection().selectAllChildren(secret); copy.textContent = "Selected: copy it now"; } } }, "Copy");
+  return h("div", { class: "note ok keybox", role: "status" }, h("b", null, `Key for ${made.name}`), h("div", { class: "inline" }, secret, copy),
+    h("span", null, "This is the only time the key is shown. Vigil keeps a hash of it, not the key. "), advice);
+}
+function keyTable(keys, prefix, you, revoke) {
+  return h("div", { class: "scroll" }, h("table", { class: "small" }, h("thead", null, h("tr", null, h("th", null, "Name"), h("th", null, "Key"), h("th", null, "Created"), h("th", null, "Last used"), h("th", null, ""))),
+    h("tbody", null, keys.map((key) => h("tr", null, h("td", { style: "font-weight:550" }, key.name, key.id === you && h("span", { class: "tag", style: "margin-left:8px" }, "you")), h("td", { class: "num" }, `${prefix}…${key.hint}`), h("td", { title: fmt.clock(key.created_ms, true) }, fmt.ago(key.created_ms)), h("td", null, key.last_used_ms ? fmt.ago(key.last_used_ms) : "not since start"),
+      h("td", { class: "r" }, twice("Revoke", "Press again to revoke", (button) => revoke(key, button), "linkish")))))));
+}
+
+function adminPeople(state, apply, flash) {
+  const access = state.access;
+  const out = h("div", { class: "result" }, flash);
+  const name = h("input", { type: "text", placeholder: "Whose key this will be, e.g. Ada Obi", maxlength: 60, "aria-label": "Name of the person" });
+  const create = h("button", { class: "btn primary", type: "button", onclick: () => during(create, out, async () => {
+    if (!name.value.trim()) throw new Error("Give the person's name: it is what the audit trail will say.");
+    const made = await adminCall("POST", "people", { name: name.value.trim() });
+    // From the first key on this page asks for one, so the tab it was made in goes on with that.
+    const first = !access.admin_key;
+    if (first) useAdminKey(made.key);
+    apply(first ? await adminCall("GET", "state") : made.state, "people", newKey(made, h("span", null, `${first ? "This page asks for an admin key from now on, and this tab is using the new one. " : ""}It opens the Admin page, and where a read key is required it signs in to the dashboard too.`)));
+  }) }, "Create key");
+  name.addEventListener("keydown", (event) => { if (event.key === "Enter") create.click(); });
+  const revoke = (key, button) => during(button, out, async () => {
+    const next = await adminCall("DELETE", `people/${key.id}`);
+    if (key.id === access.your_key) { useAdminKey(""); return render(); }
+    apply(next, "people", note("ok", `Revoked ${key.name}'s key. It is refused from now on, and whoever signed in with it is signed out.`));
+  });
+  return [
+    !access.admin_key ? note("warn", h("b", null, "The audit trail cannot say who made a change"), "Anyone using this machine can change the settings without a key. Give each person a key of their own; from the first one on, this page asks for a key.")
+      : access.shared_key ? h("p", { class: "hint" }, "Each change is listed in the audit trail under the name on the key it was made with. The value of VIGIL_ADMIN_KEY works too, but is listed as the shared admin key, whoever used it.")
+        : h("p", { class: "hint" }, "Each change is listed in the audit trail under the name on the key it was made with. If every key is lost, start Vigil with VIGIL_ADMIN_KEY set and make new ones."),
+    access.people.length > 0 && keyTable(access.people, "vga_", access.your_key, revoke),
+    h("div", { class: "inline grow" }, name, create), out,
+  ];
+}
+
 function adminKeys(state, apply, flash) {
   const ingest = state.ingest;
   const out = h("div", { class: "result" }, flash);
@@ -925,28 +969,23 @@ function adminKeys(state, apply, flash) {
   const create = h("button", { class: "btn primary", type: "button", onclick: () => during(create, out, async () => {
     if (!name.value.trim()) throw new Error("Give the key a name, so you can tell it from the others later.");
     const made = await adminCall("POST", "keys", { name: name.value.trim() });
-    const secret = h("code", { class: "secret num", tabindex: 0 }, made.key);
-    const copy = h("button", { class: "btn", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(made.key); copy.textContent = "Copied"; } catch { getSelection().selectAllChildren(secret); copy.textContent = "Selected: copy it now"; } } }, "Copy");
-    apply(made.state, "keys", h("div", { class: "note ok keybox", role: "status" }, h("b", null, `Key for ${made.name}`), h("div", { class: "inline" }, secret, copy),
-      h("span", null, "This is the only time the key is shown. Vigil keeps a hash of it, not the key. Send it as "), h("code", null, "Authorization: Bearer <key>"), h("span", null, " or "), h("code", null, "x-vigil-key: <key>"), h("span", null, ".")));
+    apply(made.state, "keys", newKey(made, h("span", null, "Send it as "), h("code", null, "Authorization: Bearer <key>"), h("span", null, " or "), h("code", null, "x-vigil-key: <key>"), h("span", null, ".")));
   }) }, "Create key");
   name.addEventListener("keydown", (event) => { if (event.key === "Enter") create.click(); });
   return [
     ingest.open
       ? note("warn", h("b", null, "Ingest is open"), "No ingest key exists, so anyone who can reach /v1/traces can send traces. Create a key and ingest will require one from then on.")
       : note("info", h("b", null, "Ingest requires a key"), ingest.keys.length ? `Requests to /v1/traces must carry ${ingest.keys.length === 1 ? "the key" : `one of the ${ingest.keys.length} keys`} below` + (ingest.flag_key ? ", or the key the server was started with." : ".") : "Requests to /v1/traces must carry the key the server was started with (--key or VIGIL_INGEST_KEY). Keys created here work beside it."),
-    ingest.keys.length > 0 && h("div", { class: "scroll" }, h("table", { class: "small" }, h("thead", null, h("tr", null, h("th", null, "Name"), h("th", null, "Key"), h("th", null, "Created"), h("th", null, "Last used"), h("th", null, ""))),
-      h("tbody", null, ingest.keys.map((key) => h("tr", null, h("td", { style: "font-weight:550" }, key.name), h("td", { class: "num" }, `vgl_…${key.hint}`), h("td", { title: fmt.clock(key.created_ms, true) }, fmt.ago(key.created_ms)), h("td", null, key.last_used_ms ? fmt.ago(key.last_used_ms) : "not since start"),
-        h("td", { class: "r" }, twice("Revoke", "Press again to revoke", (button) => during(button, out, async () => apply(await adminCall("DELETE", `keys/${key.id}`), "keys", note("ok", `Revoked ${key.name}. Requests that carry it are refused from now on.`))), "linkish"))))))),
+    ingest.keys.length > 0 && keyTable(ingest.keys, "vgl_", null, (key, button) => during(button, out, async () => apply(await adminCall("DELETE", `keys/${key.id}`), "keys", note("ok", `Revoked ${key.name}. Requests that carry it are refused from now on.`)))),
     h("div", { class: "inline grow" }, name, create), out,
   ];
 }
 
 function adminAudit(state) {
-  const words = { "detectors.update": "Detectors changed", "retention.update": "Retention changed", "retention.prune": "Pruned", "prices.update": "Prices changed", "prices.reset": "Prices reset", "alerts.update": "Alerts changed", "key.create": "Ingest key created", "key.revoke": "Ingest key revoked" };
+  const words = { "detectors.update": "Detectors changed", "retention.update": "Retention changed", "retention.prune": "Pruned", "prices.update": "Prices changed", "prices.reset": "Prices reset", "alerts.update": "Alerts changed", "key.create": "Ingest key created", "key.revoke": "Ingest key revoked", "admin.create": "Admin key created", "admin.revoke": "Admin key revoked" };
   if (!state.audit.length) return [h("div", { class: "empty" }, h("b", null, "No changes yet"), "Every change made on this page is listed here, and kept in audit.jsonl in the data folder.")];
-  return [h("div", { class: "scroll" }, h("table", { class: "small audit" }, h("thead", null, h("tr", null, h("th", null, "When"), h("th", null, "Change"), h("th", null, "Detail"))),
-    h("tbody", null, state.audit.map((entry) => h("tr", null, h("td", { class: "num", title: new Date(entry.at_ms).toISOString() }, fmt.clock(entry.at_ms, true)), h("td", { style: "font-weight:550" }, words[entry.action] || entry.action), h("td", { class: "wrap" }, entry.detail))))))];
+  return [h("div", { class: "scroll" }, h("table", { class: "small audit" }, h("thead", null, h("tr", null, h("th", null, "When"), h("th", null, "Who"), h("th", null, "Change"), h("th", null, "Detail"))),
+    h("tbody", null, state.audit.map((entry) => h("tr", null, h("td", { class: "num", title: new Date(entry.at_ms).toISOString() }, fmt.clock(entry.at_ms, true)), h("td", { class: entry.by ? "who" : "who quiet", title: entry.by ? null : "No admin key was asked for" }, entry.by || "not recorded"), h("td", { style: "font-weight:550" }, words[entry.action] || entry.action), h("td", { class: "wrap" }, entry.detail))))))];
 }
 
 async function admin() {
@@ -974,7 +1013,8 @@ async function admin() {
     section("alerts", "Alerts", "who hears of a new critical issue", adminAlerts),
     section("prices", "Model prices", "what a model call costs", adminPrices),
     section("keys", "Ingest keys", "who may send traces", adminKeys),
-    section("audit", "Audit trail", "the latest 50 changes", adminAudit),
+    section("people", "Admin keys", "who may change these settings", adminPeople),
+    section("audit", "Audit trail", "who changed what, the latest 50", adminAudit),
   ];
   adminUi.timer = setInterval(async () => {
     if (!parts.status.body.isConnected) return clearInterval(adminUi.timer);
@@ -1097,7 +1137,7 @@ document.getElementById("sign-out").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
   // The admin key goes with it: whoever sits down here next should find neither.
-  try { await reach("/api/sign-out", { method: "POST" }); sessionStorage.removeItem("vigil-admin-key"); location.reload(); } catch { button.disabled = false; }
+  try { await reach("/api/sign-out", { method: "POST" }); useAdminKey(""); location.reload(); } catch { button.disabled = false; }
 });
 state.filters = readFilters("");
 addEventListener("hashchange", route);

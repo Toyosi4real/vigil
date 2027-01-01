@@ -5,9 +5,12 @@
 //! and gets a cookie in return, which also covers what cannot carry a header: the page itself and the live stream. The
 //! cookie holds when it runs out and a signature made with the key, so sign-ins outlive a restart without being stored
 //! anywhere, and taking a key away ends every sign-in made with it.
+//!
+//! Someone with an admin key of their own signs in with that, in the same place and the same way. Such a sign-in also
+//! says who it is, which the admin API goes by.
 
 use crate::api::{asset, bearer, App};
-use crate::engine::now_ns;
+use crate::engine::{now_ns, Person};
 use crate::keys::{digest, hex, hmac, same, sha256};
 use axum::body::Bytes;
 use axum::extract::{Request, State};
@@ -47,17 +50,27 @@ impl Readers {
         self.0.is_empty()
     }
 
-    /// The digest of the read key that was sent. All are compared every time, so the time taken tells nothing.
-    fn holder(&self, given: &str) -> Option<&[u8; 32]> {
-        let sent = sha256(given.as_bytes());
-        self.0.iter().fold(None, |found, key| if same(&sent, key) { Some(key) } else { found })
-    }
-
     /// Whether the request carries a read key, or the cookie of a sign-in with one that has not run out.
     fn admits(&self, headers: &HeaderMap, now_s: u64) -> bool {
-        bearer(headers).is_some_and(|given| self.holder(given).is_some())
-            || self.0.iter().any(|key| cookies(headers, &cookie_name(key)).any(|value| valid(key, value, now_s)))
+        bearer(headers).is_some_and(|given| holder(self.0.iter(), given).is_some()) || self.0.iter().any(|key| signed_in(key, headers, now_s))
     }
+}
+
+/// Which of `keys`, all of them digests, was sent. Each is compared every time, so the time taken tells nothing.
+fn holder<'a>(keys: impl Iterator<Item = &'a [u8; 32]>, given: &str) -> Option<&'a [u8; 32]> {
+    let sent = sha256(given.as_bytes());
+    keys.fold(None, |found, key| if same(&sent, key) { Some(key) } else { found })
+}
+
+/// Whether the request carries the cookie of a sign-in with this key that has not run out.
+pub fn signed_in(key: &[u8; 32], headers: &HeaderMap, now_s: u64) -> bool {
+    cookies(headers, &cookie_name(key)).any(|value| valid(key, value, now_s))
+}
+
+/// The person whose key was sent, among those who have one of their own.
+pub fn named<'a>(people: &'a [Person], given: &str) -> Option<&'a Person> {
+    let key = holder(people.iter().map(|person| &person.digest), given)?;
+    people.iter().find(|person| person.digest == *key)
 }
 
 /// Browsers share a host's cookies between its ports. A name that depends on the key keeps two servers on one machine
@@ -81,7 +94,7 @@ fn valid(key: &[u8; 32], value: &str, now_s: u64) -> bool {
     same(&signature(key, until), &signed) && now_s < until
 }
 
-fn now_s() -> u64 {
+pub fn now_s() -> u64 {
     now_ns() / 1_000_000_000
 }
 
@@ -92,9 +105,11 @@ pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) ->
     if app.read.open() || path.starts_with("/v1/") || OPEN.contains(&path) {
         return next.run(request).await;
     }
-    // The admin key does more than a read key, and a request has room for only one.
-    let admin = path.starts_with("/api/admin/") && app.admin.is_some() && crate::admin::allowed(app.admin.as_ref(), request.headers()).is_ok();
-    let mut response = if admin || app.read.admits(request.headers(), now_s()) {
+    let (headers, people) = (request.headers(), app.engine.people());
+    // The shared admin key does more than a read key, and a request has room for only one.
+    let admin = path.starts_with("/api/admin/") && crate::admin::locked(app.admin.as_ref(), &people) && crate::admin::allowed(app.admin.as_ref(), &people, headers, now_s()).is_ok();
+    let person = || bearer(headers).is_some_and(|given| named(&people, given).is_some()) || people.iter().any(|person| signed_in(&person.digest, headers, now_s()));
+    let mut response = if admin || app.read.admits(headers, now_s()) || person() {
         next.run(request).await
     } else {
         let mut refusal = if path.starts_with("/api/") || path == "/metrics" {
@@ -124,7 +139,7 @@ pub struct Given {
     key: String,
 }
 
-/// Takes a read key and answers with the cookie that stands for it.
+/// Takes a read key, or a person's admin key, and answers with the cookie that stands for it.
 pub async fn sign_in(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     let given: Given = match crate::admin::read(&headers, &body) {
         Ok(given) => given,
@@ -133,8 +148,9 @@ pub async fn sign_in(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
     if app.read.open() {
         return crate::api::problem(StatusCode::CONFLICT, format!("this server has no read key, so there is nothing to sign in to. Set {KEY_VARIABLE} to require one"));
     }
-    let Some(key) = app.read.holder(given.key.trim()) else {
-        return crate::api::problem(StatusCode::UNAUTHORIZED, "That is not a read key of this server.");
+    let people = app.engine.people();
+    let Some(key) = holder(app.read.0.iter().chain(people.iter().map(|person| &person.digest)), given.key.trim()) else {
+        return crate::api::problem(StatusCode::UNAUTHORIZED, "That is not a read key of this server, nor anyone's admin key.");
     };
     let until = now_s() + SIGNED_IN_S;
     let line = cookie(key, &format!("{until}.{}", hex(&signature(key, until))), SIGNED_IN_S, &headers);
@@ -144,7 +160,7 @@ pub async fn sign_in(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
 /// Takes this browser's cookie away.
 pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let mut response = Json(json!({ "ok": true })).into_response();
-    for key in &app.read.0 {
+    for key in app.read.0.iter().chain(app.engine.people().iter().map(|person| &person.digest)) {
         if let Ok(line) = HeaderValue::from_str(&cookie(key, "", 0, &headers)) {
             response.headers_mut().append(header::SET_COOKIE, line);
         }
@@ -299,6 +315,44 @@ mod tests {
         assert_eq!(post("/api/sign-out", "", "").await.0, 401, "another site's page, whose requests come without the cookie, signs nobody out");
         let (status, line) = post("/api/sign-out", "", &cookie).await;
         assert!(status == 200 && line.unwrap().contains("=; Path=/; Max-Age=0;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_with_an_admin_key_signs_in_with_it_and_is_known_by_name_until_it_is_revoked() {
+        let (_, dir, engine) = serve("sign-in-named", None, None).await;
+        let (saved, key) = engine.add_person("Ada", None).unwrap();
+        let base = listen_reading(engine.clone(), Some(ADMIN), None, KEY).await;
+        let sign_in = |key: &str| {
+            let (url, body) = (format!("{base}/api/sign-in"), json!({ "key": key }).to_string());
+            async move {
+                tokio::task::spawn_blocking(move || match ureq::post(&url).set("content-type", "application/json").send_string(&body) {
+                    Ok(answer) => answer.header("set-cookie").and_then(|line| line.split(';').next()).map(str::to_string),
+                    Err(ureq::Error::Status(401, _)) => None,
+                    Err(other) => panic!("{other}"),
+                }).await.unwrap()
+            }
+        };
+        assert_eq!(sign_in(ADMIN).await, None, "the shared admin key is for the admin API only");
+        let (hers, readers) = (sign_in(&key).await.unwrap(), sign_in(KEY).await.unwrap());
+        let (state, meta) = (format!("{base}/api/admin/state"), format!("{base}/api/meta"));
+        // One sign-in opens the runs and the Admin page, and what she changes there carries her name.
+        assert_eq!(call("GET", meta.clone(), &[("cookie", &hers)], None).await.0, 200);
+        let page = [("cookie", hers.as_str()), ("x-vigil-page", "1")];
+        assert_eq!(call("GET", state.clone(), &page, None).await.1["access"]["you"], "Ada");
+        let (status, now) = call("DELETE", format!("{base}/api/admin/alerts"), &page, None).await;
+        assert_eq!((status, now["audit"][0]["by"].as_str()), (200, Some("Ada")));
+        // A browser sends the cookie along with what another page on this host asks for, but not the header.
+        assert_eq!(call("DELETE", format!("{base}/api/admin/alerts"), &[("cookie", &hers)], None).await.0, 401);
+        // Someone who signed in to read does not get to change anything.
+        assert_eq!(call("GET", state.clone(), &[("cookie", &readers), ("x-vigil-page", "1")], None).await.0, 401);
+        // Her key works for a program as well. Once it is revoked, neither it nor the sign-in does.
+        let bearer = format!("Bearer {key}");
+        assert_eq!(call("GET", meta.clone(), &[("authorization", &bearer)], None).await.0, 200);
+        engine.remove_person(&saved.id, false, None).unwrap();
+        assert_eq!(call("GET", meta.clone(), &[("authorization", &bearer)], None).await.0, 401);
+        assert_eq!(call("GET", meta, &page, None).await.0, 401);
+        assert_eq!(call("GET", state, &page, None).await.0, 401);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

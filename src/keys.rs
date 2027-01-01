@@ -89,12 +89,14 @@ pub fn digest(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// What every ingest key Vigil makes starts with, so one found in a log or a config file can be recognised.
+/// What every ingest key Vigil makes starts with, and every admin key, so one found in a log or a config file can be
+/// recognised.
 pub const PREFIX: &str = "vgl_";
+pub const ADMIN_PREFIX: &str = "vga_";
 
-/// A new ingest key: the prefix and 192 random bits as hexadecimal.
-pub fn generate() -> String {
-    format!("{PREFIX}{}", hex(&random()))
+/// A new key: the prefix and 192 random bits as hexadecimal.
+pub fn generate(prefix: &str) -> String {
+    format!("{prefix}{}", hex(&random()))
 }
 
 fn random() -> [u8; 24] {
@@ -123,7 +125,7 @@ mod tests {
 
     #[test]
     fn a_new_key_is_long_unlike_the_last_one_and_its_digest_reads_back() {
-        let (first, second) = (generate(), generate());
+        let (first, second) = (generate(PREFIX), generate(PREFIX));
         assert!(first.starts_with(PREFIX) && first.len() == PREFIX.len() + 48, "{first}");
         assert!(first[PREFIX.len()..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(first, second);

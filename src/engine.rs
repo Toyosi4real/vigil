@@ -3,9 +3,9 @@
 use crate::detect::{detect, Finding, Limits, DETECTORS};
 use crate::model::{Call, Kind, Span, Summary};
 use crate::pricing::{Price, Prices};
-use crate::keys::{digest, generate, hex, same, sha256};
+use crate::keys::{digest, generate, hex, same, sha256, ADMIN_PREFIX, PREFIX};
 use crate::alerts::{self, Delivery, Outbox};
-use crate::settings::{changes, key_name, write_atomically, Alerts, Audit, Entry, IngestKey, Retention, Settings, MOST_KEYS};
+use crate::settings::{changes, key_name, person_name, write_atomically, Alerts, Audit, Entry, Retention, SavedKey, Settings, MOST_KEYS};
 use crate::wal::{Replay, Wal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -86,8 +86,31 @@ pub struct Tuning {
     pub max_age_ns: Option<u64>,
     /// The digest of every saved ingest key, with the key's id.
     ingest: Vec<(String, [u8; 32])>,
+    people: Vec<Person>,
     /// Where new critical issues are announced, if anywhere.
     alerts: Option<String>,
+}
+
+/// Someone with an admin key of their own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub digest: [u8; 32],
+}
+
+/// Why a change was not made: it does not go with how things stand, or it could not be saved.
+#[derive(Debug, PartialEq)]
+pub enum Refused {
+    Conflict(String),
+    Failed(String),
+}
+
+/// A new key as it is saved, and the key itself.
+fn new_key(name: &str, prefix: &str) -> (SavedKey, String) {
+    let secret = generate(prefix);
+    let hash = sha256(secret.as_bytes());
+    (SavedKey { id: hex(&hash[..6]), name: name.to_string(), hash: hex(&hash), hint: secret[secret.len() - 4..].to_string(), created_ms: now_ns() / 1_000_000 }, secret)
 }
 
 impl Tuning {
@@ -99,6 +122,7 @@ impl Tuning {
             max_disk_bytes: settings.retention.max_disk_mb.map(|mb| mb.saturating_mul(1024 * 1024)).unwrap_or(config.max_disk_bytes),
             max_age_ns: settings.retention.max_age_hours.map(|hours| hours.saturating_mul(HOUR_NS)),
             ingest: settings.ingest_keys.iter().filter_map(|key| Some((key.id.clone(), digest(&key.hash)?))).collect(),
+            people: settings.admin_keys.iter().filter_map(|key| Some(Person { id: key.id.clone(), name: key.name.clone(), digest: digest(&key.hash)? })).collect(),
             alerts: settings.alerts.as_ref().map(|alerts| alerts.url.clone()),
         }
     }
@@ -257,7 +281,7 @@ pub struct Engine {
     refused: AtomicU64,
     /// Why the log could not be looked after the last time that was tried.
     trouble: Mutex<Option<String>>,
-    /// When each saved ingest key last let a request in, in Unix milliseconds. Not kept across restarts.
+    /// When each saved key last let a request in, in Unix milliseconds. Not kept across restarts.
     used: Mutex<HashMap<String, u64>>,
     /// New critical issues that have not been announced yet.
     outbox: Mutex<Outbox>,
@@ -777,7 +801,7 @@ impl Engine {
     }
 
     /// Saves where new critical issues are announced, or with `None` turns alerts off.
-    pub fn set_alerts(&self, url: Option<&str>) -> Result<(), String> {
+    pub fn set_alerts(&self, url: Option<&str>, by: Option<&str>) -> Result<(), String> {
         if let Some(url) = url {
             alerts::address(url)?;
         }
@@ -789,7 +813,7 @@ impl Engine {
         self.outbox.lock().unwrap().clear();
         drop(settings);
         // The path of a webhook is often its secret, so the trail names only the host.
-        self.record("alerts.update", url.map(|url| format!("new critical issues are announced to {}", alerts::host(url))).unwrap_or_else(|| "turned off".into()));
+        self.record("alerts.update", url.map(|url| format!("new critical issues are announced to {}", alerts::host(url))).unwrap_or_else(|| "turned off".into()), by);
         Ok(())
     }
 
@@ -850,35 +874,37 @@ impl Engine {
     }
 
     /// The saved ingest keys, each with when it last let a request in since this server started.
-    pub fn ingest_keys(&self) -> Vec<(IngestKey, Option<u64>)> {
+    pub fn ingest_keys(&self) -> Vec<(SavedKey, Option<u64>)> {
         let keys = self.settings.lock().unwrap().ingest_keys.clone();
+        self.with_use(keys)
+    }
+
+    fn with_use(&self, keys: Vec<SavedKey>) -> Vec<(SavedKey, Option<u64>)> {
         let used = self.used.lock().unwrap();
         keys.into_iter().map(|key| { let last = used.get(&key.id).copied(); (key, last) }).collect()
     }
 
     /// Makes an ingest key and saves its digest. The key itself is returned this once and kept nowhere.
-    pub fn create_key(&self, name: &str) -> Result<(IngestKey, String), String> {
+    pub fn create_key(&self, name: &str, by: Option<&str>) -> Result<(SavedKey, String), String> {
         key_name(name)?;
         let mut settings = self.settings.lock().unwrap();
         if settings.ingest_keys.len() >= MOST_KEYS {
             return Err(format!("{MOST_KEYS} ingest keys exist already; revoke one first"));
         }
-        let secret = generate();
-        let hash = sha256(secret.as_bytes());
-        let key = IngestKey { id: hex(&hash[..6]), name: name.to_string(), hash: hex(&hash), hint: secret[secret.len() - 4..].to_string(), created_ms: now_ns() / 1_000_000 };
+        let (key, secret) = new_key(name, PREFIX);
         let mut next = settings.clone();
         next.ingest_keys.push(key.clone());
         next.save(&self.config.dir)?;
         *settings = next;
-        self.tuning.write().unwrap().ingest.push((key.id.clone(), hash));
+        self.tuning.write().unwrap().ingest.push((key.id.clone(), sha256(secret.as_bytes())));
         let first = settings.ingest_keys.len() == 1;
         drop(settings);
-        self.record("key.create", format!("{} (ends in {}){}", key.name, key.hint, if first { "; ingest now requires a key" } else { "" }));
+        self.record("key.create", format!("{} (ends in {}){}", key.name, key.hint, if first { "; ingest now requires a key" } else { "" }), by);
         Ok((key, secret))
     }
 
     /// Revokes an ingest key: requests carrying it are refused from now on. `Ok(false)` when there is no such key.
-    pub fn revoke_key(&self, id: &str) -> Result<bool, String> {
+    pub fn revoke_key(&self, id: &str, by: Option<&str>) -> Result<bool, String> {
         let mut settings = self.settings.lock().unwrap();
         let Some(key) = settings.ingest_keys.iter().find(|key| key.id == id).cloned() else { return Ok(false) };
         let mut next = settings.clone();
@@ -889,8 +915,61 @@ impl Engine {
         self.used.lock().unwrap().remove(id);
         let last = settings.ingest_keys.is_empty();
         drop(settings);
-        self.record("key.revoke", format!("{} (ends in {}){}", key.name, key.hint, if last { "; no saved keys are left" } else { "" }));
+        self.record("key.revoke", format!("{} (ends in {}){}", key.name, key.hint, if last { "; no saved keys are left" } else { "" }), by);
         Ok(true)
+    }
+
+    /// Everyone who has an admin key of their own.
+    pub fn people(&self) -> Vec<Person> {
+        self.tuning.read().unwrap().people.clone()
+    }
+
+    /// Takes note that a person's key was just used.
+    pub fn seen(&self, id: &str) {
+        self.used.lock().unwrap().insert(id.to_string(), now_ns() / 1_000_000);
+    }
+
+    /// The saved admin keys, each with when it was last used since this server started.
+    pub fn admin_keys(&self) -> Vec<(SavedKey, Option<u64>)> {
+        let keys = self.settings.lock().unwrap().admin_keys.clone();
+        self.with_use(keys)
+    }
+
+    /// Makes an admin key for the person called `name`. The key itself is returned this once and kept nowhere.
+    pub fn add_person(&self, name: &str, by: Option<&str>) -> Result<(SavedKey, String), Refused> {
+        let mut settings = self.settings.lock().unwrap();
+        person_name(name, settings.admin_keys.iter().map(|key| key.name.as_str())).map_err(Refused::Conflict)?;
+        if settings.admin_keys.len() >= MOST_KEYS {
+            return Err(Refused::Conflict(format!("{MOST_KEYS} admin keys exist already; revoke one first")));
+        }
+        let (key, secret) = new_key(name, ADMIN_PREFIX);
+        let mut next = settings.clone();
+        next.admin_keys.push(key.clone());
+        next.save(&self.config.dir).map_err(Refused::Failed)?;
+        *settings = next;
+        self.tuning.write().unwrap().people.push(Person { id: key.id.clone(), name: key.name.clone(), digest: sha256(secret.as_bytes()) });
+        drop(settings);
+        self.record("admin.create", format!("{} (ends in {})", key.name, key.hint), by);
+        Ok((key, secret))
+    }
+
+    /// Revokes a person's admin key, and with it every sign-in made with it. `Ok(None)` when there is no such key. With
+    /// `keep_one` the last is not given up: it is all that stands between the admin API and the network.
+    pub fn remove_person(&self, id: &str, keep_one: bool, by: Option<&str>) -> Result<Option<SavedKey>, Refused> {
+        let mut settings = self.settings.lock().unwrap();
+        let Some(key) = settings.admin_keys.iter().find(|key| key.id == id).cloned() else { return Ok(None) };
+        if keep_one && settings.admin_keys.len() == 1 {
+            return Err(Refused::Conflict("this is the only admin key, and the server can be reached from the network. Create another first, or start Vigil with VIGIL_ADMIN_KEY".into()));
+        }
+        let mut next = settings.clone();
+        next.admin_keys.retain(|key| key.id != id);
+        next.save(&self.config.dir).map_err(Refused::Failed)?;
+        *settings = next;
+        self.tuning.write().unwrap().people.retain(|person| person.id != id);
+        self.used.lock().unwrap().remove(id);
+        drop(settings);
+        self.record("admin.revoke", format!("{} (ends in {})", key.name, key.hint), by);
+        Ok(Some(key))
     }
 
     /// The most recent admin changes, newest first.
@@ -898,12 +977,12 @@ impl Engine {
         self.audit.lock().unwrap().latest(limit)
     }
 
-    fn record(&self, action: &str, detail: String) {
-        self.audit.lock().unwrap().record(now_ns() / 1_000_000, action, detail);
+    fn record(&self, action: &str, detail: String, by: Option<&str>) {
+        self.audit.lock().unwrap().record(now_ns() / 1_000_000, action, detail, by);
     }
 
     /// Saves new detector limits and judges every run held by them. Nothing changes unless they pass the checks and reach the disk.
-    pub fn set_detectors(&self, limits: Limits) -> Result<(), String> {
+    pub fn set_detectors(&self, limits: Limits, by: Option<&str>) -> Result<(), String> {
         limits.validate()?;
         let mut settings = self.settings.lock().unwrap();
         let next = Settings { detectors: Some(limits.clone()), ..settings.clone() };
@@ -915,7 +994,7 @@ impl Engine {
         tuning.limits = limits;
         Self::reevaluate(&mut inner, &tuning);
         drop((tuning, inner));
-        self.record("detectors.update", detail);
+        self.record("detectors.update", detail, by);
         Ok(())
     }
 
@@ -952,7 +1031,7 @@ impl Engine {
     }
 
     /// Replaces the price table and prices every run held by the new one. The built-in table removes `prices.json`.
-    pub fn set_prices(&self, prices: Prices) -> Result<(), String> {
+    pub fn set_prices(&self, prices: Prices, by: Option<&str>) -> Result<(), String> {
         let _settings = self.settings.lock().unwrap();
         let path = self.config.dir.join("prices.json");
         prices.save(&self.config.dir).map_err(|e| format!("could not save {}: {e}", path.display()))?;
@@ -963,7 +1042,7 @@ impl Engine {
         tuning.prices = prices;
         Self::reevaluate(&mut inner, &tuning);
         drop((tuning, inner));
-        self.record(action, detail);
+        self.record(action, detail, by);
         Ok(())
     }
 
@@ -1017,7 +1096,7 @@ impl Engine {
     }
 
     /// Saves new retention limits and applies them at once.
-    pub fn set_retention(&self, retention: &Retention) -> Result<(), String> {
+    pub fn set_retention(&self, retention: &Retention, by: Option<&str>) -> Result<(), String> {
         let retention = self.whole(retention)?;
         let mut settings = self.settings.lock().unwrap();
         let next = Settings { retention: retention.clone(), ..settings.clone() };
@@ -1028,7 +1107,7 @@ impl Engine {
         *self.tuning.write().unwrap() = Tuning::new(&self.config, &settings, prices);
         drop(settings);
         self.maintain();
-        self.record("retention.update", detail);
+        self.record("retention.update", detail, by);
         Ok(())
     }
 
@@ -1071,7 +1150,7 @@ impl Engine {
 
     /// Removes runs for good, from the log and from memory, while new ones go on arriving: those are written to a
     /// segment the prune does not touch. Returns what was removed and the log's size before and after.
-    pub fn prune(&self, prune: &Prune) -> Result<(Removal, u64, u64), String> {
+    pub fn prune(&self, prune: &Prune, by: Option<&str>) -> Result<(Removal, u64, u64), String> {
         self.check_prune(prune)?;
         let _sweeping = self.sweeping.lock().unwrap();
         // Done beforehand so that there is next to nothing left to sync when the segment is closed, which ingest waits for.
@@ -1081,7 +1160,7 @@ impl Engine {
         *self.late.lock().unwrap() = None;
         drop(_wal);
         let (removed, before, after) = result?;
-        self.record("retention.prune", format!("removed {} ({} runs, {} steps); the log went from {before} to {after} bytes", prune.describe(), removed.runs, removed.spans));
+        self.record("retention.prune", format!("removed {} ({} runs, {} steps); the log went from {before} to {after} bytes", prune.describe(), removed.runs, removed.spans), by);
         Ok((removed, before, after))
     }
 
@@ -1368,10 +1447,10 @@ pub mod tests {
         engine.resolve(&kept, true);
         assert_eq!(saved(), [kept.clone()]);
         // With its detector off an issue is not there to be seen, but the resolution is still needed when it comes back.
-        engine.set_detectors(Limits { tool_errors_enabled: false, slow_tool_ms: 1, ..Limits::default() }).unwrap();
+        engine.set_detectors(Limits { tool_errors_enabled: false, slow_tool_ms: 1, ..Limits::default() }, None).unwrap();
         engine.ingest(vec![Span { tool: Some("crawl".into()), ..span("n1", "slow", Some("root"), Kind::Tool, start + 20) }]).unwrap();
         engine.resolve(&print("crawl"), true);
-        engine.set_detectors(Limits::default()).unwrap();
+        engine.set_detectors(Limits::default(), None).unwrap();
         assert!(engine.inner.read().unwrap().issues[&kept].resolved);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1466,7 +1545,7 @@ pub mod tests {
             assert!(kinds(&engine, "twice").is_empty(), "a preview changes nothing");
             assert!(!dir.join("settings.json").exists());
 
-            engine.set_detectors(proposed.clone()).unwrap();
+            engine.set_detectors(proposed.clone(), None).unwrap();
             assert_eq!(kinds(&engine, "twice"), ["loop"]);
             assert!(kinds(&engine, "broken").is_empty());
             assert_eq!(issue_kinds(&engine), ["loop"], "the issues follow the findings");
@@ -1478,7 +1557,7 @@ pub mod tests {
             assert_eq!(kinds(&engine, "later"), ["loop"]);
 
             // Limits that make no sense are refused and leave everything as it was.
-            assert!(engine.set_detectors(Limits { loop_repeats: 1, ..Limits::default() }).unwrap_err().contains("loop_repeats"));
+            assert!(engine.set_detectors(Limits { loop_repeats: 1, ..Limits::default() }, None).unwrap_err().contains("loop_repeats"));
             assert_eq!(engine.limits(), proposed);
             engine.maintain();
         }
@@ -1515,7 +1594,7 @@ pub mod tests {
                 (price.input, price.output) = (2.0, 10.0);
             }
             table.push(Price { prefix: "local-".into(), input: 0.25, output: 0.5, cache_read: None, cache_write: None });
-            engine.set_prices(Prices::from_table(table).unwrap()).unwrap();
+            engine.set_prices(Prices::from_table(table).unwrap(), None).unwrap();
             assert!((cost(&engine, "priced") - 0.3).abs() < 1e-9, "cost was {}", cost(&engine, "priced"));
             assert!(kinds(&engine, "priced").is_empty(), "under the new price the run is no longer over the cost limit");
             assert!(issue_kinds(&engine).is_empty());
@@ -1532,7 +1611,7 @@ pub mod tests {
             let engine = Engine::open(config(&dir)).unwrap();
             assert!((cost(&engine, "priced") - 0.3).abs() < 1e-9);
             assert!((cost(&engine, "local") - 0.03).abs() < 1e-9);
-            engine.set_prices(Prices::builtin()).unwrap();
+            engine.set_prices(Prices::builtin(), None).unwrap();
             assert!(!dir.join("prices.json").exists());
             assert!((cost(&engine, "priced") - 1.5).abs() < 1e-9);
             assert_eq!(kinds(&engine, "priced"), ["cost"]);
@@ -1566,7 +1645,7 @@ pub mod tests {
             assert_eq!((segments, bytes), (0, 0), "the only segment is the one being written");
             assert_eq!(ids(&engine).len(), 5, "a preview removes nothing");
 
-            engine.set_retention(&twelve).unwrap();
+            engine.set_retention(&twelve, None).unwrap();
             assert_eq!(ids(&engine), ["h10", "h2", "h1"]);
             assert_eq!(engine.inner.read().unwrap().issues.values().next().unwrap().count, 3, "issues stop counting runs that are gone");
             // A run that arrives already too old is not kept.
@@ -1575,11 +1654,11 @@ pub mod tests {
 
             let two = Retention { max_age_hours: Some(12), max_runs: Some(2), max_disk_mb: None };
             assert_eq!(engine.preview_retention(&two).unwrap().0.runs, 1);
-            engine.set_retention(&two).unwrap();
+            engine.set_retention(&two, None).unwrap();
             assert_eq!(ids(&engine), ["h2", "h1"]);
             assert_eq!(engine.retention(), Retention { max_age_hours: Some(12), max_runs: Some(2), max_disk_mb: Some(1_024) });
 
-            assert!(engine.set_retention(&Retention { max_runs: Some(0), ..Retention::default() }).unwrap_err().contains("max_runs"));
+            assert!(engine.set_retention(&Retention { max_runs: Some(0), ..Retention::default() }, None).unwrap_err().contains("max_runs"));
             assert!(engine.preview_retention(&Retention { max_age_hours: Some(0), ..Retention::default() }).is_err());
             engine.maintain();
         }
@@ -1589,7 +1668,7 @@ pub mod tests {
         assert_eq!(ids(&engine), ["h2", "h1"]);
         assert_eq!(engine.retention().max_runs, Some(2), "the saved limit, not the command line's 500");
         // Lifting the age limit is saved as well.
-        engine.set_retention(&Retention { max_age_hours: None, max_runs: Some(2), max_disk_mb: Some(64) }).unwrap();
+        engine.set_retention(&Retention { max_age_hours: None, max_runs: Some(2), max_disk_mb: Some(64) }, None).unwrap();
         drop(engine);
         assert_eq!(Engine::open(config(&dir)).unwrap().retention(), Retention { max_age_hours: None, max_runs: Some(2), max_disk_mb: Some(64) });
         std::fs::remove_dir_all(dir).unwrap();
@@ -1606,14 +1685,14 @@ pub mod tests {
                 engine.ingest(run(id, now - hours_ago * HOUR_NS, vec![big])).unwrap();
             }
             for bad in [Prune::default(), Prune { older_than_hours: Some(1), keep_newest: Some(1) }, Prune { older_than_hours: Some(0), ..Prune::default() }, Prune { keep_newest: Some(0), ..Prune::default() }] {
-                assert!(engine.preview_prune(&bad).is_err() && engine.prune(&bad).is_err(), "{bad:?}");
+                assert!(engine.preview_prune(&bad).is_err() && engine.prune(&bad, None).is_err(), "{bad:?}");
             }
             let older = Prune { older_than_hours: Some(15), ..Prune::default() };
             let preview = engine.preview_prune(&older).unwrap();
             assert_eq!((preview.runs, preview.spans, preview.runs_left), (2, 4, 2));
             assert_eq!(engine.inner.read().unwrap().traces.len(), 4, "a preview removes nothing");
 
-            let (removed, before, after) = engine.prune(&older).unwrap();
+            let (removed, before, after) = engine.prune(&older, None).unwrap();
             assert_eq!(removed, preview);
             assert!(after < before * 2 / 3, "the log shrank from {before} to {after}");
             let inner = engine.inner.read().unwrap();
@@ -1628,7 +1707,7 @@ pub mod tests {
         {
             let engine = Engine::open(config(&dir)).unwrap();
             assert_eq!(engine.replay.spans, 5, "the pruned runs are not on disk any more");
-            let (removed, _, _) = engine.prune(&Prune { keep_newest: Some(1), ..Prune::default() }).unwrap();
+            let (removed, _, _) = engine.prune(&Prune { keep_newest: Some(1), ..Prune::default() }, None).unwrap();
             assert_eq!((removed.runs, removed.runs_left), (2, 1));
             assert!((engine.inner.read().unwrap().traces["new"].summary.cost - 0.0).abs() < 1e-12);
         }
@@ -1671,7 +1750,7 @@ pub mod tests {
                     engine.ingest(vec![chat("old", &format!("c{i}"), old + i)]).unwrap();
                 });
                 while !sender.is_finished() {
-                    engine.prune(&Prune { older_than_hours: Some(15), ..Prune::default() }).unwrap();
+                    engine.prune(&Prune { older_than_hours: Some(15), ..Prune::default() }, None).unwrap();
                 }
             });
             let held = |engine: &Engine| {
@@ -1708,7 +1787,7 @@ pub mod tests {
         std::thread::scope(|scope| {
             let prune = scope.spawn(|| {
                 let start = Instant::now();
-                let (removed, before, after) = engine.prune(&Prune { older_than_hours: Some(15), ..Prune::default() }).unwrap();
+                let (removed, before, after) = engine.prune(&Prune { older_than_hours: Some(15), ..Prune::default() }, None).unwrap();
                 // A few of the new ones may have arrived before it began.
                 assert!(removed.runs == 8_000 && removed.runs_left >= 8_000, "{removed:?}");
                 assert!(after < before * 2 / 3);
@@ -1751,9 +1830,9 @@ pub mod tests {
         let (first, second) = {
             let engine = Engine::open(config(&dir)).unwrap();
             assert!(engine.admits(None, None) && engine.admits(Some("anything"), None), "with no keys, ingest is open");
-            assert!(engine.create_key("").is_err() && engine.create_key(&"n".repeat(61)).is_err());
-            let (first, first_secret) = engine.create_key("production exporter").unwrap();
-            let (_, second_secret) = engine.create_key("staging").unwrap();
+            assert!(engine.create_key("", None).is_err() && engine.create_key(&"n".repeat(61), None).is_err());
+            let (first, first_secret) = engine.create_key("production exporter", None).unwrap();
+            let (_, second_secret) = engine.create_key("staging", None).unwrap();
             assert_ne!(first_secret, second_secret);
             assert_eq!(first.hint, first_secret[first_secret.len() - 4..]);
             let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
@@ -1768,8 +1847,8 @@ pub mod tests {
             let listed = engine.ingest_keys();
             assert_eq!(listed.iter().map(|(key, used)| (key.name.as_str(), used.is_some())).collect::<Vec<_>>(), [("production exporter", true), ("staging", true)]);
 
-            assert_eq!(engine.revoke_key(&first.id), Ok(true));
-            assert_eq!(engine.revoke_key(&first.id), Ok(false));
+            assert_eq!(engine.revoke_key(&first.id, None), Ok(true));
+            assert_eq!(engine.revoke_key(&first.id, None), Ok(false));
             assert!(!engine.admits(Some(&first_secret), None) && engine.admits(Some(&second_secret), None));
             (first_secret, second_secret)
         };
@@ -1780,7 +1859,7 @@ pub mod tests {
             assert!(engine.admits(Some("from-the-flag"), Some("from-the-flag")) && engine.admits(Some(&second), Some("from-the-flag")));
             assert!(!engine.admits(Some("from-the-fla"), Some("from-the-flag")));
             let id = engine.ingest_keys()[0].0.id.clone();
-            assert_eq!(engine.revoke_key(&id), Ok(true));
+            assert_eq!(engine.revoke_key(&id, None), Ok(true));
             assert!(engine.admits(None, None), "with the last key revoked, ingest is open again");
             assert!(!engine.admits(None, Some("from-the-flag")), "unless the command line asked for a key");
             assert_eq!(engine.audit(10).iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["key.revoke", "key.revoke", "key.create", "key.create"]);

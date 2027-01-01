@@ -1,22 +1,25 @@
 //! The admin API behind the Admin page: retention, detectors, the price table, status and the audit trail.
 //!
-//! Who may call it. With `VIGIL_ADMIN_KEY` set, every admin request must carry that key. Without it the server only
-//! starts on a loopback address, and the admin API answers only requests that were addressed to this machine by a
+//! Who may call it. With `VIGIL_ADMIN_KEY` set, or once someone has an admin key of their own, every admin request must
+//! carry one of those keys, or come from the dashboard of somebody who signed in with their own. Without any the server
+//! only starts on a loopback address, and the admin API answers only requests that were addressed to this machine by a
 //! loopback name and did not come from another site's page.
+//!
+//! A key of one's own is what gives a change a name: whoever it belongs to is written beside it in the audit trail.
 
 use crate::api::{problem, App};
 use crate::detect::{Limits, DETECTORS};
-use crate::engine::{now_ns, Prune};
+use crate::engine::{now_ns, Person, Prune, Refused};
 use crate::keys::{same, sha256};
 use crate::pricing::{Price, Prices};
-use crate::settings::Retention;
+use crate::settings::{Retention, SavedKey, SHARED};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -34,11 +37,12 @@ pub fn is_loopback(host: &str) -> bool {
 
 /// Decides, at start, how the admin API is protected. Returns the digest of the admin key when there is one, and an
 /// error when the key is too short to be worth having or when the server would be reachable from the network without one.
-pub fn access(host: &str, key: Option<&str>) -> Result<Option<[u8; 32]>, String> {
+/// `people` is whether anyone has an admin key of their own.
+pub fn access(host: &str, key: Option<&str>, people: bool) -> Result<Option<[u8; 32]>, String> {
     match key.filter(|key| !key.is_empty()) {
         Some(key) if key.chars().count() < KEY_LENGTH => Err(format!("{KEY_VARIABLE} must be at least {KEY_LENGTH} characters long; it is {}", key.chars().count())),
         Some(key) => Ok(Some(sha256(key.as_bytes()))),
-        None if is_loopback(host) => Ok(None),
+        None if people || is_loopback(host) => Ok(None),
         None => Err(format!(
             "refusing to listen on {host}: the admin API would be open to the network. Set {KEY_VARIABLE} to a secret of at least {KEY_LENGTH} characters, or bind a loopback address such as 127.0.0.1"
         )),
@@ -60,14 +64,47 @@ fn text<'a>(headers: &'a HeaderMap, name: impl header::AsHeaderName) -> Option<&
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-/// Lets a request through to an admin route, or says why not.
-pub fn allowed(admin: Option<&[u8; 32]>, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
-    if let Some(expected) = admin {
+/// Who made an admin request, as far as their key tells. Nobody in particular where no key is asked for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct By {
+    name: Option<String>,
+    /// The id of the person's key. None for the shared one.
+    id: Option<String>,
+}
+
+impl By {
+    fn person(person: &Person) -> Self {
+        Self { name: Some(person.name.clone()), id: Some(person.id.clone()) }
+    }
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+/// Whether the admin API asks for a key.
+pub fn locked(shared: Option<&[u8; 32]>, people: &[Person]) -> bool {
+    shared.is_some() || !people.is_empty()
+}
+
+/// The header the dashboard sends with its admin requests. A browser adds the cookie of a sign-in by itself, also to a
+/// request another page on this host had it make; it lets no other page add this header.
+const PAGE: &str = "x-vigil-page";
+
+/// Lets a request through to an admin route and says who it is from, or says why not.
+pub fn allowed(shared: Option<&[u8; 32]>, people: &[Person], headers: &HeaderMap, now_s: u64) -> Result<By, (StatusCode, &'static str)> {
+    if locked(shared, people) {
         let given = crate::api::bearer(headers).or_else(|| text(headers, "x-vigil-admin-key"));
-        return match given {
-            Some(given) if same(&sha256(given.as_bytes()), expected) => Ok(()),
-            Some(_) => Err((StatusCode::UNAUTHORIZED, "wrong admin key")),
-            None => Err((StatusCode::UNAUTHORIZED, "this server needs its admin key: send it as Authorization: Bearer <key>")),
+        if let Some(given) = given {
+            let common = shared.is_some_and(|expected| same(&sha256(given.as_bytes()), expected));
+            return match crate::signin::named(people, given) {
+                Some(person) => Ok(By::person(person)),
+                None if common => Ok(By { name: Some(SHARED.into()), id: None }),
+                None => Err((StatusCode::UNAUTHORIZED, "wrong admin key")),
+            };
+        }
+        return match people.iter().find(|person| crate::signin::signed_in(&person.digest, headers, now_s)) {
+            Some(person) if headers.contains_key(PAGE) => Ok(By::person(person)),
+            _ => Err((StatusCode::UNAUTHORIZED, "this server needs an admin key: send it as Authorization: Bearer <key>")),
         };
     }
     // No key, so the server is on a loopback address. A request that names some other host got here through a proxy
@@ -78,14 +115,21 @@ pub fn allowed(admin: Option<&[u8; 32]>, headers: &HeaderMap) -> Result<(), (Sta
     }
     match text(headers, header::ORIGIN) {
         Some(origin) if origin.split_once("://").map(|(_, authority)| authority) != Some(host) => Err((StatusCode::FORBIDDEN, "admin requests from another site are refused")),
-        _ => Ok(()),
+        _ => Ok(By::default()),
     }
 }
 
-async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    match allowed(app.admin.as_ref(), request.headers()) {
-        Ok(()) => next.run(request).await,
-        Err((status, message)) => (status, Json(json!({ "error": message, "admin_key": app.admin.is_some() }))).into_response(),
+async fn guard(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
+    let people = app.engine.people();
+    match allowed(app.admin.as_ref(), &people, request.headers(), crate::signin::now_s()) {
+        Ok(by) => {
+            if let Some(id) = &by.id {
+                app.engine.seen(id);
+            }
+            request.extensions_mut().insert(by);
+            next.run(request).await
+        }
+        Err((status, message)) => (status, Json(json!({ "error": message, "admin_key": locked(app.admin.as_ref(), &people) }))).into_response(),
     }
 }
 
@@ -104,6 +148,8 @@ pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/api/admin/alerts/test", post(test_alert))
         .route("/api/admin/keys", post(create_key))
         .route("/api/admin/keys/{id}", delete(revoke_key))
+        .route("/api/admin/people", post(add_person))
+        .route("/api/admin/people/{id}", delete(remove_person))
         .route_layer(middleware::from_fn_with_state(app, guard))
 }
 
@@ -115,15 +161,16 @@ pub fn read<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T,
     serde_json::from_slice(body).map_err(|error| problem(StatusCode::BAD_REQUEST, format!("the body is not what this endpoint takes: {error}")))
 }
 
-/// Everything the Admin page shows, in one answer.
-fn snapshot(app: &App) -> Value {
+/// Everything the Admin page shows to whoever asked, in one answer.
+fn snapshot(app: &App, by: &By) -> Value {
     let engine = &app.engine;
     let (segments, disk_bytes) = engine.disk();
     let (runs, spans, oldest_ms) = {
         let inner = engine.inner.read().unwrap();
         (inner.traces.len(), inner.spans, inner.order.first().map(|(start, _)| start / 1_000_000))
     };
-    let keys = engine.ingest_keys();
+    let (keys, people) = (engine.ingest_keys(), engine.admin_keys());
+    let listed = |keys: &[(SavedKey, Option<u64>)]| keys.iter().map(|(key, used)| json!({ "id": key.id, "name": key.name, "hint": key.hint, "created_ms": key.created_ms, "last_used_ms": used })).collect::<Vec<_>>();
     let saved = engine.saved();
     let (alert_url, alerts_waiting, last_alert) = engine.alerts();
     let source = |saved: bool| if saved { "saved" } else { "command line" };
@@ -136,7 +183,7 @@ fn snapshot(app: &App) -> Value {
         row
     }).collect::<Vec<_>>();
     json!({
-        "access": { "admin_key": app.admin.is_some(), "key_variable": KEY_VARIABLE },
+        "access": { "admin_key": app.admin.is_some() || !people.is_empty(), "shared_key": app.admin.is_some(), "key_variable": KEY_VARIABLE, "you": by.name, "your_key": by.id, "most": crate::settings::MOST_KEYS, "people": listed(&people) },
         "status": {
             "version": env!("CARGO_PKG_VERSION"), "uptime_s": engine.started.elapsed().as_secs(), "now_ms": now_ns() / 1_000_000, "demo": app.demo,
             "intake": engine.intake(), "runs": runs, "spans": spans, "segments": segments, "disk_bytes": disk_bytes,
@@ -158,15 +205,15 @@ fn snapshot(app: &App) -> Value {
         "prices": { "custom": prices != Prices::builtin(), "table": table(&prices), "builtin": table(&Prices::builtin()), "unpriced": unpriced },
         "ingest": {
             "open": keys.is_empty() && app.key.is_none(), "flag_key": app.key.is_some(), "most": crate::settings::MOST_KEYS,
-            "keys": keys.iter().map(|(key, used)| json!({ "id": key.id, "name": key.name, "hint": key.hint, "created_ms": key.created_ms, "last_used_ms": used })).collect::<Vec<_>>(),
+            "keys": listed(&keys),
         },
         "alerts": { "url": alert_url, "waiting": alerts_waiting, "last": last_alert },
         "audit": engine.audit(50),
     })
 }
 
-async fn state(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(tokio::task::block_in_place(|| snapshot(&app)))
+async fn state(State(app): State<Arc<App>>, Extension(by): Extension<By>) -> Json<Value> {
+    Json(tokio::task::block_in_place(|| snapshot(&app, &by)))
 }
 
 async fn audit(State(app): State<Arc<App>>, Query(params): Query<HashMap<String, String>>) -> Json<Value> {
@@ -189,7 +236,7 @@ async fn preview_retention(State(app): State<Arc<App>>, headers: HeaderMap, body
     }
 }
 
-async fn set_retention(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn set_retention(State(app): State<Arc<App>>, Extension(by): Extension<By>, headers: HeaderMap, body: Bytes) -> Response {
     let retention: Retention = match read(&headers, &body) {
         Ok(retention) => retention,
         Err(refusal) => return refusal,
@@ -197,8 +244,8 @@ async fn set_retention(State(app): State<Arc<App>>, headers: HeaderMap, body: By
     if let Err(error) = retention.validate() {
         return problem(StatusCode::BAD_REQUEST, error);
     }
-    match tokio::task::block_in_place(|| app.engine.set_retention(&retention)) {
-        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(&app))).into_response(),
+    match tokio::task::block_in_place(|| app.engine.set_retention(&retention, by.name())) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(&app, &by))).into_response(),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
@@ -214,7 +261,7 @@ async fn preview_prune(State(app): State<Arc<App>>, headers: HeaderMap, body: By
     }
 }
 
-async fn prune(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn prune(State(app): State<Arc<App>>, Extension(by): Extension<By>, headers: HeaderMap, body: Bytes) -> Response {
     let prune: Prune = match read(&headers, &body) {
         Ok(prune) => prune,
         Err(refusal) => return refusal,
@@ -222,8 +269,8 @@ async fn prune(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> 
     if let Err(error) = app.engine.check_prune(&prune) {
         return problem(StatusCode::BAD_REQUEST, error);
     }
-    match tokio::task::block_in_place(|| app.engine.prune(&prune)) {
-        Ok((removal, before, after)) => Json(json!({ "removal": removal, "disk_before": before, "disk_after": after, "state": tokio::task::block_in_place(|| snapshot(&app)) })).into_response(),
+    match tokio::task::block_in_place(|| app.engine.prune(&prune, by.name())) {
+        Ok((removal, before, after)) => Json(json!({ "removal": removal, "disk_before": before, "disk_after": after, "state": tokio::task::block_in_place(|| snapshot(&app, &by)) })).into_response(),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
@@ -240,7 +287,7 @@ async fn preview_detectors(State(app): State<Arc<App>>, Query(params): Query<Has
     }
 }
 
-async fn set_detectors(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn set_detectors(State(app): State<Arc<App>>, Extension(by): Extension<By>, headers: HeaderMap, body: Bytes) -> Response {
     let limits: Limits = match read(&headers, &body) {
         Ok(limits) => limits,
         Err(refusal) => return refusal,
@@ -248,8 +295,8 @@ async fn set_detectors(State(app): State<Arc<App>>, headers: HeaderMap, body: By
     if let Err(error) = limits.validate() {
         return problem(StatusCode::BAD_REQUEST, error);
     }
-    match tokio::task::block_in_place(|| app.engine.set_detectors(limits)) {
-        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(&app))).into_response(),
+    match tokio::task::block_in_place(|| app.engine.set_detectors(limits, by.name())) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(&app, &by))).into_response(),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
@@ -260,7 +307,7 @@ struct PriceTable {
     prices: Vec<Price>,
 }
 
-async fn set_prices(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn set_prices(State(app): State<Arc<App>>, Extension(by): Extension<By>, headers: HeaderMap, body: Bytes) -> Response {
     let table: PriceTable = match read(&headers, &body) {
         Ok(table) => table,
         Err(refusal) => return refusal,
@@ -269,21 +316,21 @@ async fn set_prices(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(prices) => prices,
         Err(error) => return problem(StatusCode::BAD_REQUEST, error),
     };
-    replace_prices(&app, prices)
+    replace_prices(&app, prices, &by)
 }
 
-async fn reset_prices(State(app): State<Arc<App>>) -> Response {
-    replace_prices(&app, Prices::builtin())
+async fn reset_prices(State(app): State<Arc<App>>, Extension(by): Extension<By>) -> Response {
+    replace_prices(&app, Prices::builtin(), &by)
 }
 
-fn replace_prices(app: &App, prices: Prices) -> Response {
-    match tokio::task::block_in_place(|| app.engine.set_prices(prices)) {
-        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app))).into_response(),
+fn replace_prices(app: &App, prices: Prices, by: &By) -> Response {
+    match tokio::task::block_in_place(|| app.engine.set_prices(prices, by.name())) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app, by))).into_response(),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
 
-async fn set_alerts(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn set_alerts(State(app): State<Arc<App>>, Extension(by): Extension<By>, headers: HeaderMap, body: Bytes) -> Response {
     let wanted: crate::settings::Alerts = match read(&headers, &body) {
         Ok(wanted) => wanted,
         Err(refusal) => return refusal,
@@ -292,16 +339,16 @@ async fn set_alerts(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
     if let Err(error) = crate::alerts::address(url) {
         return problem(StatusCode::BAD_REQUEST, error);
     }
-    replace_alerts(&app, Some(url))
+    replace_alerts(&app, Some(url), &by)
 }
 
-async fn alerts_off(State(app): State<Arc<App>>) -> Response {
-    replace_alerts(&app, None)
+async fn alerts_off(State(app): State<Arc<App>>, Extension(by): Extension<By>) -> Response {
+    replace_alerts(&app, None, &by)
 }
 
-fn replace_alerts(app: &App, url: Option<&str>) -> Response {
-    match tokio::task::block_in_place(|| app.engine.set_alerts(url)) {
-        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app))).into_response(),
+fn replace_alerts(app: &App, url: Option<&str>, by: &By) -> Response {
+    match tokio::task::block_in_place(|| app.engine.set_alerts(url, by.name())) {
+        Ok(()) => Json(tokio::task::block_in_place(|| snapshot(app, by))).into_response(),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
@@ -323,7 +370,7 @@ struct NewKey {
 }
 
 /// Makes an ingest key. The answer is the only place the key itself ever appears.
-async fn create_key(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn create_key(State(app): State<Arc<App>>, Extension(by): Extension<By>, headers: HeaderMap, body: Bytes) -> Response {
     let wanted: NewKey = match read(&headers, &body) {
         Ok(wanted) => wanted,
         Err(refusal) => return refusal,
@@ -332,20 +379,53 @@ async fn create_key(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
     if let Err(error) = crate::settings::key_name(name) {
         return problem(StatusCode::BAD_REQUEST, error);
     }
-    match tokio::task::block_in_place(|| app.engine.create_key(name)) {
-        Ok((key, secret)) => (
-            StatusCode::CREATED,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({ "key": secret, "id": key.id, "name": key.name, "hint": key.hint, "state": tokio::task::block_in_place(|| snapshot(&app)) })),
-        ).into_response(),
+    match tokio::task::block_in_place(|| app.engine.create_key(name, by.name())) {
+        Ok((key, secret)) => created(&app, &by, key, secret),
         Err(error) if error.contains("exist already") => problem(StatusCode::CONFLICT, error),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
 
-async fn revoke_key(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
-    match tokio::task::block_in_place(|| app.engine.revoke_key(&id)) {
-        Ok(true) => Json(tokio::task::block_in_place(|| snapshot(&app))).into_response(),
+/// The answer that holds a new key.
+fn created(app: &App, by: &By, key: SavedKey, secret: String) -> Response {
+    let state = tokio::task::block_in_place(|| snapshot(app, by));
+    (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "key": secret, "id": key.id, "name": key.name, "hint": key.hint, "state": state }))).into_response()
+}
+
+fn refusal(refused: Refused) -> Response {
+    match refused {
+        Refused::Conflict(why) => problem(StatusCode::CONFLICT, why),
+        Refused::Failed(why) => problem(StatusCode::INTERNAL_SERVER_ERROR, why),
+    }
+}
+
+/// Makes an admin key for one person. The answer is the only place the key itself ever appears.
+async fn add_person(State(app): State<Arc<App>>, Extension(by): Extension<By>, headers: HeaderMap, body: Bytes) -> Response {
+    let wanted: NewKey = match read(&headers, &body) {
+        Ok(wanted) => wanted,
+        Err(refusal) => return refusal,
+    };
+    let name = wanted.name.trim();
+    if let Err(error) = crate::settings::person_name(name, std::iter::empty()) {
+        return problem(StatusCode::BAD_REQUEST, error);
+    }
+    match tokio::task::block_in_place(|| app.engine.add_person(name, by.name())) {
+        Ok((key, secret)) => created(&app, &by, key, secret),
+        Err(refused) => refusal(refused),
+    }
+}
+
+async fn remove_person(State(app): State<Arc<App>>, Extension(by): Extension<By>, Path(id): Path<String>) -> Response {
+    match tokio::task::block_in_place(|| app.engine.remove_person(&id, app.exposed && app.admin.is_none(), by.name())) {
+        Ok(Some(_)) => Json(tokio::task::block_in_place(|| snapshot(&app, &by))).into_response(),
+        Ok(None) => problem(StatusCode::NOT_FOUND, "no admin key with that id"),
+        Err(refused) => refusal(refused),
+    }
+}
+
+async fn revoke_key(State(app): State<Arc<App>>, Extension(by): Extension<By>, Path(id): Path<String>) -> Response {
+    match tokio::task::block_in_place(|| app.engine.revoke_key(&id, by.name())) {
+        Ok(true) => Json(tokio::task::block_in_place(|| snapshot(&app, &by))).into_response(),
         Ok(false) => problem(StatusCode::NOT_FOUND, "no ingest key with that id"),
         Err(error) => problem(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
@@ -373,7 +453,7 @@ pub mod tests {
     pub async fn listen_reading(engine: Arc<Engine>, admin: Option<&str>, key: Option<&str>, read: &str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Arc::new(App { engine, key: key.map(str::to_string), demo: false, admin: admin.map(|k| sha256(k.as_bytes())), read: crate::signin::Readers::from(Some(read)).unwrap(), stop: tokio::sync::watch::channel(false).1 });
+        let app = Arc::new(App { engine, key: key.map(str::to_string), demo: false, admin: admin.map(|k| sha256(k.as_bytes())), exposed: false, read: crate::signin::Readers::from(Some(read)).unwrap(), stop: tokio::sync::watch::channel(false).1 });
         let server = tokio::spawn(async move { axum::serve(listener, crate::api::router(app)).await.unwrap() });
         SERVERS.lock().unwrap().push((base.clone(), server));
         base
@@ -432,17 +512,17 @@ pub mod tests {
     #[test]
     fn a_network_address_needs_an_admin_key_and_a_short_key_is_refused_anywhere() {
         for host in ["127.0.0.1", "localhost", "::1", "127.0.0.2"] {
-            assert_eq!(access(host, None), Ok(None), "{host}");
-            assert_eq!(access(host, Some("")), Ok(None), "an empty variable is the same as none");
+            assert_eq!(access(host, None, false), Ok(None), "{host}");
+            assert_eq!(access(host, Some(""), false), Ok(None), "an empty variable is the same as none");
         }
         for host in ["0.0.0.0", "::", "192.168.1.20", "vigil.internal"] {
-            let error = access(host, None).unwrap_err();
+            let error = access(host, None, false).unwrap_err();
             assert!(error.contains(host) && error.contains(KEY_VARIABLE), "{error}");
-            assert_eq!(access(host, Some("a-long-enough-secret")), Ok(Some(sha256(b"a-long-enough-secret"))));
+            assert_eq!(access(host, Some("a-long-enough-secret"), false), Ok(Some(sha256(b"a-long-enough-secret"))));
         }
-        assert!(access("127.0.0.1", Some("fifteen-chars-x")).unwrap_err().contains("at least 16"));
-        assert!(access("0.0.0.0", Some("short")).is_err());
-        assert!(access("127.0.0.1", Some("sixteen-chars-xy")).unwrap().is_some());
+        assert!(access("127.0.0.1", Some("fifteen-chars-x"), false).unwrap_err().contains("at least 16"));
+        assert!(access("0.0.0.0", Some("short"), false).is_err());
+        assert!(access("127.0.0.1", Some("sixteen-chars-xy"), false).unwrap().is_some());
     }
 
     #[test]
@@ -455,24 +535,24 @@ pub mod tests {
             headers
         };
         for host in ["127.0.0.1:4319", "localhost:4319", "[::1]:4319", "localhost", "vigil.localhost:80"] {
-            assert!(allowed(None, &with(&[("host", host)])).is_ok(), "{host}");
+            assert!(allowed(None, &[], &with(&[("host", host)]), 0).is_ok(), "{host}");
         }
         // A name that merely resolves to this machine, as in a DNS rebinding attack, and a request with no host at all.
         for host in ["evil.example:4319", "192.168.1.20:4319", "localhost.evil.example", ""] {
-            assert_eq!(allowed(None, &with(&[("host", host)])).unwrap_err().0, StatusCode::FORBIDDEN, "{host}");
+            assert_eq!(allowed(None, &[], &with(&[("host", host)]), 0).unwrap_err().0, StatusCode::FORBIDDEN, "{host}");
         }
-        assert!(allowed(None, &with(&[("host", "127.0.0.1:4319"), ("origin", "http://127.0.0.1:4319")])).is_ok());
+        assert!(allowed(None, &[], &with(&[("host", "127.0.0.1:4319"), ("origin", "http://127.0.0.1:4319")]), 0).is_ok());
         for origin in ["https://evil.example", "http://127.0.0.1:9000", "http://localhost:4319", "null"] {
-            assert_eq!(allowed(None, &with(&[("host", "127.0.0.1:4319"), ("origin", origin)])).unwrap_err().0, StatusCode::FORBIDDEN, "{origin}");
+            assert_eq!(allowed(None, &[], &with(&[("host", "127.0.0.1:4319"), ("origin", origin)]), 0).unwrap_err().0, StatusCode::FORBIDDEN, "{origin}");
         }
         // With a key, the key is what counts, wherever the request was addressed.
         let key = sha256(b"a-long-enough-secret");
-        assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("authorization", "Bearer a-long-enough-secret")])).is_ok());
-        assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("x-vigil-admin-key", "a-long-enough-secret")])).is_ok());
-        assert!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("authorization", "bearer a-long-enough-secret")])).is_ok(), "the scheme is not case-sensitive");
-        assert_eq!(allowed(Some(&key), &with(&[("host", "vigil.example"), ("authorization", "Basic a-long-enough-secret")])).unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert!(allowed(Some(&key), &[], &with(&[("host", "vigil.example"), ("authorization", "Bearer a-long-enough-secret")]), 0).is_ok());
+        assert!(allowed(Some(&key), &[], &with(&[("host", "vigil.example"), ("x-vigil-admin-key", "a-long-enough-secret")]), 0).is_ok());
+        assert!(allowed(Some(&key), &[], &with(&[("host", "vigil.example"), ("authorization", "bearer a-long-enough-secret")]), 0).is_ok(), "the scheme is not case-sensitive");
+        assert_eq!(allowed(Some(&key), &[], &with(&[("host", "vigil.example"), ("authorization", "Basic a-long-enough-secret")]), 0).unwrap_err().0, StatusCode::UNAUTHORIZED);
         for pairs in [&[("host", "127.0.0.1:4319")][..], &[("host", "127.0.0.1"), ("authorization", "Bearer a-long-enough-secre")], &[("host", "127.0.0.1"), ("authorization", "a-long-enough-secret")]] {
-            assert_eq!(allowed(Some(&key), &with(pairs)).unwrap_err().0, StatusCode::UNAUTHORIZED);
+            assert_eq!(allowed(Some(&key), &[], &with(pairs), 0).unwrap_err().0, StatusCode::UNAUTHORIZED);
         }
     }
 
@@ -784,6 +864,76 @@ pub mod tests {
         let (status, state) = call("DELETE", put, &[], None).await;
         assert_eq!((status, &state["alerts"]["url"], state["audit"][0]["detail"].as_str()), (200, &Value::Null, Some("turned off")));
         assert_eq!(call("POST", test, &[], None).await.0, 409);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_people_make_changes_and_the_audit_trail_names_each_of_them() {
+        let (base, dir, engine) = serve("people", Some("a-long-enough-secret"), None).await;
+        let shared = [("authorization", "Bearer a-long-enough-secret")];
+        let people = format!("{base}/api/admin/people");
+        assert_eq!(call("POST", people.clone(), &[], Some(json!({ "name": "Ada" }))).await.0, 401, "nobody gives themselves a key");
+        for bad in [json!({ "name": "" }), json!({}), json!({ "name": "Shared admin key" }), json!({ "name": "x".repeat(61) })] {
+            assert_eq!(call("POST", people.clone(), &shared, Some(bad.clone())).await.0, 400, "{bad}");
+        }
+        let mut keys = Vec::new();
+        for name in ["Ada Obi", " Ben "] {
+            let (status, made) = call("POST", people.clone(), &shared, Some(json!({ "name": name }))).await;
+            assert_eq!((status, made["name"].as_str()), (201, Some(name.trim())));
+            keys.push((made["key"].as_str().unwrap().to_string(), made["id"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(call("POST", people.clone(), &shared, Some(json!({ "name": "ada obi" }))).await.0, 409, "two people under one name could not be told apart");
+        let (ada, ben) = (format!("Bearer {}", keys[0].0), keys[1].0.clone());
+        let (ada, ben) = ([("authorization", ada.as_str())], [("x-vigil-admin-key", ben.as_str())]);
+
+        // Each changes something with their own key, and so does someone with the key they share.
+        let limits = serde_json::to_value(Limits { loop_repeats: 4, ..Limits::default() }).unwrap();
+        assert_eq!(call("PUT", format!("{base}/api/admin/detectors"), &ada, Some(limits)).await.0, 200);
+        assert_eq!(call("PUT", format!("{base}/api/admin/retention"), &ben, Some(json!({ "max_runs": 500 }))).await.0, 200);
+        assert_eq!(call("DELETE", format!("{base}/api/admin/prices"), &shared, None).await.0, 200);
+        let (_, state) = call("GET", format!("{base}/api/admin/state"), &ada, None).await;
+        let trail = |state: &Value| state["audit"].as_array().unwrap().iter().map(|e| (e["action"].as_str().unwrap().to_string(), e["by"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>();
+        let expected = [("prices.reset", "shared admin key"), ("retention.update", "Ben"), ("detectors.update", "Ada Obi"), ("admin.create", "shared admin key"), ("admin.create", "shared admin key")].map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!(trail(&state), expected);
+        assert_eq!((state["access"]["you"].as_str(), state["access"]["your_key"].as_str()), (Some("Ada Obi"), Some(keys[0].1.as_str())));
+        assert!(state["access"]["people"].as_array().unwrap().iter().all(|p| p["last_used_ms"].is_u64() && p.get("hash").is_none()));
+
+        // The names and the keys outlive a restart, and no key is written down anywhere.
+        drop(engine);
+        let base = listen(restart(&base, &dir).await, Some("a-long-enough-secret"), None).await;
+        let (_, state) = call("GET", format!("{base}/api/admin/state"), &ben, None).await;
+        assert_eq!(trail(&state), expected);
+        for file in ["settings.json", "audit.jsonl"] {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap();
+            assert!(keys.iter().all(|(key, _)| !text.contains(key) && !state.to_string().contains(key)), "{file}");
+        }
+        // Ben takes Ada's key away: it opens nothing from then on, and the trail says who did it.
+        assert_eq!(call("DELETE", format!("{base}/api/admin/people/{}", keys[0].1), &ben, None).await.0, 200);
+        assert_eq!(call("DELETE", format!("{base}/api/admin/people/{}", keys[0].1), &ben, None).await.0, 404);
+        assert_eq!(call("GET", format!("{base}/api/admin/state"), &ada, None).await.0, 401);
+        let (_, state) = call("GET", format!("{base}/api/admin/state"), &ben, None).await;
+        assert_eq!((state["audit"][0]["action"].as_str(), state["audit"][0]["by"].as_str()), (Some("admin.revoke"), Some("Ben")));
+        assert!(state["audit"][0]["detail"].as_str().unwrap().starts_with("Ada Obi"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_admin_key_closes_an_open_admin_api_and_the_last_is_kept_where_the_network_could_reach_it() {
+        let (base, dir, engine) = serve("first-person", None, None).await;
+        let state = format!("{base}/api/admin/state");
+        assert_eq!(call("GET", state.clone(), &[], None).await.1["access"]["admin_key"], false);
+        let (status, made) = call("POST", format!("{base}/api/admin/people"), &[], Some(json!({ "name": "Ada" }))).await;
+        assert_eq!((status, &made["state"]["audit"][0]["by"]), (201, &Value::Null), "nobody had a name yet");
+        let (key, id) = (made["key"].as_str().unwrap(), made["id"].as_str().unwrap());
+        let (status, refused) = call("GET", state.clone(), &[], None).await;
+        assert_eq!((status, refused["admin_key"].as_bool()), (401, Some(true)));
+        assert_eq!(call("GET", state.clone(), &[("x-vigil-admin-key", key)], None).await.0, 200);
+        assert_eq!(call("GET", format!("{base}/api/meta"), &[], None).await.0, 200, "the runs are as open as they were");
+        // On an address others can reach, that key is the lock on the door.
+        assert!(access("0.0.0.0", None, true).unwrap().is_none() && access("0.0.0.0", None, false).is_err());
+        assert!(matches!(engine.remove_person(id, true, None), Err(Refused::Conflict(why)) if why.contains("only admin key")));
+        assert_eq!(call("DELETE", format!("{base}/api/admin/people/{id}"), &[("x-vigil-admin-key", key)], None).await.0, 200);
+        assert_eq!(call("GET", state, &[], None).await.0, 200, "with no key left the page is open to this machine again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

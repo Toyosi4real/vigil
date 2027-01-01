@@ -207,7 +207,7 @@ mod tests {
         // Off until an address is given: an issue from before then is not news.
         engine.ingest(vec![end("t0", now), failed("t0", "old_tool", now)]).unwrap();
         engine.deliver_alerts(now + 2 * SETTLE_NS);
-        engine.set_alerts(Some(&url)).unwrap();
+        engine.set_alerts(Some(&url), None).unwrap();
         engine.ingest(vec![end("t1", now), failed("t1", "old_tool", now)]).unwrap();
         engine.ingest(vec![end("t2", now), failed("t2", "lookup_order", now)]).unwrap();
         engine.deliver_alerts(now + SECOND);
@@ -232,7 +232,7 @@ mod tests {
         let told = heard.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(told["issues"][0]["reopened"] == true && told["text"].as_str().unwrap().ends_with("which had been resolved"), "{told}");
         // Turned off again, nothing more is sent.
-        engine.set_alerts(None).unwrap();
+        engine.set_alerts(None, None).unwrap();
         engine.ingest(vec![end("t5", now), failed("t5", "another", now)]).unwrap();
         engine.deliver_alerts(now_ns() + UNFINISHED_NS * 2);
         assert_eq!(heard.try_recv(), Err(TryRecvError::Empty));
@@ -244,7 +244,7 @@ mod tests {
         let dir = scratch("alert-retry");
         let engine = Engine::open(config(&dir)).unwrap();
         let (url, heard) = listener(&[]);
-        engine.set_alerts(Some(&url)).unwrap();
+        engine.set_alerts(Some(&url), None).unwrap();
         let now = now_ns();
         // The run is still going: its top span has not come, and the tool's failure looks swallowed.
         let call = |trace: &str| span(trace, "call", Some("root"), Kind::Llm, now - 1);
@@ -265,7 +265,7 @@ mod tests {
         let dir = scratch("alert-again");
         let engine = Engine::open(config(&dir)).unwrap();
         let (url, heard) = listener(&["500 Oops", "302 Found\r\nlocation: http://127.0.0.1:9/elsewhere"]);
-        engine.set_alerts(Some(&url)).unwrap();
+        engine.set_alerts(Some(&url), None).unwrap();
         let now = now_ns();
         engine.ingest(vec![end("t1", now), failed("t1", "lookup", now)]).unwrap();
         let mut at = now + 2 * SETTLE_NS;
@@ -292,7 +292,7 @@ mod tests {
         {
             let engine = Engine::open(config(&dir)).unwrap();
             engine.ingest(vec![end("t1", now), failed("t1", "lookup", now)]).unwrap();
-            engine.set_alerts(Some(&url)).unwrap();
+            engine.set_alerts(Some(&url), None).unwrap();
         }
         let engine = Engine::open(config(&dir)).unwrap();
         assert_eq!(engine.alerts().0.as_deref(), Some(url.as_str()));

@@ -32,11 +32,11 @@ impl Retention {
     }
 }
 
-/// A key the ingest endpoint accepts. The key itself is shown once, when it is made, and is not kept: what is stored
+/// A key made on the Admin page: one that ingest accepts, or one person's admin key. The key itself is shown once, when it is made, and is not kept: what is stored
 /// is its SHA-256 digest and its last four characters, enough to tell keys apart on the Admin page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IngestKey {
+pub struct SavedKey {
     pub id: String,
     pub name: String,
     /// SHA-256 of the key, as 64 hexadecimal characters.
@@ -45,8 +45,24 @@ pub struct IngestKey {
     pub created_ms: u64,
 }
 
-/// The most ingest keys one server keeps.
+/// The most keys of each sort one server keeps.
 pub const MOST_KEYS: usize = 100;
+
+/// What the audit trail calls whoever came with the key all admins share. No person may go by it.
+pub const SHARED: &str = "shared admin key";
+
+/// The name of a person's admin key, which is what the audit trail goes by: fit for a key, not the shared key's, and
+/// whatever the case not one that somebody else has.
+pub fn person_name<'a>(name: &str, mut others: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    key_name(name)?;
+    if name.to_lowercase() == SHARED {
+        return Err(format!("\"{SHARED}\" is what the audit trail calls the key in VIGIL_ADMIN_KEY; give the person's own name"));
+    }
+    if others.any(|other| other.to_lowercase() == name.to_lowercase()) {
+        return Err(format!("{name} has an admin key already. Each name can have one, so that the audit trail is clear; revoke it first, or give another name"));
+    }
+    Ok(())
+}
 
 /// A name someone can tell a key by: 1 to 60 characters, none of them control characters, with no space around it.
 pub fn key_name(name: &str) -> Result<(), String> {
@@ -73,7 +89,10 @@ pub struct Settings {
     pub detectors: Option<Limits>,
     /// While this is empty, and no `--key` was given, ingest is open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub ingest_keys: Vec<IngestKey>,
+    pub ingest_keys: Vec<SavedKey>,
+    /// Each admin's own key, under the name the audit trail gives for what they change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub admin_keys: Vec<SavedKey>,
     /// Absent while alerts are off, as they are until someone gives an address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alerts: Option<Alerts>,
@@ -81,7 +100,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { format: FORMAT, retention: Retention::default(), detectors: None, ingest_keys: Vec::new(), alerts: None }
+        Self { format: FORMAT, retention: Retention::default(), detectors: None, ingest_keys: Vec::new(), admin_keys: Vec::new(), alerts: None }
     }
 }
 
@@ -91,17 +110,22 @@ impl Settings {
             return Err(format!("it is settings format {}, and this Vigil reads format {FORMAT}", self.format));
         }
         self.retention.validate()?;
-        if self.ingest_keys.len() > MOST_KEYS {
-            return Err(format!("at most {MOST_KEYS} ingest keys are kept, and this holds {}", self.ingest_keys.len()));
+        for (sort, keys) in [("ingest", &self.ingest_keys), ("admin", &self.admin_keys)] {
+            if keys.len() > MOST_KEYS {
+                return Err(format!("at most {MOST_KEYS} {sort} keys are kept, and this holds {}", keys.len()));
+            }
+            for (index, key) in keys.iter().enumerate() {
+                key_name(&key.name)?;
+                if key.id.is_empty() || keys[..index].iter().any(|earlier| earlier.id == key.id) {
+                    return Err(format!("{sort} key \"{}\" has no id of its own", key.name));
+                }
+                if crate::keys::digest(&key.hash).is_none() {
+                    return Err(format!("{sort} key \"{}\" has no usable hash", key.name));
+                }
+            }
         }
-        for (index, key) in self.ingest_keys.iter().enumerate() {
-            key_name(&key.name)?;
-            if key.id.is_empty() || self.ingest_keys[..index].iter().any(|earlier| earlier.id == key.id) {
-                return Err(format!("ingest key \"{}\" has no id of its own", key.name));
-            }
-            if crate::keys::digest(&key.hash).is_none() {
-                return Err(format!("ingest key \"{}\" has no usable hash", key.name));
-            }
+        for (index, key) in self.admin_keys.iter().enumerate() {
+            person_name(&key.name, self.admin_keys[..index].iter().map(|earlier| earlier.name.as_str()))?;
         }
         if let Some(alerts) = &self.alerts {
             crate::alerts::address(&alerts.url).map_err(|e| format!("alerts: {e}"))?;
@@ -154,6 +178,10 @@ pub struct Entry {
     pub action: String,
     /// The change in words. Never a secret.
     pub detail: String,
+    /// Who made it: the name on their admin key, or `SHARED`. Absent where no key was asked for, and in entries from
+    /// before there were names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// The record of admin changes: appended to `audit.jsonl` as they happen, the most recent kept in memory for the page.
@@ -186,8 +214,8 @@ impl Audit {
         Self { path, recent }
     }
 
-    pub fn record(&mut self, at_ms: u64, action: &str, detail: String) {
-        let entry = Entry { at_ms, action: action.to_string(), detail };
+    pub fn record(&mut self, at_ms: u64, action: &str, detail: String, by: Option<&str>) {
+        let entry = Entry { at_ms, action: action.to_string(), detail, by: by.map(str::to_string) };
         let line = serde_json::to_string(&entry).unwrap_or_default() + "\n";
         let written = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut file| {
             file.write_all(line.as_bytes())?;
@@ -295,7 +323,7 @@ mod tests {
     #[test]
     fn ingest_keys_are_kept_as_hashes_and_a_damaged_entry_is_refused() {
         let dir = scratch("keys");
-        let key = |id: &str, name: &str, hash: &str| IngestKey { id: id.into(), name: name.into(), hash: hash.into(), hint: "9f3c".into(), created_ms: 7 };
+        let key = |id: &str, name: &str, hash: &str| SavedKey { id: id.into(), name: name.into(), hash: hash.into(), hint: "9f3c".into(), created_ms: 7 };
         let hash = crate::keys::hex(&crate::keys::sha256(b"vgl_secret"));
         let settings = Settings { ingest_keys: vec![key("k1", "production exporter", &hash)], ..Settings::default() };
         settings.save(&dir).unwrap();
@@ -313,6 +341,13 @@ mod tests {
             assert!(Settings { ingest_keys: bad, ..Settings::default() }.save(&dir).is_err());
         }
         assert_eq!(Settings::load(&dir).unwrap(), settings);
+        // Admin keys pass the same checks, and go by names the audit trail can tell apart.
+        let people = Settings { admin_keys: vec![key("k1", "Ada", &hash), key("k2", "Ben", &hash)], ..Settings::default() };
+        people.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).unwrap(), people);
+        for (id, name, hash) in [("k2", "ada", hash.as_str()), ("k1", "Ben", &hash), ("k2", "Ben", "not a hash"), ("k2", "Shared Admin Key", &hash)] {
+            assert!(Settings { admin_keys: vec![key("k1", "Ada", hash), key(id, name, hash)], ..Settings::default() }.save(&dir).is_err(), "{id} {name}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -320,13 +355,14 @@ mod tests {
     fn the_audit_trail_survives_a_restart_and_a_damaged_line() {
         let dir = scratch("audit");
         let mut audit = Audit::open(&dir);
-        audit.record(1, "detectors.update", "loop_repeats: 3 → 5".into());
-        audit.record(2, "prices.reset", "back to the built-in table".into());
+        audit.record(1, "detectors.update", "loop_repeats: 3 → 5".into(), Some("Ada"));
+        audit.record(2, "prices.reset", "back to the built-in table".into(), None);
         std::fs::OpenOptions::new().append(true).open(dir.join("audit.jsonl")).unwrap().write_all(b"{\"at_ms\": 3, \"act").unwrap();
         let mut audit = Audit::open(&dir);
         assert_eq!(audit.latest(10).iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["prices.reset", "detectors.update"]);
         assert_eq!(audit.latest(1).len(), 1);
-        audit.record(4, "retention.update", "max_runs: 10 → 20".into());
+        assert_eq!(audit.latest(2).iter().map(|e| e.by.as_deref()).collect::<Vec<_>>(), [None, Some("Ada")]);
+        audit.record(4, "retention.update", "max_runs: 10 → 20".into(), None);
         assert_eq!(Audit::open(&dir).latest(10).len(), 3, "an entry written after a damaged line is still read back");
         // Past twice what is kept, the file is cut back to the newest entries.
         let lines: String = (0..KEPT * 2 + 5).map(|i| format!("{{\"at_ms\":{i},\"action\":\"a\",\"detail\":\"d\"}}\n")).collect();

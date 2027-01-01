@@ -214,3 +214,25 @@ fn a_read_key_in_the_environment_is_required_to_look_and_a_short_one_stops_the_s
     stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_server_whose_admins_have_keys_of_their_own_may_listen_on_the_network_without_the_shared_one() {
+    let dir = scratch("people");
+    let (server, _out, base) = serve(&dir, &[]);
+    let made = ureq::post(&format!("{base}/api/admin/people")).set("content-type", "application/json").send_string(r#"{"name":"Ada"}"#).unwrap().into_string().unwrap();
+    let key = serde_json::from_str::<serde_json::Value>(&made).unwrap()["key"].as_str().unwrap().to_string();
+    stop(server);
+    let (server, mut out, base) = serve(&dir, &["--host", "0.0.0.0"]);
+    let base = base.replace("0.0.0.0", "127.0.0.1");
+    let mut told = String::new();
+    out.read_line(&mut told).unwrap();
+    assert!(told.contains("require an admin key made on that page"), "{told}");
+    let state = format!("{base}/api/admin/state");
+    assert!(matches!(ureq::get(&state).call(), Err(ureq::Error::Status(401, _))));
+    let now: serde_json::Value = serde_json::from_str(&ureq::get(&state).set("x-vigil-admin-key", &key).call().unwrap().into_string().unwrap()).unwrap();
+    // The last key stays, or anyone on the network could change the settings.
+    let id = now["access"]["people"][0]["id"].as_str().unwrap();
+    assert!(matches!(ureq::delete(&format!("{base}/api/admin/people/{id}")).set("x-vigil-admin-key", &key).call(), Err(ureq::Error::Status(409, _))));
+    stop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}

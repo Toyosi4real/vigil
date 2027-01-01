@@ -362,7 +362,7 @@ tr.fresh td { animation: fresh 1.6s ease; }
   .fields { grid-template-columns: minmax(0, 1fr); } .setting { grid-template-columns: auto minmax(0, 1fr); } .setting .control { grid-column: 2; }
   dl.plain { grid-template-columns: minmax(0, 1fr); gap: 2px; } dl.plain dd { margin-bottom: 8px; } .admin-card { overflow-x: visible; }
   table.audit thead { display: none; } table.audit tr { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; padding: 10px 12px; border-bottom: 1px solid var(--line); } table.audit tr:last-child { border-bottom: 0; }
-  table.audit td { padding: 0; border: 0; white-space: normal; } table.audit td.wrap { grid-column: 1 / -1; min-width: 0; }
+  table.audit td { padding: 0; border: 0; white-space: normal; } table.audit td.wrap, table.audit td.who + td { grid-column: 1 / -1; min-width: 0; }
   .lock input { width: 100%; } .inline.grow .btn { flex: 1; } .note code { white-space: normal; overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

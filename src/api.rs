@@ -27,8 +27,11 @@ pub struct App {
     /// The key given with `--key`. Ingest accepts it beside the keys made on the Admin page.
     pub key: Option<String>,
     pub demo: bool,
-    /// The digest of the admin key, when the server was started with one. Admin routes then require it.
+    /// The digest of the admin key, when the server was started with one. Admin routes then require it, or the admin
+    /// key of a person who has one.
     pub admin: Option<[u8; 32]>,
+    /// Whether the server listens on an address other machines can reach.
+    pub exposed: bool,
     /// Who may look at the dashboard and its API: everyone, unless read keys were given.
     pub read: crate::signin::Readers,
     /// Turns true when the server is shutting down, so that open event streams end and let it.
@@ -745,7 +748,7 @@ mod tests {
         let (stopping, stop) = tokio::sync::watch::channel(false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = Arc::new(App { engine, key: None, demo: false, admin: None, read: Default::default(), stop: stop.clone() });
+        let app = Arc::new(App { engine, key: None, demo: false, admin: None, exposed: false, read: Default::default(), stop: stop.clone() });
         let mut asked = stop;
         let server = tokio::spawn(async move { axum::serve(listener, router(app)).with_graceful_shutdown(async move { let _ = asked.wait_for(|s| *s).await; }).await.unwrap() });
 
@@ -794,7 +797,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Arc::new(App { engine, key: None, demo: false, admin: None, read: Default::default(), stop: tokio::sync::watch::channel(false).1 });
+        let app = Arc::new(App { engine, key: None, demo: false, admin: None, exposed: false, read: Default::default(), stop: tokio::sync::watch::channel(false).1 });
         tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
         let get = |path: &str| {
             let url = format!("{base}{path}");

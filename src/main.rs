@@ -51,7 +51,8 @@ SEND OPTIONS
 ENVIRONMENT
   VIGIL_INGEST_KEY     The ingest key, for serve and send, when --key is not given.
   VIGIL_ADMIN_KEY      Key the Admin page and /api/admin must present (at least 16 characters).
-                       Needed to listen on anything but a loopback address.
+                       Needed to listen on anything but a loopback address, unless people have been
+                       given admin keys of their own on the Admin page.
   VIGIL_READ_KEY       Key every page and the read API require (at least 16 characters; several
                        are separated by commas). Without it anyone who can reach Vigil can read the runs.
 
@@ -181,7 +182,8 @@ fn serve(mut args: Args) -> Result<(), String> {
     settings::Retention { max_age_hours: None, max_runs: Some(max_traces), max_disk_mb: Some(max_disk_mb) }.validate()
         .map_err(|error| error.replace("max_runs", "--max-traces").replace("max_disk_mb", "--max-disk-mb"))?;
 
-    let admin = admin::access(&host, std::env::var(admin::KEY_VARIABLE).ok().as_deref())?;
+    let people = !settings::Settings::load(&dir)?.admin_keys.is_empty();
+    let admin = admin::access(&host, std::env::var(admin::KEY_VARIABLE).ok().as_deref(), people)?;
     let read = signin::Readers::from(std::env::var(signin::KEY_VARIABLE).ok().as_deref())?;
 
     let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024), limits: Default::default() })?);
@@ -236,7 +238,9 @@ fn serve(mut args: Args) -> Result<(), String> {
         say!("vigil: dashboard at http://{bound}   ingest at http://{bound}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
         let (stopping, stop) = tokio::sync::watch::channel(false);
         if admin.is_some() {
-            say!("vigil: the Admin page and /api/admin require the key in {}", admin::KEY_VARIABLE);
+            say!("vigil: the Admin page and /api/admin require the key in {}{}", admin::KEY_VARIABLE, if people { ", or an admin key made on that page" } else { "" });
+        } else if people {
+            say!("vigil: the Admin page and /api/admin require an admin key made on that page");
         }
         if !read.open() {
             say!("vigil: every page and the API require a key from {}", signin::KEY_VARIABLE);
@@ -244,7 +248,7 @@ fn serve(mut args: Args) -> Result<(), String> {
             say!("vigil: anyone who can reach {host} can read the runs. Set {} to require a key", signin::KEY_VARIABLE);
         }
         let mut asked = stop.clone();
-        let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, read, stop });
+        let app = Arc::new(api::App { engine: engine.clone(), key, demo, admin, exposed: !admin::is_loopback(&host), read, stop });
         let stop = async move {
             asked_to_stop.await;
             let _ = stopping.send(true);
