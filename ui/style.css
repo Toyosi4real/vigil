@@ -77,7 +77,7 @@ select:focus-visible, input:focus-visible, button:focus-visible, a:focus-visible
 .grid { display: grid; gap: 14px; }
 .kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-bottom: 14px; }
 .kpi { padding: 14px 16px 12px; position: relative; overflow: hidden; }
-.kpi label { display: block; font-size: 12px; color: var(--ink-3); font-weight: 500; }
+.kpi { transition: border-color .15s; } .kpi:hover { border-color: var(--line-2); } .kpi label { cursor: inherit; display: block; font-size: 12px; color: var(--ink-3); font-weight: 500; }
 .kpi strong { display: block; margin-top: 6px; font: 600 26px/1.1 var(--mono); letter-spacing: -.035em; }
 .kpi strong small { font-size: 14px; color: var(--ink-3); font-weight: 500; margin-left: 2px; }
 .kpi .delta { margin-top: 6px; white-space: nowrap; font-size: 12px; color: var(--ink-3); display: flex; gap: 6px; align-items: center; }

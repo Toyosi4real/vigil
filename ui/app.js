@@ -266,17 +266,17 @@ async function overview() {
     return state.meta.traces ? [empty("No runs in this period", state.service ? `${state.service} has not run in it. Try a wider time range, or all agents.` : "Try a wider time range.")] : [firstRun()];
   }
   const good = css("--good"), warn = css("--warn"), bad = css("--bad"), accent = css("--accent"), ink3 = css("--ink-3");
-  const kpi = (label, value, unit, change, sparkValues, colour) => h("div", { class: "card kpi" }, h("label", null, label), h("strong", null, value, unit && h("small", null, unit)), change, sparkValues && spark(sparkValues, colour));
+  const kpi = (label, value, unit, change, sparkValues, colour, runs, title) => h("a", { class: "card kpi", href: `#/traces${runs}`, title }, h("label", null, label), h("strong", null, value, unit && h("small", null, unit)), change, sparkValues && spark(sparkValues, colour));
   const enough = p.traces >= Math.max(20, k.traces * 0.1);
   const flaggedRate = k.flagged / k.traces, flaggedBefore = p.traces ? p.flagged / p.traces : 0;
   const totalCost = data.models.reduce((sum, m) => sum + m.cost, 0) || 1;
   return [
     h("div", { class: "grid kpis" },
-      kpi("Runs", fmt.count(k.traces), null, delta(k.traces, p.traces, { enough }), series.map((x) => x.traces), accent),
-      kpi("Runs with a problem", fmt.pct(flaggedRate), null, delta(flaggedRate, flaggedBefore, { lowerIsBetter: true, enough }), series.map((x) => (x.traces ? x.flagged / x.traces : 0)), warn),
-      kpi("Failed runs", fmt.pct(k.error_rate), null, delta(k.error_rate, p.error_rate, { lowerIsBetter: true, enough }), series.map((x) => x.error_rate), bad),
-      kpi("Slowest 5% take over", fmt.ms(k.p95_ms), null, delta(k.p95_ms, p.p95_ms, { lowerIsBetter: true, enough }), series.map((x) => x.p95_ms), ink3),
-      kpi("Spend", spent({ cost: k.cost, unpriced: data.models.some((m) => !m.priced && m.tokens_in + m.tokens_out > 0) }), null, delta(k.cost, p.cost, { lowerIsBetter: true, enough }), series.map((x) => x.cost), accent)),
+      kpi("Runs", fmt.count(k.traces), null, delta(k.traces, p.traces, { enough }), series.map((x) => x.traces), accent, "", "See these runs"),
+      kpi("Runs with a problem", fmt.pct(flaggedRate), null, delta(flaggedRate, flaggedBefore, { lowerIsBetter: true, enough }), series.map((x) => (x.traces ? x.flagged / x.traces : 0)), warn, "?status=flagged", "See the runs with a problem"),
+      kpi("Failed runs", fmt.pct(k.error_rate), null, delta(k.error_rate, p.error_rate, { lowerIsBetter: true, enough }), series.map((x) => x.error_rate), bad, "?status=error", "See the runs that failed"),
+      kpi("Slowest 5% take over", fmt.ms(k.p95_ms), null, delta(k.p95_ms, p.p95_ms, { lowerIsBetter: true, enough }), series.map((x) => x.p95_ms), ink3, "?sort=duration", "See the longest runs"),
+      kpi("Spend", spent({ cost: k.cost, unpriced: data.models.some((m) => !m.priced && m.tokens_in + m.tokens_out > 0) }), null, delta(k.cost, p.cost, { lowerIsBetter: true, enough }), series.map((x) => x.cost), accent, "?sort=cost", "See the most expensive runs")),
     h("div", { class: "grid two" },
       h("div", { class: "stack" },
         card("Runs", h("div", { class: "legend" }, h("span", null, h("i", { style: `background:${good}` }), "Healthy"), h("span", null, h("i", { style: `background:${warn}` }), "Problem found"), h("span", null, h("i", { style: `background:${bad}` }), "Failed")),
