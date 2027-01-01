@@ -394,25 +394,31 @@ pub mod tests {
     }
 
     /// One request, the way a browser or a script would make it: the status and the JSON that came back.
+    /// Written out by hand because ureq, on macOS, now and then loses an answer whose connection the server has already closed.
     pub async fn call(method: &str, url: String, headers: &[(&str, &str)], body: Option<Value>) -> (u16, Value) {
-        let (method, headers) = (method.to_string(), headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>());
+        let (address, path) = url.strip_prefix("http://").and_then(|rest| rest.split_at_checked(rest.find('/')?)).unwrap();
+        let body = body.map(|body| body.to_string());
+        let mut head = format!("{method} {path} HTTP/1.1\r\nconnection: close\r\ncontent-length: {}\r\n", body.as_ref().map_or(0, String::len));
+        if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+            head += &format!("host: {address}\r\n");
+        }
+        if body.is_some() {
+            head += "content-type: application/json\r\n";
+        }
+        for (name, value) in headers {
+            head += &format!("{name}: {value}\r\n");
+        }
+        let (address, sent) = (address.to_string(), head + "\r\n" + body.as_deref().unwrap_or(""));
         tokio::task::spawn_blocking(move || {
-            // A connection of its own each time: one the server has closed after refusing a body cannot be put back for reuse, and trying fails now and then on macOS.
-            let mut request = ureq::request(&method, &url).set("connection", "close");
-            for (name, value) in &headers {
-                request = request.set(name, value);
-            }
-            let result = match body {
-                Some(body) => request.set("content-type", "application/json").send_string(&body.to_string()),
-                None => request.call(),
-            };
-            let response = match result {
-                Ok(response) => response,
-                Err(ureq::Error::Status(_, response)) => response,
-                Err(other) => panic!("{other}"),
-            };
-            let status = response.status();
-            (status, serde_json::from_str(&response.into_string().unwrap()).unwrap_or(Value::Null))
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            // A server may answer and close before it has read everything. What it answered is what counts.
+            let _ = stream.write_all(sent.as_bytes());
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer);
+            let answer = String::from_utf8(answer).unwrap();
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no answer: {answer:?}"));
+            (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap_or(Value::Null))
         })
         .await
         .unwrap()
