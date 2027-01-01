@@ -95,19 +95,55 @@ impl Limits {
 
 }
 
-/// Reduces an error message to its shape, so "order 1182 not found" and "order 97 not found" group together.
+/// Whether a run of letters and digits is an id somebody's software made up, like `a3f09c1e` or `011CSHoEeqs5C35K2UUq`,
+/// rather than a word with a number in it, like `utf8` or `sha256sum`.
+fn made_up(word: &str) -> bool {
+    let digits = word.bytes().filter(u8::is_ascii_digit).count();
+    let changes = word.as_bytes().windows(2).filter(|pair| pair[0].is_ascii_digit() != pair[1].is_ascii_digit()).count();
+    word.len() >= 8 && digits > 0 && digits < word.len() && (changes >= 3 || word.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The length of the UUID `text` starts with, if it does.
+fn uuid(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes().get(..36)?;
+    let fits = bytes.iter().enumerate().all(|(index, b)| if matches!(index, 8 | 13 | 18 | 23) { *b == b'-' } else { b.is_ascii_hexdigit() });
+    (fits && !bytes_go_on(text, 36)).then_some(36)
+}
+
+fn bytes_go_on(text: &str, at: usize) -> bool {
+    text.as_bytes().get(at).is_some_and(u8::is_ascii_alphanumeric)
+}
+
+/// Reduces an error message to its shape, so "order 1182 not found" and "order 97 not found" group together, and so do
+/// two messages that differ only in the request id or UUID they name.
 pub fn shape(message: &str) -> String {
+    let end = message.char_indices().nth(120).map(|(at, _)| at).unwrap_or(message.len());
     let mut out = String::new();
-    let mut in_number = false;
-    for c in message.chars().take(120) {
-        if c.is_ascii_digit() {
-            if !in_number {
-                out.push('#');
+    let mut at = 0;
+    while at < end {
+        let rest = &message[at..];
+        let word = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        if let Some(length) = uuid(rest) {
+            out.push('#');
+            at += length;
+        } else if made_up(&rest[..word]) {
+            out.push('#');
+            at += word;
+        } else if word > 0 {
+            let mut in_number = false;
+            for c in rest[..word.min(end - at)].chars() {
+                if !c.is_ascii_digit() {
+                    out.push(c.to_ascii_lowercase());
+                } else if !in_number {
+                    out.push('#');
+                }
+                in_number = c.is_ascii_digit();
             }
-            in_number = true;
+            at += word;
         } else {
-            in_number = false;
+            let c = rest.chars().next().unwrap_or(' ');
             out.extend(c.to_lowercase());
+            at += c.len_utf8();
         }
     }
     out.trim().to_string()
@@ -547,5 +583,18 @@ mod tests {
         assert_eq!(run(["refund", "refund", "refund"]), 1, "arguments need not be JSON");
         let cut = format!("{{\"file\":\"{}{}", "x".repeat(50), crate::model::CUT);
         assert_eq!(run([&cut, &cut, &cut]), 0, "they may differ where nothing was kept");
+    }
+
+    #[test]
+    fn messages_that_differ_only_in_an_id_have_one_shape_and_words_with_numbers_keep_theirs() {
+        let same = |a: &str, b: &str| assert_eq!(shape(a), shape(b), "{a} / {b}");
+        same("order 1182 not found", "Order 97 not found");
+        same("529 Overloaded (request_id: req_011CSHoEeqs5C35K2UUqR7Fy)", "529 overloaded (request_id: req_0a9ZTr44mVb1LkQ8xWn2P3dd)");
+        same("no session 3f2b8c1a-9d4e-4abc-beef-0123456789ab", "no session aaaabbbb-cccc-dddd-eeee-ffffffffffff");
+        same("blob 9f86d081884c7d659a2feaa0 missing", "blob 60303ae22b998861bce3b28f missing");
+        assert_eq!(shape("order 1182 not found"), "order # not found");
+        assert_eq!(shape("sha256sum of utf8 text in us-east-1 timed out"), "sha#sum of utf# text in us-east-# timed out");
+        assert_ne!(shape("could not decode answer"), shape("could not reach database"));
+        assert_eq!(shape(&"é".repeat(500)).chars().count(), 120, "only the start of a long message counts");
     }
 }
