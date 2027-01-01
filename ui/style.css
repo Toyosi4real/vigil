@@ -333,7 +333,7 @@ tr.fresh td { animation: fresh 1.6s ease; }
   nav { grid-auto-flow: column; } .side-foot { margin: 0 0 0 auto; padding: 0; }
   main { padding: 0 14px 40px; } .top { flex-wrap: wrap; position: static; } .controls { flex-wrap: wrap; width: 100%; } .controls select { flex: 1; min-width: 150px; } .seg button { padding: 5px 8px; }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .issue { grid-template-columns: minmax(0, 1fr); } .trend { display: none; }
+  .issue { grid-template-columns: minmax(0, 1fr); } .issue h3 { align-items: baseline; } .issue h3 span { white-space: normal; overflow-wrap: anywhere; } .trend { display: none; }
   .row, .fall .axis { grid-template-columns: 150px 1fr; } .row .label { padding-left: calc(var(--depth, 0) * 6px); } th { position: static; }
   .card { overflow-x: auto; }
   .crumbs { flex-wrap: wrap; } .verdict { padding: 14px 14px 14px 17px; } .verdict h2 { font-size: 16.5px; }
