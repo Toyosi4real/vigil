@@ -297,7 +297,9 @@ async function traceDetail(id) {
   walk(null, 0);
   // Steps that name themselves or each other as parent hang from no root. Show them at the top level rather than lose them.
   for (const span of data.spans) if (!placed.has(span.span_id)) { placed.add(span.span_id); ordered.push([span, 0]); walk(span.span_id, 1); }
-  const flagged = new Map(data.findings.filter((f) => f.span_id).map((f) => [f.span_id, f]));
+  // What was found on each step, worst first. One step may have several problems.
+  const flagged = new Map();
+  for (const f of data.findings) if (f.span_id) flagged.set(f.span_id, [...(flagged.get(f.span_id) || []), f].sort((a, b) => b.severity - a.severity));
   if (!state.selected || !ids.has(state.selected)) state.selected = (data.findings.find((f) => f.span_id) || {}).span_id || ordered[0][0].span_id;
   const inspector = h("div", { class: "card inspect" });
   const rows = new Map();
@@ -310,7 +312,7 @@ async function traceDetail(id) {
       h("header", null, h("h2", null, shortName(span.name)), h("small", null, kindName[span.kind])),
       h("div", { class: "body" },
         span.error && [h("pre", { class: "err" }, span.error), h("div", { style: "height:12px" })],
-        flagged.has(spanId) && [h("div", { class: `finding s${flagged.get(spanId).severity}`, style: "cursor:default" }, h("div", null, h("b", null, flagged.get(spanId).title), h("span", null, flagged.get(spanId).detail)))],
+        flagged.get(spanId)?.map((f) => h("div", { class: `finding s${f.severity}`, style: "cursor:default" }, h("div", null, h("b", null, f.title), h("span", null, f.detail)))),
         h("dl", null,
           fact("Started", "+" + fmt.ms(span.offset_us / 1000)), fact("Took", fmt.ms(span.duration_us / 1000)), fact("Model", span.model), fact("Tool", span.tool),
           span.kind === "llm" && [fact("Tokens in", span.input_tokens.toLocaleString("en-US") + cacheWords(span)), fact("Tokens out", span.output_tokens.toLocaleString("en-US")), fact("Cost", span.cost == null ? "no price for this model" : fmt.usd(span.cost)), fact("Stopped because", span.finish)]),
@@ -325,7 +327,7 @@ async function traceDetail(id) {
     ordered.map(([span, depth]) => {
       const left = (span.offset_us / total) * 100, width = Math.max(0.35, (span.duration_us / total) * 100);
       const row = pressable(h("div", { class: "row", onclick: () => select(span.span_id) },
-        h("div", { class: "label", title: shortName(span.name), style: `padding-left:${depth * 14}px` }, h("i", { class: `k ${span.kind}`, role: "img", "aria-label": kindName[span.kind] }), h("span", null, shortName(span.name)), (span.error || flagged.get(span.span_id)?.severity >= 2) && h("em", { title: span.error ? null : flagged.get(span.span_id).title, "aria-label": span.error ? null : "problem found" }, span.error ? "failed" : "!")),
+        h("div", { class: "label", title: shortName(span.name), style: `padding-left:${depth * 14}px` }, h("i", { class: `k ${span.kind}`, role: "img", "aria-label": kindName[span.kind] }), h("span", null, shortName(span.name)), (span.error || flagged.get(span.span_id)?.[0].severity >= 2) && h("em", { title: span.error ? null : flagged.get(span.span_id).map((f) => f.title).join("\n"), "aria-label": span.error ? null : "problem found" }, span.error ? "failed" : "!")),
         h("div", { class: "track" }, h("i", { class: `${span.kind}${span.error ? " err" : ""}`, style: `left:${left}%;width:${width}%` }), width < 82 && h("small", { style: left + width > 82 ? `right:${100 - left}%;padding:0 6px 0 0` : `left:${left + width}%` }, fmt.ms(span.duration_us / 1000)))));
       rows.set(span.span_id, row);
       return row;
