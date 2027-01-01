@@ -145,7 +145,8 @@ fn tool_name(span: &Span) -> &str {
 /// `spans` must be in start order. `failed` is whether the trace as a whole reported an error.
 pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<Finding> {
     let mut found = Vec::new();
-    let service = spans.first().map(|s| s.service.as_str()).unwrap_or("unknown");
+    // The agent the run goes by. The first span may be another service's, whose clock is a little ahead.
+    let service = if spans.is_empty() { "unknown" } else { crate::engine::root(spans).service.as_str() };
     let tools: Vec<&Span> = spans.iter().filter(|s| s.kind == Kind::Tool).collect();
     let calls: Vec<&Span> = spans.iter().filter(|s| s.kind == Kind::Llm).collect();
 
@@ -525,5 +526,15 @@ mod tests {
             assert_eq!(fields[format!("{}_enabled", detector.id)], true, "{}", detector.id);
             assert!(detector.limit.is_none_or(|(field, ..)| fields[field].is_number()), "{}", detector.id);
         }
+    }
+
+    #[test]
+    fn a_run_through_several_services_is_filed_under_the_agent_it_goes_by_whoever_s_span_comes_first() {
+        let root = Span { parent_id: None, service: "planner".into(), ..base("root", Kind::Agent, 1) };
+        let failing = tool("t", "lookup", "{}", 2, Some("down"));
+        let early = Span { service: "search-service".into(), ..base("x", Kind::Other, 0) };
+        let (plain, skewed) = (detect(&[root.clone(), failing.clone()], false, 0.0, &Limits::default()), detect(&[early, root, failing], false, 0.0, &Limits::default()));
+        assert!(plain[0].fingerprint.contains("|planner|"), "{}", plain[0].fingerprint);
+        assert_eq!(plain[0].fingerprint, skewed[0].fingerprint, "one problem, one issue");
     }
 }

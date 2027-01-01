@@ -224,7 +224,7 @@ pub fn now_ns() -> u64 {
 }
 
 /// The span that stands for the whole run. `spans` must not be empty.
-fn root(spans: &[Span]) -> &Span {
+pub fn root(spans: &[Span]) -> &Span {
     spans.iter().find(|s| s.parent_id.is_none()).or_else(|| {
         // No span without a parent is here, either because it has not arrived yet or because the agent was called
         // from a service that does not report to Vigil: take one whose parent is not in this trace.
