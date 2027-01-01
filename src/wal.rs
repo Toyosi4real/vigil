@@ -5,6 +5,8 @@
 //! That layout is format 1; `FORMAT` goes up if it ever changes.
 
 use crate::model::Span;
+use crate::settings::write_atomically;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,13 +25,21 @@ const RECORD_FULL: usize = 4 * 1024 * 1024;
 /// that fails partway.
 trait Segment: Write + Send {
     fn sync(&mut self) -> io::Result<()>;
+    /// What makes everything written so far durable, as a job of its own that needs no hold on the log while it runs.
+    fn flush_later(&self) -> io::Result<Flush>;
     /// Cuts the segment back to its first `length` bytes.
     fn cut(&mut self, length: u64) -> io::Result<()>;
 }
 
+pub type Flush = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
 impl Segment for File {
     fn sync(&mut self) -> io::Result<()> {
         self.sync_data()
+    }
+    fn flush_later(&self) -> io::Result<Flush> {
+        let file = self.try_clone()?;
+        Ok(Box::new(move || file.sync_data()))
     }
     fn cut(&mut self, length: u64) -> io::Result<()> {
         self.set_len(length)
@@ -113,7 +123,8 @@ struct Found {
     stepped_over: usize,
 }
 
-fn read_segment(path: &Path, mut each: impl FnMut(Vec<Span>)) -> io::Result<Found> {
+/// Hands every good record of a segment to `each`, in order: the record as it stands in the file, and the spans in it.
+fn read_segment(path: &Path, mut each: impl FnMut(&[u8], Vec<Span>)) -> io::Result<Found> {
     let mut bytes = Vec::new();
     File::open(path)?.read_to_end(&mut bytes)?;
     let mut out = Found { good: 0, torn: false, records: 0, stepped_over: 0 };
@@ -123,7 +134,7 @@ fn read_segment(path: &Path, mut each: impl FnMut(Vec<Span>)) -> io::Result<Foun
         let spans = if sound(&bytes, at) { serde_json::from_slice::<Vec<Span>>(&bytes[from..to]).ok() } else { None };
         match spans {
             Some(spans) => {
-                each(spans);
+                each(&bytes[at..to], spans);
                 out.records += 1;
                 out.stepped_over += std::mem::take(&mut passed);
                 out.good = to as u64;
@@ -138,6 +149,133 @@ fn read_segment(path: &Path, mut each: impl FnMut(Vec<Span>)) -> io::Result<Foun
     Ok(out)
 }
 
+/// Taking runs out of the closed segments, one segment at a time.
+pub struct Sweep {
+    dir: PathBuf,
+    segments: Vec<u64>,
+}
+
+/// What a sweep will do once it is committed. It is written to the log's folder first, so that a sweep interrupted
+/// partway through is finished at the next start and never leaves half of a run behind.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Plan {
+    /// Segments whose replacement is ready beside them.
+    replace: Vec<u64>,
+    /// Segments with nothing left in them.
+    delete: Vec<u64>,
+}
+
+const PLAN: &str = "sweep.json";
+
+fn replacement(number: u64) -> String {
+    format!("{number:08}.new")
+}
+
+/// Finishes a sweep that was committed but interrupted, and clears away what one that was not had written.
+fn settle(dir: &Path) -> io::Result<()> {
+    match fs::read(dir.join(PLAN)) {
+        Ok(text) => carry_out(dir, &serde_json::from_slice(&text).map_err(|error| io::Error::other(format!("{} cannot be read: {error}", dir.join(PLAN).display())))?)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|kind| kind == "new") {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Does what a plan says, or what is left of it, and then forgets the plan.
+fn carry_out(dir: &Path, plan: &Plan) -> io::Result<()> {
+    let done_before = |result: io::Result<()>| match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    for number in &plan.replace {
+        done_before(fs::rename(dir.join(replacement(*number)), dir.join(name(*number))))?;
+    }
+    for number in &plan.delete {
+        done_before(fs::remove_file(dir.join(name(*number))))?;
+    }
+    // The plan may only go once what it says is sure to last.
+    sync_folder(dir);
+    done_before(fs::remove_file(dir.join(PLAN)))?;
+    sync_folder(dir);
+    Ok(())
+}
+
+impl Sweep {
+    /// Writes a replacement for every segment that holds a run `keep` says no to, leaving the log itself as it is. When
+    /// this fails nothing has been removed.
+    pub fn prepare(&self, keep: impl Fn(&str) -> bool) -> io::Result<Plan> {
+        let mut plan = Plan::default();
+        for number in &self.segments {
+            if let Err(error) = self.filter(*number, &keep, &mut plan) {
+                for number in &self.segments {
+                    let _ = fs::remove_file(self.dir.join(replacement(*number)));
+                }
+                return Err(error);
+            }
+        }
+        Ok(plan)
+    }
+
+    fn filter(&self, number: u64, keep: &impl Fn(&str) -> bool, plan: &mut Plan) -> io::Result<()> {
+        let path = self.dir.join(name(number));
+        let (mut kept, mut removed, mut failed) = (Vec::new(), false, None);
+        let found = read_segment(&path, |record, mut spans| {
+            let before = spans.len();
+            spans.retain(|span| keep(&span.trace_id));
+            if spans.len() == before {
+                kept.extend_from_slice(record);
+                return;
+            }
+            removed = true;
+            if !spans.is_empty() {
+                match serde_json::to_vec(&spans) {
+                    Ok(payload) => frame(&payload, &mut kept),
+                    Err(error) => failed = Some(io::Error::other(error)),
+                }
+            }
+        })?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        // Bytes that cannot be read may be a run that was to go, so they do not stay either.
+        if !removed && !found.torn && found.stepped_over == 0 {
+            return Ok(());
+        }
+        if kept.is_empty() {
+            plan.delete.push(number);
+            return Ok(());
+        }
+        let mut file = File::create(self.dir.join(replacement(number)))?;
+        file.write_all(&kept)?;
+        // The age limit goes by when a segment was last written to, which this is not.
+        file.set_modified(fs::metadata(&path)?.modified()?)?;
+        file.sync_all()?;
+        plan.replace.push(number);
+        Ok(())
+    }
+
+    /// Puts the plan down for good. From here on it will be carried out, if need be by the next start.
+    pub fn commit(&self, plan: &Plan) -> io::Result<()> {
+        if let Err(error) = serde_json::to_string(plan).map_err(io::Error::other).and_then(|text| write_atomically(&self.dir.join(PLAN), &text)) {
+            for number in &plan.replace {
+                let _ = fs::remove_file(self.dir.join(replacement(*number)));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn carry_out(&self, plan: &Plan) -> io::Result<()> {
+        carry_out(&self.dir, plan)
+    }
+}
+
 impl Wal {
     /// Opens the log in `dir`, handing every stored batch to `each` in the order it was written.
     pub fn open(dir: &Path, mut each: impl FnMut(Vec<Span>)) -> io::Result<(Self, Replay)> {
@@ -146,6 +284,7 @@ impl Wal {
 
     pub fn open_sized(dir: &Path, segment_bytes: u64, each: &mut dyn FnMut(Vec<Span>)) -> io::Result<(Self, Replay)> {
         fs::create_dir_all(dir)?;
+        settle(dir)?;
         let numbers = segments(dir)?;
         let mut replay = Replay { segments: numbers.len(), ..Replay::default() };
         let mut tail = 0u64;
@@ -154,7 +293,7 @@ impl Wal {
         let mut decoded = numbers.chunks(hands).flat_map(|group| std::thread::scope(|scope| {
             let tasks: Vec<_> = group.iter().map(|number| scope.spawn(move || {
                 let mut batches = Vec::new();
-                read_segment(&dir.join(name(*number)), |batch| batches.push(batch)).map(|read| (read, batches))
+                read_segment(&dir.join(name(*number)), |_, batch| batches.push(batch)).map(|read| (read, batches))
             })).collect();
             tasks.into_iter().map(|task| task.join().unwrap_or_else(|_| Err(io::Error::other("a segment could not be decoded")))).collect::<Vec<_>>()
         }));
@@ -248,6 +387,21 @@ impl Wal {
         Ok(())
     }
 
+    /// The same as `sync` in two halves, so that appends need not wait for the disk: this takes note of what is waiting
+    /// and returns the job that makes it durable. If that job fails, `unsynced` puts the note back.
+    pub fn sync_later(&mut self) -> io::Result<Option<Flush>> {
+        if !self.dirty {
+            return Ok(None);
+        }
+        let flush = self.file.flush_later()?;
+        self.dirty = false;
+        Ok(Some(flush))
+    }
+
+    pub fn unsynced(&mut self) {
+        self.dirty = true;
+    }
+
     /// The closed segments a prune would delete, oldest first, with their sizes: those the log must lose to fit in
     /// `limit` bytes, and those last written before `before`. The segment being written is never one of them.
     pub fn doomed(&self, limit: u64, before: Option<SystemTime>) -> io::Result<Vec<(u64, u64)>> {
@@ -283,41 +437,16 @@ impl Wal {
         Ok(doomed.len())
     }
 
-    /// Replaces the whole log with `spans`, in the order given. The new segments are written and made durable before
-    /// the old ones are deleted, so a crash partway leaves both and nothing is lost: a span read twice is kept once.
-    pub fn rewrite<'a>(&mut self, spans: &mut dyn Iterator<Item = &'a Span>) -> io::Result<()> {
-        let old = segments(&self.dir)?;
-        self.roll()?;
-        // Records of a few megabytes at most, however large the runs are, so none comes near the record limit.
-        let full = (self.segment_bytes / 8).clamp(1, RECORD_FULL as u64) as usize;
-        let mut record = Vec::new();
-        let mut payload = vec![b'['];
-        for span in spans {
-            if payload.len() > 1 {
-                payload.push(b',');
-            }
-            // The cost is worked out from the price table on load and is never stored.
-            serde_json::to_writer(&mut payload, &Span { cost: None, ..span.clone() }).map_err(io::Error::other)?;
-            if payload.len() >= full {
-                payload.push(b']');
-                record.clear();
-                frame(&payload, &mut record);
-                self.write(&record)?;
-                payload.truncate(1);
-            }
+    /// Closes the segment being written, so that everything stored so far is in closed segments, and returns the work
+    /// of taking runs out of those. That work needs no hold on the log: appends go to a segment it never touches.
+    /// `prune` must not run until it is done.
+    pub fn sweep(&mut self) -> io::Result<Sweep> {
+        settle(&self.dir)?;
+        if self.size > 0 || self.torn {
+            self.roll()?;
         }
-        if payload.len() > 1 {
-            payload.push(b']');
-            record.clear();
-            frame(&payload, &mut record);
-            self.write(&record)?;
-        }
-        self.dirty = true;
-        self.sync()?;
-        for number in old {
-            fs::remove_file(self.dir.join(name(number)))?;
-        }
-        Ok(())
+        let segments = segments(&self.dir)?.into_iter().filter(|number| *number < self.number).collect();
+        Ok(Sweep { dir: self.dir.clone(), segments })
     }
 
     /// Puts a full disk under the log.
@@ -442,6 +571,9 @@ mod tests {
         fn sync(&mut self) -> io::Result<()> {
             if self.room == 0 { Err(io::Error::other("no space left on device")) } else { self.file.sync_data() }
         }
+        fn flush_later(&self) -> io::Result<Flush> {
+            if self.room == 0 { Err(io::Error::other("no space left on device")) } else { Segment::flush_later(&self.file) }
+        }
         fn cut(&mut self, length: u64) -> io::Result<()> {
             if self.cuts { self.file.set_len(length) } else { Err(io::Error::other("input/output error")) }
         }
@@ -562,35 +694,122 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn sweep(wal: &mut Wal, keep: impl Fn(&str) -> bool) {
+        let sweep = wal.sweep().unwrap();
+        let plan = sweep.prepare(keep).unwrap();
+        sweep.commit(&plan).unwrap();
+        sweep.carry_out(&plan).unwrap();
+    }
+
+    fn ids(spans: &[Span]) -> Vec<&str> {
+        spans.iter().map(|s| s.span_id.as_str()).collect()
+    }
+
+    /// Everything in the log's folder but its segments.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| !n.ends_with(".seg")).collect()
+    }
+
     #[test]
-    fn a_rewritten_log_holds_exactly_what_it_was_given_and_takes_appends_after() {
-        let dir = scratch("rewrite");
+    fn a_sweep_takes_out_whole_runs_and_leaves_segments_without_them_untouched() {
+        let dir = scratch("sweep");
         {
             let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
-            let all: Vec<Span> = (0..12).map(|i| span("a", &i.to_string())).collect();
-            for one in &all {
-                wal.append(std::slice::from_ref(one)).unwrap();
+            // Two records to a segment: [a a] [a b] [b b] and then one batch holding both runs.
+            for (trace, id) in [("a", "1"), ("a", "2"), ("a", "3"), ("b", "4"), ("b", "5"), ("b", "6")] {
+                wal.append(&[span(trace, id)]).unwrap();
             }
-            let before = wal.usage().1;
-            let priced = Span { cost: Some(1.5), ..all[11].clone() };
-            let keep = [all[3].clone(), all[7].clone(), priced];
-            wal.rewrite(&mut keep.iter()).unwrap();
-            assert!(wal.usage().1 < before / 2, "the old segments are gone");
-            wal.append(&[span("b", "new")]).unwrap();
+            wal.append(&[span("a", "7"), span("b", "8")]).unwrap();
+            assert_eq!(wal.usage().0, 4);
+            let old = SystemTime::now() - std::time::Duration::from_secs(7_200);
+            OpenOptions::new().write(true).open(dir.join(name(2))).unwrap().set_modified(old).unwrap();
+            let untouched = fs::read(dir.join(name(3))).unwrap();
+            sweep(&mut wal, |trace| trace == "b");
+            assert!(!dir.join(name(1)).exists(), "a segment with nothing left in it is deleted");
+            assert_eq!(fs::read(dir.join(name(3))).unwrap(), untouched);
+            let age = SystemTime::now().duration_since(fs::metadata(dir.join(name(2))).unwrap().modified().unwrap()).unwrap();
+            assert!(age.as_secs() >= 7_000, "a rewritten segment is as old as it was, for the age limit");
+            wal.append(&[span("c", "new")]).unwrap();
         }
         let (all, replay) = reopen(&dir);
-        assert_eq!(all.iter().map(|s| s.span_id.as_str()).collect::<Vec<_>>(), ["3", "7", "11", "new"]);
+        assert_eq!(ids(&all), ["4", "5", "6", "8", "new"]);
         assert_eq!((replay.torn_bytes, replay.damaged_segments), (0, 0));
-        assert!(all.iter().all(|s| s.cost.is_none()));
-        let text = fs::read_dir(&dir).unwrap().map(|e| fs::read(e.unwrap().path()).unwrap()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect::<String>();
-        assert!(!text.contains("\"cost\""), "a cost is never written to the log");
-        // Rewriting to nothing leaves an empty, usable log.
+        assert!(leftovers(&dir).is_empty());
+        // Sweeping everything out leaves an empty, usable log.
         {
             let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
-            wal.rewrite(&mut std::iter::empty()).unwrap();
-            assert_eq!(wal.usage().1, 0);
+            sweep(&mut wal, |_| false);
+            assert_eq!(wal.usage(), (1, 0));
         }
         assert!(reopen(&dir).0.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batches_are_appended_at_every_stage_of_a_sweep_and_none_is_lost() {
+        let dir = scratch("sweep-append");
+        {
+            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            for i in 0..8 {
+                wal.append(&[span(if i % 2 == 0 { "old" } else { "kept" }, &i.to_string())]).unwrap();
+            }
+            let sweep = wal.sweep().unwrap();
+            wal.append(&[span("old", "a")]).unwrap();
+            let plan = sweep.prepare(|trace| trace == "kept").unwrap();
+            wal.append(&[span("new", "b")]).unwrap();
+            sweep.commit(&plan).unwrap();
+            wal.append(&[span("new", "c")]).unwrap();
+            sweep.carry_out(&plan).unwrap();
+            wal.append(&[span("new", "d")]).unwrap();
+        }
+        let (all, _) = reopen(&dir);
+        assert_eq!(ids(&all), ["1", "3", "5", "7", "a", "b", "c", "d"], "what arrives during a sweep is not part of it");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sweep_cut_short_is_undone_before_it_is_committed_and_finished_after() {
+        for (committed, renamed) in [(false, false), (true, false), (true, true)] {
+            let dir = scratch(&format!("sweep-crash-{committed}-{renamed}"));
+            {
+                let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+                for i in 0..6 {
+                    wal.append(&[span(if i % 2 == 0 { "old" } else { "kept" }, &i.to_string())]).unwrap();
+                }
+                let sweep = wal.sweep().unwrap();
+                let plan = sweep.prepare(|trace| trace == "kept").unwrap();
+                assert_eq!(plan.replace, [1, 2, 3]);
+                if committed {
+                    sweep.commit(&plan).unwrap();
+                }
+                if renamed {
+                    fs::rename(dir.join(replacement(1)), dir.join(name(1))).unwrap();
+                }
+            }
+            let (all, _) = reopen(&dir);
+            let expected: &[&str] = if committed { &["1", "3", "5"] } else { &["0", "1", "2", "3", "4", "5"] };
+            assert_eq!(ids(&all), expected, "committed: {committed}, renamed: {renamed}");
+            assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_write_removes_nothing_and_clears_up() {
+        let dir = scratch("sweep-fails");
+        {
+            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            for i in 0..4 {
+                wal.append(&[span(if i % 2 == 0 { "old" } else { "kept" }, &i.to_string())]).unwrap();
+            }
+            let sweep = wal.sweep().unwrap();
+            // A folder where the second replacement should go stands in for a disk that will not take it.
+            fs::create_dir(dir.join(replacement(2))).unwrap();
+            assert!(sweep.prepare(|trace| trace == "kept").is_err());
+            assert!(!dir.join(replacement(1)).exists());
+            fs::remove_dir(dir.join(replacement(2))).unwrap();
+        }
+        assert_eq!(reopen(&dir).0.len(), 4);
         fs::remove_dir_all(dir).unwrap();
     }
 

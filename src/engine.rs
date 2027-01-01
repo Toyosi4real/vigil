@@ -159,6 +159,19 @@ pub struct Removal {
     pub runs_left: usize,
 }
 
+impl Removal {
+    /// Counts one more run in. Runs are added oldest first.
+    fn add(&mut self, inner: &Inner, id: &str) {
+        let Some(trace) = inner.traces.get(id) else { return };
+        let start_ms = trace.summary.start_ns / 1_000_000;
+        self.runs += 1;
+        self.spans += trace.spans.len();
+        self.oldest_ms.get_or_insert(start_ms);
+        self.newest_ms = Some(start_ms);
+        *self.agents.entry(trace.summary.service.clone()).or_default() += 1;
+    }
+}
+
 /// A one-off prune: everything that started more than so many hours ago, or everything but the newest so many runs.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -198,9 +211,44 @@ pub struct DetectorPreview {
     pub no_longer_flagged: Vec<String>,
 }
 
+/// What ingest notes down while a prune is under way. A prune removes what was held at the moment it began, and the
+/// runs held are too many to copy down in that moment; with these notes they can be gone through while they change.
+#[derive(Default)]
+struct Late {
+    /// The oldest run that stays. `None` when none does.
+    first_kept: Option<(u64, String)>,
+    /// Every run that got spans since, with when it started as of the beginning. `None` for one that was not held then.
+    touched: HashMap<String, Option<u64>>,
+    /// Those spans, where the run they belong to is being removed. They are not part of what goes.
+    spans: HashMap<String, Vec<Span>>,
+}
+
+impl Late {
+    fn stays(&self, start_ns: u64, id: &str) -> bool {
+        self.first_kept.as_ref().is_some_and(|(start, first)| (start_ns, id) >= (*start, first.as_str()))
+    }
+}
+
+/// How many runs are taken out of memory at a time. Between turns ingest and the dashboard get theirs.
+const TURN: usize = 100;
+
+/// Lets whoever waits for a lock that was just released have it. Taking it again at once would often win.
+fn step_aside() {
+    std::thread::sleep(std::time::Duration::from_micros(200));
+}
+
+/// The least key that comes after `key` in the order of runs, where the next turn picks up.
+fn after(key: &(u64, String)) -> (u64, String) {
+    (key.0, format!("{}\0", key.1))
+}
+
 pub struct Engine {
     pub inner: RwLock<Inner>,
     wal: Mutex<Wal>,
+    /// Held for the length of a prune: there is one at a time, and no segment may be deleted under it.
+    sweeping: Mutex<()>,
+    /// Set while a prune is under way. Only touched with `wal` held.
+    late: Mutex<Option<Late>>,
     tuning: RwLock<Tuning>,
     /// The saved settings as they are on disk. Held for the length of every admin change, so two cannot interleave.
     settings: Mutex<Settings>,
@@ -350,33 +398,37 @@ fn excess(inner: &Inner, max_traces: usize, cutoff_ns: Option<u64>) -> usize {
 /// Sums up the `count` oldest runs without touching them.
 fn removal(inner: &Inner, count: usize) -> Removal {
     let mut out = Removal { runs_left: inner.order.len().saturating_sub(count), ..Removal::default() };
-    for (start, id) in inner.order.iter().take(count) {
-        let Some(trace) = inner.traces.get(id) else { continue };
-        out.runs += 1;
-        out.spans += trace.spans.len();
-        out.oldest_ms.get_or_insert(start / 1_000_000);
-        out.newest_ms = Some(start / 1_000_000);
-        *out.agents.entry(trace.summary.service.clone()).or_default() += 1;
+    for (_, id) in inner.order.iter().take(count) {
+        out.add(inner, id);
     }
     out
 }
 
-/// Drops the `count` oldest runs from memory, and brings the issues they were filed under up to date.
-fn forget(inner: &mut Inner, count: usize) {
+/// Drops the `count` oldest runs from memory. Returns them, so that the caller can free them once it holds no lock.
+fn forget(inner: &mut Inner, count: usize) -> Vec<Trace> {
+    let ids: Vec<String> = inner.order.iter().take(count).map(|(_, id)| id.clone()).collect();
+    take_out(inner, &ids)
+}
+
+/// Takes runs out of memory, and brings the issues they were filed under up to date.
+fn take_out(inner: &mut Inner, ids: &[String]) -> Vec<Trace> {
     let mut touched = HashSet::new();
-    for _ in 0..count {
-        let Some(key) = inner.order.pop_first() else { break };
-        if let Some(trace) = inner.traces.remove(&key.1) {
-            inner.spans -= trace.spans.len();
-            for finding in trace.findings {
-                if let Some(issue) = inner.issues.get_mut(&finding.fingerprint) {
-                    issue.traces.remove(&key);
-                    touched.insert(finding.fingerprint);
-                }
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(trace) = inner.traces.remove(id) else { continue };
+        let key = (trace.summary.start_ns, id.clone());
+        inner.order.remove(&key);
+        inner.spans -= trace.spans.len();
+        for finding in &trace.findings {
+            if let Some(issue) = inner.issues.get_mut(&finding.fingerprint) {
+                issue.traces.remove(&key);
+                touched.insert(finding.fingerprint.clone());
             }
         }
+        out.push(trace);
     }
     refresh_issues(inner, touched.iter().map(String::as_str));
+    out
 }
 
 /// Brings the named issues up to date with the runs filed under them: count, first and last seen, samples, and
@@ -445,7 +497,7 @@ impl Engine {
         }
         let (events, _) = broadcast::channel(256);
         let engine = Self {
-            inner: RwLock::new(inner), wal: Mutex::new(wal), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
+            inner: RwLock::new(inner), wal: Mutex::new(wal), sweeping: Mutex::new(()), late: Mutex::new(None), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
             audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), trouble: Mutex::new(None), used: Mutex::new(HashMap::new()), outbox: Mutex::new(Outbox::default()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
         };
         engine.load(loaded);
@@ -491,14 +543,36 @@ impl Engine {
             return Ok(0);
         }
         let count = spans.len();
-        // The log stays locked until the batch is in memory too, so a prune that rewrites the log from memory cannot
-        // run in between and leave the batch out.
+        // The log stays locked until the batch is in memory too, so a prune cannot begin in between: it would choose
+        // what stays without the batch, and then take the batch out of the log.
         let mut wal = self.wal.lock().unwrap();
         wal.append(&spans)?;
+        self.note_late(&spans);
         let added = self.apply(spans);
         drop(wal);
         self.rate.lock().unwrap().record(now_ns() / 1_000_000_000, count);
         Ok(added)
+    }
+
+    /// While a prune is under way, notes which runs a batch is about to change, and puts aside the spans of those that
+    /// are being removed.
+    fn note_late(&self, spans: &[Span]) {
+        let mut late = self.late.lock().unwrap();
+        let Some(late) = late.as_mut() else { return };
+        let inner = self.inner.read().unwrap();
+        for span in spans {
+            let start = match late.touched.get(&span.trace_id) {
+                Some(start) => *start,
+                None => {
+                    let start = inner.traces.get(&span.trace_id).map(|trace| trace.summary.start_ns);
+                    late.touched.insert(span.trace_id.clone(), start);
+                    start
+                }
+            };
+            if start.is_some_and(|start| !late.stays(start, &span.trace_id)) {
+                late.spans.entry(span.trace_id.clone()).or_default().push(span.clone());
+            }
+        }
     }
 
     fn apply(&self, spans: Vec<Span>) -> usize {
@@ -555,7 +629,7 @@ impl Engine {
         // Keep memory bounded: the oldest traces go first, and so does anything older than the age limit.
         let over = excess(&inner, tuning.max_traces, tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)));
         refresh_issues(&mut inner, touched.iter().map(String::as_str));
-        forget(&mut inner, over);
+        let gone = forget(&mut inner, over);
         raised.retain(|(print, _)| inner.issues.get(print).is_some_and(|issue| !issue.resolved));
         if !raised.is_empty() {
             let mut outbox = self.outbox.lock().unwrap();
@@ -565,6 +639,7 @@ impl Engine {
         }
         drop(tuning);
         drop(inner);
+        drop(gone);
         for line in changed.into_iter().take(50) {
             let _ = self.events.send(line);
         }
@@ -622,18 +697,29 @@ impl Engine {
             (tuning.max_disk_bytes, tuning.max_traces, tuning.max_age_ns)
         };
         let cutoff_ns = max_age_ns.map(|age| now_ns().saturating_sub(age));
+        // A lower limit can let go of a great many runs at once, so they leave in turns.
         if excess(&self.inner.read().unwrap(), max_traces, cutoff_ns) > 0 {
-            let mut inner = self.inner.write().unwrap();
-            let over = excess(&inner, max_traces, cutoff_ns);
-            forget(&mut inner, over);
+            loop {
+                let mut inner = self.inner.write().unwrap();
+                let over = inner.order.len().saturating_sub(max_traces);
+                let aged = cutoff_ns.map_or(0, |cutoff| inner.order.range(..(cutoff, String::new())).take(TURN).count());
+                let gone = forget(&mut inner, over.max(aged).min(TURN));
+                drop(inner);
+                if gone.is_empty() {
+                    break;
+                }
+                drop(gone);
+                step_aside();
+            }
         }
-        let mut wal = self.wal.lock().unwrap();
-        let mut trouble = wal.sync().err().map(|error| format!("could not sync the log: {error}"));
+        let mut trouble = self.sync().err().map(|error| format!("could not sync the log: {error}"));
         let before = max_age_ns.map(|age| std::time::SystemTime::now() - std::time::Duration::from_nanos(age));
-        if let Err(error) = wal.prune(max_disk_bytes, before) {
-            trouble.get_or_insert_with(|| format!("could not prune the log: {error}"));
+        // While a prune is going through the segments none may be deleted under it. The next round sees to the limits.
+        if let Ok(_sweeping) = self.sweeping.try_lock() {
+            if let Err(error) = self.wal.lock().unwrap().prune(max_disk_bytes, before) {
+                trouble.get_or_insert_with(|| format!("could not prune the log: {error}"));
+            }
         }
-        drop(wal);
         // This runs several times a second. A disk in trouble is reported when that begins, changes and ends, not each time.
         let mut told = self.trouble.lock().unwrap();
         if *told != trouble {
@@ -643,6 +729,16 @@ impl Engine {
             }
             *told = trouble;
         }
+    }
+
+    /// Makes what was appended durable. The disk may take its time over it, so ingest is not kept waiting.
+    fn sync(&self) -> std::io::Result<()> {
+        let flush = self.wal.lock().unwrap().sync_later()?;
+        let result = flush.map_or(Ok(()), |flush| flush());
+        if result.is_err() {
+            self.wal.lock().unwrap().unsynced();
+        }
+        result
     }
 
     /// What is wrong with the log on disk, if anything.
@@ -931,35 +1027,114 @@ impl Engine {
         }
     }
 
-    /// The runs a prune would remove, without removing them.
-    pub fn preview_prune(&self, prune: &Prune) -> Result<Removal, String> {
-        let inner = self.inner.read().unwrap();
-        Ok(removal(&inner, Self::prune_count(&inner, prune)?))
+    /// Whether a prune asks for something that can be done.
+    pub fn check_prune(&self, prune: &Prune) -> Result<(), String> {
+        Self::prune_count(&Inner::default(), prune).map(|_| ())
     }
 
-    /// Removes runs for good: the log is rewritten to hold only the runs that remain, and then they leave memory.
-    /// Returns what was removed and the log's size before and after.
-    pub fn prune(&self, prune: &Prune) -> Result<(Removal, u64, u64), String> {
-        // Ingest waits on this lock, so nothing arrives between choosing what stays and writing it out.
-        let mut wal = self.wal.lock().unwrap();
-        let before = wal.usage().1;
-        let (first_kept, removed) = {
+    /// The runs a prune would remove, without removing them.
+    pub fn preview_prune(&self, prune: &Prune) -> Result<Removal, String> {
+        let (going, runs_left) = {
             let inner = self.inner.read().unwrap();
             let count = Self::prune_count(&inner, prune)?;
-            let removed = removal(&inner, count);
-            let mut kept = inner.order.iter().skip(count).filter_map(|(_, id)| inner.traces.get(id)).flat_map(|trace| trace.spans.iter());
-            wal.rewrite(&mut kept).map_err(|e| format!("could not rewrite the log, so nothing was removed: {e}"))?;
-            (inner.order.iter().nth(count).cloned(), removed)
+            (inner.order.iter().take(count).map(|(_, id)| id.clone()).collect::<Vec<_>>(), inner.order.len() - count)
         };
-        let mut inner = self.inner.write().unwrap();
-        // Counted again from the first run kept: the regular trim may have taken some of the oldest in the meantime.
-        let count = first_kept.map(|key| inner.order.range(..key).count()).unwrap_or(inner.order.len());
-        forget(&mut inner, count);
-        drop(inner);
-        let after = wal.usage().1;
-        drop(wal);
+        Ok(self.tally(&going, runs_left))
+    }
+
+    /// Sums up the runs named, in turns.
+    fn tally(&self, ids: &[String], runs_left: usize) -> Removal {
+        let mut out = Removal { runs_left, ..Removal::default() };
+        for turn in ids.chunks(TURN * 20) {
+            let inner = self.inner.read().unwrap();
+            turn.iter().for_each(|id| out.add(&inner, id));
+            drop(inner);
+            step_aside();
+        }
+        out
+    }
+
+    /// Removes runs for good, from the log and from memory, while new ones go on arriving: those are written to a
+    /// segment the prune does not touch. Returns what was removed and the log's size before and after.
+    pub fn prune(&self, prune: &Prune) -> Result<(Removal, u64, u64), String> {
+        self.check_prune(prune)?;
+        let _sweeping = self.sweeping.lock().unwrap();
+        // Done beforehand so that there is next to nothing left to sync when the segment is closed, which ingest waits for.
+        let _ = self.sync();
+        let result = self.sweep(prune);
+        let _wal = self.wal.lock().unwrap();
+        *self.late.lock().unwrap() = None;
+        drop(_wal);
+        let (removed, before, after) = result?;
         self.record("retention.prune", format!("removed {} ({} runs, {} steps); the log went from {before} to {after} bytes", prune.describe(), removed.runs, removed.spans));
         Ok((removed, before, after))
+    }
+
+    /// The runs a prune that has begun removes, oldest first, and those it leaves.
+    fn sort_out(&self) -> (Vec<String>, HashSet<String>) {
+        let (mut going, mut staying) = (Vec::new(), HashSet::new());
+        let mut from = (0, String::new());
+        loop {
+            let turn: Vec<(u64, String)> = self.inner.read().unwrap().order.range(from..).take(TURN * 10).cloned().collect();
+            let Some(last) = turn.last() else { break };
+            from = after(last);
+            let late = self.late.lock().unwrap();
+            let Some(late) = late.as_ref() else { break };
+            for (start, id) in turn {
+                if late.stays(start, &id) { staying.insert(id); } else { going.push(id); }
+            }
+            step_aside();
+        }
+        // Runs that changed meanwhile may have been missed or met in the wrong place: they go by where they were.
+        let _wal = self.wal.lock().unwrap();
+        let late = self.late.lock().unwrap();
+        if let Some(late) = late.as_ref() {
+            going.retain(|id| !late.touched.contains_key(id));
+            for (id, start) in &late.touched {
+                staying.remove(id);
+                match start {
+                    Some(start) if late.stays(*start, id) => { staying.insert(id.clone()); }
+                    Some(_) => going.push(id.clone()),
+                    None => {}
+                }
+            }
+        }
+        (going, staying)
+    }
+
+    fn sweep(&self, prune: &Prune) -> Result<(Removal, u64, u64), String> {
+        // What goes is settled here, at the moment the closed segments and the new one part ways.
+        let (sweep, before) = {
+            let mut wal = self.wal.lock().unwrap();
+            let before = wal.usage().1;
+            let sweep = wal.sweep().map_err(|e| format!("could not start a new log segment, so nothing was removed: {e}"))?;
+            let inner = self.inner.read().unwrap();
+            let count = Self::prune_count(&inner, prune)?;
+            *self.late.lock().unwrap() = Some(Late { first_kept: inner.order.iter().nth(count).cloned(), ..Late::default() });
+            (sweep, before)
+        };
+        let (going, staying) = self.sort_out();
+        let removed = self.tally(&going, staying.len());
+        let failed = |e: std::io::Error| format!("could not rewrite the log, so nothing was removed: {e}");
+        let plan = sweep.prepare(|id| staying.contains(id)).map_err(failed)?;
+        sweep.commit(&plan).map_err(failed)?;
+        sweep.carry_out(&plan).map_err(|e| format!("the log could not be replaced by the pruned one; that will be finished when Vigil next starts or prunes: {e}"))?;
+        for turn in going.chunks(TURN) {
+            // With the log held no batch is halfway in, so what was put aside is all that arrived for these runs.
+            let wal = self.wal.lock().unwrap();
+            let arrived: Vec<Span> = match self.late.lock().unwrap().as_mut() {
+                Some(late) => turn.iter().filter_map(|id| late.spans.remove(id)).flatten().collect(),
+                None => Vec::new(),
+            };
+            let gone = take_out(&mut self.inner.write().unwrap(), turn);
+            if !arrived.is_empty() {
+                self.apply(arrived);
+            }
+            drop(wal);
+            drop(gone);
+            step_aside();
+        }
+        Ok((removed, before, self.disk().1))
     }
 }
 
@@ -1444,6 +1619,99 @@ pub mod tests {
         }
         let engine = Engine::open(config(&dir)).unwrap();
         assert_eq!((engine.replay.spans, engine.inner.read().unwrap().traces.len()), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_batch_for_a_run_being_pruned_begins_that_run_anew() {
+        let dir = scratch("prune-late");
+        let now = now_ns();
+        let old = now - 30 * HOUR_NS;
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            engine.ingest(run("old", old, vec![chat("old", "c1", old + 1)])).unwrap();
+            engine.ingest(run("kept", now - HOUR_NS, vec![])).unwrap();
+            // The prune has chosen, and is busy with the closed segments, when these arrive.
+            let sweep = engine.wal.lock().unwrap().sweep().unwrap();
+            *engine.late.lock().unwrap() = Some(Late { first_kept: Some((now - HOUR_NS, "kept".into())), ..Late::default() });
+            engine.ingest(vec![chat("old", "c2", old + 2)]).unwrap();
+            engine.ingest(run("kept", now - HOUR_NS, vec![chat("kept", "c3", now - HOUR_NS + 1)])).unwrap();
+            engine.ingest(run("new", old - 5, vec![])).unwrap();
+            engine.ingest(vec![span("kept", "early", None, Kind::Other, old - 9)]).unwrap();
+            let (going, staying) = engine.sort_out();
+            assert_eq!((going, staying), (vec!["old".to_string()], HashSet::from(["kept".to_string()])), "a run goes by where it was when the prune began");
+            let late = engine.late.lock().unwrap().take().unwrap();
+            assert_eq!(late.spans.keys().collect::<Vec<_>>(), ["old"], "only what belongs to a run that is going is put aside");
+            drop(sweep);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The same from the outside: a run goes on reporting while it is pruned over and over, and what memory holds
+        // in the end is what the log holds.
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            engine.ingest(run("kept", now - HOUR_NS, vec![])).unwrap();
+            std::thread::scope(|scope| {
+                let sender = scope.spawn(|| for i in 0..400 {
+                    engine.ingest(vec![chat("old", &format!("c{i}"), old + i)]).unwrap();
+                });
+                while !sender.is_finished() {
+                    engine.prune(&Prune { older_than_hours: Some(15), ..Prune::default() }).unwrap();
+                }
+            });
+            let held = |engine: &Engine| {
+                let inner = engine.inner.read().unwrap();
+                let mut ids: Vec<(String, String)> = inner.traces.values().flat_map(|t| t.spans.iter().map(|s| (s.trace_id.clone(), s.span_id.clone()))).collect();
+                ids.sort();
+                assert_eq!((ids.len(), inner.traces.len()), (inner.spans, inner.order.len()));
+                ids
+            };
+            let before = held(&engine);
+            drop(engine);
+            assert_eq!(held(&Engine::open(config(&dir)).unwrap()), before);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ingest_does_not_wait_for_a_prune_of_a_large_log() {
+        use std::time::Instant;
+        let dir = scratch("prune-flat");
+        let now = now_ns();
+        let engine = Engine::open(Config { max_traces: 1_000_000, ..config(&dir) }).unwrap();
+        // About 130 MB in several segments, every one with runs that go and runs that stay.
+        let text = "x".repeat(8_000);
+        for batch in 0..160u64 {
+            let spans = (0..100u64).map(|i| {
+                let (id, hours) = (format!("{batch}-{i}"), if i % 2 == 0 { 30 } else { 2 });
+                Span { output: Some(text.clone()), ..span(&id, "root", None, Kind::Agent, now - hours * HOUR_NS + batch * 100 + i) }
+            }).collect();
+            engine.ingest(spans).unwrap();
+        }
+        assert!(engine.disk().0 >= 4);
+        let (mut waits, mut took) = (Vec::new(), std::time::Duration::ZERO);
+        std::thread::scope(|scope| {
+            let prune = scope.spawn(|| {
+                let start = Instant::now();
+                let (removed, before, after) = engine.prune(&Prune { older_than_hours: Some(15), ..Prune::default() }).unwrap();
+                // A few of the new ones may have arrived before it began.
+                assert!(removed.runs == 8_000 && removed.runs_left >= 8_000, "{removed:?}");
+                assert!(after < before * 2 / 3);
+                start.elapsed()
+            });
+            while !prune.is_finished() {
+                let start = Instant::now();
+                engine.ingest(vec![span(&format!("new-{}", waits.len()), "root", None, Kind::Agent, now)]).unwrap();
+                waits.push(start.elapsed());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            took = prune.join().unwrap();
+        });
+        let slowest = waits.iter().max().unwrap();
+        assert!(waits.len() >= 20, "only {} batches got in during a prune of {took:?}", waits.len());
+        assert!(*slowest < took / 4, "a batch waited {slowest:?} during a prune of {took:?}");
+        drop(engine);
+        assert_eq!(Engine::open(Config { max_traces: 1_000_000, ..config(&dir) }).unwrap().inner.read().unwrap().traces.len(), 8_000 + waits.len());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

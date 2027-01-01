@@ -208,7 +208,7 @@ async fn preview_prune(State(app): State<Arc<App>>, headers: HeaderMap, body: By
         Ok(prune) => prune,
         Err(refusal) => return refusal,
     };
-    match app.engine.preview_prune(&prune) {
+    match tokio::task::block_in_place(|| app.engine.preview_prune(&prune)) {
         Ok(removal) => Json(json!({ "removal": removal, "disk_bytes": app.engine.disk().1 })).into_response(),
         Err(error) => problem(StatusCode::BAD_REQUEST, error),
     }
@@ -219,7 +219,7 @@ async fn prune(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> 
         Ok(prune) => prune,
         Err(refusal) => return refusal,
     };
-    if let Err(error) = app.engine.preview_prune(&prune) {
+    if let Err(error) = app.engine.check_prune(&prune) {
         return problem(StatusCode::BAD_REQUEST, error);
     }
     match tokio::task::block_in_place(|| app.engine.prune(&prune)) {
