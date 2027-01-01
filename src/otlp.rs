@@ -93,7 +93,7 @@ fn clip_to(limit: usize, mut s: String) -> String {
             cut -= 1;
         }
         s.truncate(cut);
-        s.push_str(" …[truncated]");
+        s.push_str(crate::model::CUT);
     }
     s
 }

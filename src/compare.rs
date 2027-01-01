@@ -73,7 +73,7 @@ impl Step {
 pub fn steps(spans: &[Span], findings: &[Finding]) -> Vec<Step> {
     let origin = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
     let mut out: Vec<Step> = Vec::new();
-    let mut last_tool: Option<usize> = None;
+    let mut last_tool: Option<(usize, &Span)> = None;
     for span in spans.iter().filter(|s| matches!(s.kind, Kind::Llm | Kind::Tool | Kind::Retrieval)) {
         let name = match span.kind {
             Kind::Llm => span.model.clone(),
@@ -81,7 +81,7 @@ pub fn steps(spans: &[Span], findings: &[Finding]) -> Vec<Step> {
             _ => None,
         }
         .unwrap_or_else(|| span.name.clone());
-        let repeat = span.kind == Kind::Tool && span.tool_args.is_some() && last_tool.map(|i| out[i].name == name && out[i].args == span.tool_args).unwrap_or(false);
+        let repeat = span.kind == Kind::Tool && last_tool.is_some_and(|(i, last)| out[i].name == name && last.same_args(span));
         let outcome = if span.error.is_some() {
             "failed"
         } else if span.kind == Kind::Llm && stop(span.finish.as_deref()) == Stop::CutOff {
@@ -96,7 +96,7 @@ pub fn steps(spans: &[Span], findings: &[Finding]) -> Vec<Step> {
             "ok"
         };
         if span.kind == Kind::Tool {
-            last_tool = Some(out.len());
+            last_tool = Some((out.len(), span));
         }
         out.push(Step {
             n: out.len() + 1,

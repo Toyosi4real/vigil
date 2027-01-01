@@ -60,6 +60,9 @@ pub struct Span {
     pub cost: Option<f64>,
 }
 
+/// What text that was too long to keep whole ends in.
+pub const CUT: &str = " …[truncated]";
+
 fn none(count: &u64) -> bool {
     *count == 0
 }
@@ -102,6 +105,20 @@ pub fn stop(reason: Option<&str>) -> Stop {
 }
 
 impl Span {
+    /// Whether two tool calls were sent the same arguments. The same JSON in another order or spacing is the same: some
+    /// clients write an object's keys in a different order each time. Arguments that were too long to keep whole are
+    /// never taken for the same, since what was cut off may be where they differ.
+    pub fn same_args(&self, other: &Span) -> bool {
+        let (Some(a), Some(b)) = (self.tool_args.as_deref(), other.tool_args.as_deref()) else { return false };
+        if a.ends_with(CUT) || b.ends_with(CUT) {
+            return false;
+        }
+        // Parsing is saved for texts made of the same characters, which two different calls hardly ever are.
+        let sum = |text: &str| text.bytes().filter(|b| !b.is_ascii_whitespace()).fold((0u64, 0u64), |(n, s), b| (n + 1, s + (b as u64).pow(3)));
+        let parsed = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
+        a == b || (sum(a) == sum(b) && parsed(a).is_some_and(|a| Some(a) == parsed(b)))
+    }
+
     /// Whether this model call succeeded and gave nothing back: no tokens, no recorded text and no tool asked for. Text
     /// that was recorded counts for more than a token count of zero, which often means the exporter had none to report.
     pub fn answered_nothing(&self) -> bool {

@@ -155,7 +155,7 @@ pub fn detect(spans: &[Span], failed: bool, cost: f64, limits: &Limits) -> Vec<F
     let mut i = 0;
     while i < tools.len() {
         let mut j = i + 1;
-        while j < tools.len() && tools[i].tool_args.is_some() && tool_name(tools[j]) == tool_name(tools[i]) && tools[j].tool_args == tools[i].tool_args {
+        while j < tools.len() && tool_name(tools[j]) == tool_name(tools[i]) && tools[i].same_args(tools[j]) {
             j += 1;
         }
         let run = j - i;
@@ -536,5 +536,16 @@ mod tests {
         let (plain, skewed) = (detect(&[root.clone(), failing.clone()], false, 0.0, &Limits::default()), detect(&[early, root, failing], false, 0.0, &Limits::default()));
         assert!(plain[0].fingerprint.contains("|planner|"), "{}", plain[0].fingerprint);
         assert_eq!(plain[0].fingerprint, skewed[0].fingerprint, "one problem, one issue");
+    }
+
+    #[test]
+    fn a_loop_is_seen_through_reordered_arguments_but_not_assumed_of_ones_that_were_cut() {
+        let run = |args: [&str; 3]| kinds(&detect(&[tool("a", "search", args[0], 0, None), tool("b", "search", args[1], 1, None), tool("c", "search", args[2], 2, None)], false, 0.0, &Limits::default())).len();
+        assert_eq!(run(["{\"q\":\"refund\",\"page\":1}", "{\"page\": 1, \"q\": \"refund\"}", "{\"q\":\"refund\",\"page\":1}"]), 1);
+        assert_eq!(run(["{\"page\":12}", "{\"page\":21}", "{\"page\":12}"]), 0, "the same characters, but another page");
+        assert_eq!(run(["{\"q\":\"a b\"}", "{\"q\":\"ab\"}", "{\"q\":\"a b\"}"]), 0, "spacing inside a value counts");
+        assert_eq!(run(["refund", "refund", "refund"]), 1, "arguments need not be JSON");
+        let cut = format!("{{\"file\":\"{}{}", "x".repeat(50), crate::model::CUT);
+        assert_eq!(run([&cut, &cut, &cut]), 0, "they may differ where nothing was kept");
     }
 }
