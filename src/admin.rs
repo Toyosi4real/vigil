@@ -479,7 +479,7 @@ pub mod tests {
     }
 
     /// One request, the way a browser or a script would make it: the status and the JSON that came back.
-    /// Written out by hand because ureq, on macOS, now and then loses an answer whose connection the server has already closed.
+    /// Written out by hand, so that a test may also say what no well-behaved client would.
     pub async fn call(method: &str, url: String, headers: &[(&str, &str)], body: Option<Value>) -> (u16, Value) {
         let (address, path) = url.strip_prefix("http://").and_then(|rest| rest.split_at_checked(rest.find('/')?)).unwrap();
         let body = body.map(|body| body.to_string());
@@ -714,12 +714,7 @@ pub mod tests {
 
         // A body that is not JSON, or not sent as JSON, changes nothing.
         let url = format!("{base}/api/admin/detectors");
-        let plain = tokio::task::spawn_blocking(move || match ureq::put(&url).set("content-type", "text/plain").send_string("{}") {
-            Err(ureq::Error::Status(code, _)) => code,
-            other => panic!("{other:?}"),
-        })
-        .await
-        .unwrap();
+        let plain = tokio::task::spawn_blocking(move || crate::web::tests::ask("PUT", &url, &[("content-type", "text/plain")], b"{}").0).await.unwrap();
         assert_eq!(plain, 415);
 
         // Every change that was made, newest first, and none of the ones that were refused.

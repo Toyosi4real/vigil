@@ -24,6 +24,14 @@ fn serve(dir: &std::path::Path, more: &[&str]) -> (std::process::Child, BufReade
     (server, out, base)
 }
 
+/// One request to a running server: the status and the JSON that came back.
+fn ask(method: &str, url: &str, headers: &[(&str, &str)], body: &str) -> (u16, serde_json::Value) {
+    let agent = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().new_agent();
+    let request = headers.iter().fold(ureq::http::Request::builder().method(method).uri(url), |request, (name, value)| request.header(*name, *value));
+    let mut answer = if body.is_empty() { agent.run(request.body(()).unwrap()) } else { agent.run(request.header("content-type", "application/json").body(body).unwrap()) }.unwrap();
+    (answer.status().as_u16(), serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap())
+}
+
 fn stop(mut server: std::process::Child) {
     assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
     assert!(server.wait().unwrap().success(), "a server asked to stop exits with success");
@@ -33,7 +41,7 @@ fn stop(mut server: std::process::Child) {
 fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
     let dir = scratch("serve");
     let (server, mut out, base) = serve(&dir, &[]);
-    let meta: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/api/meta")).call().unwrap().into_string().unwrap()).unwrap();
+    let (_, meta) = ask("GET", &format!("{base}/api/meta"), &[], "");
     assert_eq!((meta["version"].as_str(), meta["traces"].as_u64()), (Some(env!("CARGO_PKG_VERSION")), Some(0)));
 
     // A second server on the same folder is turned away, and says which folder.
@@ -111,7 +119,7 @@ fn send_delivers_runs_and_says_what_to_do_when_it_cannot() {
     assert!(!ok && said.contains("refused the key"), "{said}");
     let (ok, said) = send(&["--url", &base, "--key", "s3cret-for-ingest"]);
     assert!(ok && said.contains("sent 3 simulated trace(s)"), "{said}");
-    let meta: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{base}/api/meta")).call().unwrap().into_string().unwrap()).unwrap();
+    let (_, meta) = ask("GET", &format!("{base}/api/meta"), &[], "");
     assert_eq!(meta["traces"], 3);
     // The key can come from the environment instead, where it does not show in the process list.
     let from_env = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["send", "--count", "2", "--url", &base]).env("VIGIL_INGEST_KEY", "s3cret-for-ingest").output().unwrap();
@@ -136,9 +144,8 @@ fn an_ingest_key_in_the_environment_is_required_like_one_given_with_the_option()
     out.read_line(&mut line).unwrap();
     let base = line.split_whitespace().find(|word| word.starts_with("http://")).unwrap().to_string();
     let post = |key: Option<&str>| {
-        let mut request = ureq::post(&format!("{base}/v1/traces")).set("content-type", "application/json");
-        if let Some(key) = key { request = request.set("x-vigil-key", key); }
-        match request.send_string(r#"{"resourceSpans":[]}"#) { Ok(response) => response.status(), Err(ureq::Error::Status(code, _)) => code, Err(other) => panic!("{other}") }
+        let header = key.map(|key| ("x-vigil-key", key));
+        ask("POST", &format!("{base}/v1/traces"), header.as_slice(), r#"{"resourceSpans":[]}"#).0
     };
     assert_eq!((post(None), post(Some("a-guess")), post(Some("kept-out-of-ps"))), (401, 401, 200));
     stop(server);
@@ -209,8 +216,8 @@ fn a_read_key_in_the_environment_is_required_to_look_and_a_short_one_stops_the_s
     out.read_line(&mut told).unwrap();
     assert!(told.contains("require a key from VIGIL_READ_KEY") && !told.contains("a-long-enough"), "{told}");
     let meta = format!("{}/api/meta", line.split_whitespace().find(|word| word.starts_with("http://")).unwrap());
-    assert!(matches!(ureq::get(&meta).call(), Err(ureq::Error::Status(401, _))));
-    assert_eq!(ureq::get(&meta).set("authorization", "Bearer a-long-enough-read-key").call().unwrap().status(), 200);
+    assert_eq!(ask("GET", &meta, &[], "").0, 401);
+    assert_eq!(ask("GET", &meta, &[("authorization", "Bearer a-long-enough-read-key")], "").0, 200);
     stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -219,8 +226,8 @@ fn a_read_key_in_the_environment_is_required_to_look_and_a_short_one_stops_the_s
 fn a_server_whose_admins_have_keys_of_their_own_may_listen_on_the_network_without_the_shared_one() {
     let dir = scratch("people");
     let (server, _out, base) = serve(&dir, &[]);
-    let made = ureq::post(&format!("{base}/api/admin/people")).set("content-type", "application/json").send_string(r#"{"name":"Ada"}"#).unwrap().into_string().unwrap();
-    let key = serde_json::from_str::<serde_json::Value>(&made).unwrap()["key"].as_str().unwrap().to_string();
+    let (_, made) = ask("POST", &format!("{base}/api/admin/people"), &[], r#"{"name":"Ada"}"#);
+    let key = made["key"].as_str().unwrap().to_string();
     stop(server);
     let (server, mut out, base) = serve(&dir, &["--host", "0.0.0.0"]);
     let base = base.replace("0.0.0.0", "127.0.0.1");
@@ -228,11 +235,11 @@ fn a_server_whose_admins_have_keys_of_their_own_may_listen_on_the_network_withou
     out.read_line(&mut told).unwrap();
     assert!(told.contains("require an admin key made on that page"), "{told}");
     let state = format!("{base}/api/admin/state");
-    assert!(matches!(ureq::get(&state).call(), Err(ureq::Error::Status(401, _))));
-    let now: serde_json::Value = serde_json::from_str(&ureq::get(&state).set("x-vigil-admin-key", &key).call().unwrap().into_string().unwrap()).unwrap();
+    assert_eq!(ask("GET", &state, &[], "").0, 401);
+    let (_, now) = ask("GET", &state, &[("x-vigil-admin-key", &key)], "");
     // The last key stays, or anyone on the network could change the settings.
     let id = now["access"]["people"][0]["id"].as_str().unwrap();
-    assert!(matches!(ureq::delete(&format!("{base}/api/admin/people/{id}")).set("x-vigil-admin-key", &key).call(), Err(ureq::Error::Status(409, _))));
+    assert_eq!(ask("DELETE", &format!("{base}/api/admin/people/{id}"), &[("x-vigil-admin-key", &key)], "").0, 409);
     stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }

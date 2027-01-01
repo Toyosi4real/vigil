@@ -146,13 +146,13 @@ pub fn test_message() -> Value {
 
 /// Sends one message. Redirects are not followed: the message goes where the admin said or nowhere.
 pub fn post(url: &str, message: &Value) -> Result<(), String> {
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout(TIMEOUT).build();
-    match agent.post(url).set("content-type", "application/json").send_string(&message.to_string()) {
-        Ok(response) if (200..300).contains(&response.status()) => Ok(()),
-        Ok(response) => Err(format!("{} answered {}, and redirects are not followed", host(url), response.status())),
-        Err(ureq::Error::Status(code, _)) => Err(format!("{} answered {code}", host(url))),
-        // The transport's own words repeat the whole address, which may hold a secret.
-        Err(ureq::Error::Transport(transport)) => Err(format!("could not reach {}: {}", host(url), transport.message().unwrap_or(&transport.kind().to_string()))),
+    match crate::web::agent(Some(TIMEOUT)).post(url).header("content-type", "application/json").send(message.to_string()) {
+        Ok(response) if response.status().is_success() => Ok(()),
+        Ok(response) if response.status().is_redirection() => Err(format!("{} answered {}, and redirects are not followed", host(url), response.status().as_u16())),
+        Ok(response) => Err(format!("{} answered {}", host(url), response.status().as_u16())),
+        // These words repeat the whole address, which may hold a secret.
+        Err(ureq::Error::BadUri(_)) => Err(format!("the address at {} is not one a message can be sent to", host(url))),
+        Err(error) => Err(format!("could not reach {}: {error}", host(url))),
     }
 }
 

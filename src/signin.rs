@@ -172,6 +172,7 @@ pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> Respon
 mod tests {
     use super::*;
     use crate::admin::tests::{call, listen_reading, serve};
+    use crate::web::tests::ask;
 
     const KEY: &str = "a-long-enough-read-key";
     const OTHER: &str = "another-key-for-reading";
@@ -275,12 +276,13 @@ mod tests {
             assert_eq!(call("GET", format!("{base}{path}"), &[], None).await.0, 200, "the sign-in page needs {path}");
         }
         let post = |path: &str, key: &str, more: &str| {
-            let request = ureq::post(&format!("{base}{path}")).set("cookie", more).set("x-forwarded-proto", if more == "tls" { "https" } else { "http" });
+            let (url, more) = (format!("{base}{path}"), more.to_string());
             let body = json!({ "key": key }).to_string();
             async move {
-                tokio::task::spawn_blocking(move || match request.set("content-type", "application/json").send_string(&body) {
-                    Ok(answer) | Err(ureq::Error::Status(_, answer)) => (answer.status(), answer.header("set-cookie").map(str::to_string)),
-                    Err(other) => panic!("{other}"),
+                tokio::task::spawn_blocking(move || {
+                    let headers = [("cookie", more.as_str()), ("x-forwarded-proto", if more == "tls" { "https" } else { "http" }), ("content-type", "application/json")];
+                    let (status, headers, _) = ask("POST", &url, &headers, body.as_bytes());
+                    (status, headers.get("set-cookie").map(|line| line.to_str().unwrap().to_string()))
                 }).await.unwrap()
             }
         };
@@ -326,10 +328,9 @@ mod tests {
         let sign_in = |key: &str| {
             let (url, body) = (format!("{base}/api/sign-in"), json!({ "key": key }).to_string());
             async move {
-                tokio::task::spawn_blocking(move || match ureq::post(&url).set("content-type", "application/json").send_string(&body) {
-                    Ok(answer) => answer.header("set-cookie").and_then(|line| line.split(';').next()).map(str::to_string),
-                    Err(ureq::Error::Status(401, _)) => None,
-                    Err(other) => panic!("{other}"),
+                tokio::task::spawn_blocking(move || {
+                    let (_, headers, _) = ask("POST", &url, &[("content-type", "application/json")], body.as_bytes());
+                    headers.get("set-cookie").and_then(|line| line.to_str().unwrap().split(';').next()).map(str::to_string)
                 }).await.unwrap()
             }
         };

@@ -659,6 +659,7 @@ async fn stream(State(app): Shared) -> Sse<impl Stream<Item = Result<Event, Infa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::tests::ask;
 
     #[test]
     fn ranges_are_read_as_nanoseconds() {
@@ -802,10 +803,9 @@ mod tests {
         let get = |path: &str| {
             let url = format!("{base}{path}");
             async move {
-                tokio::task::spawn_blocking(move || match ureq::get(&url).call() {
-                    Ok(response) => (response.status(), serde_json::from_str::<Value>(&response.into_string().unwrap()).unwrap()),
-                    Err(ureq::Error::Status(code, response)) => (code, serde_json::from_str::<Value>(&response.into_string().unwrap()).unwrap()),
-                    Err(other) => panic!("{other}"),
+                tokio::task::spawn_blocking(move || {
+                    let (status, _, body) = ask("GET", &url, &[], b"");
+                    (status, serde_json::from_slice::<Value>(&body).unwrap())
                 })
                 .await
                 .unwrap()
@@ -860,7 +860,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vigil-api-{}-{}", std::process::id(), now_ns()));
         let config = || Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() };
         let serve = |engine: Arc<Engine>| crate::admin::tests::listen(engine, None, Some("secret"));
-        let get = |url: String| async move { tokio::task::spawn_blocking(move || serde_json::from_str::<Value>(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()).await.unwrap() };
+        let get = |url: String| async move { tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&ask("GET", &url, &[], b"").2).unwrap()).await.unwrap() };
 
         let engine = Arc::new(Engine::open(config()).unwrap());
         let base = serve(engine.clone()).await;
@@ -879,19 +879,15 @@ mod tests {
 
         let (url, sent) = (format!("{base}/v1/traces"), body.clone());
         let statuses = tokio::task::spawn_blocking(move || {
-            let code = |result: Result<ureq::Response, ureq::Error>| match result {
-                Ok(response) => response.status(),
-                Err(ureq::Error::Status(code, _)) => code,
-                Err(other) => panic!("{other}"),
-            };
-            let no_key = code(ureq::post(&url).set("content-type", "application/json").send_string(&sent));
-            let protobuf = code(ureq::post(&url).set("content-type", "application/x-protobuf").set("authorization", "Bearer secret").send_string("x"));
-            let packed = |encoding: &str, body: &[u8]| code(ureq::post(&url).set("content-type", "application/json").set("content-encoding", encoding).set("authorization", "Bearer secret").send_bytes(body));
+            let (json, key) = (("content-type", "application/json"), ("authorization", "Bearer secret"));
+            let no_key = ask("POST", &url, &[json], sent.as_bytes()).0;
+            let protobuf = ask("POST", &url, &[("content-type", "application/x-protobuf"), key], b"x").0;
+            let packed = |encoding: &str, body: &[u8]| ask("POST", &url, &[json, ("content-encoding", encoding), key], body).0;
             // `{"resourceSpans":[]}` packed by gzip, the same cut short, and an encoding Vigil does not read.
             let whole = inflate::tests::unhex("1f8b08000000000002ffab562a4a2dce2f2d4a4e0d2e48cc2b56b28a8ead050095e3b04c14000000");
             let packed = [packed("gzip", &whole), packed("gzip", &whole[..12]), packed("br", &whole)];
-            let garbage = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string("{not json"));
-            let good = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string(&sent));
+            let garbage = ask("POST", &url, &[json, key], b"{not json").0;
+            let good = ask("POST", &url, &[json, key], sent.as_bytes()).0;
             (no_key, protobuf, packed, garbage, good)
         })
         .await
@@ -902,12 +898,9 @@ mod tests {
         let url = format!("{base}/v1/traces");
         let (wrong_key, partial) = tokio::task::spawn_blocking(move || {
             let batch = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"no ids"},{"traceId":"ab","spanId":"cd","name":"kept","startTimeUnixNano":"1700000000000000000"},{"traceId":"ab","spanId":"ce","name":"no start time"}]}]}]}"#;
-            let wrong_key = match ureq::post(&url).set("x-vigil-key", "guess").send_string(batch) {
-                Err(ureq::Error::Status(code, _)) => code,
-                other => panic!("{other:?}"),
-            };
-            let partial = ureq::post(&url).set("x-vigil-key", "secret").send_string(batch).unwrap().into_string().unwrap();
-            (wrong_key, serde_json::from_str::<Value>(&partial).unwrap())
+            let wrong_key = ask("POST", &url, &[("x-vigil-key", "guess")], batch.as_bytes()).0;
+            let partial = ask("POST", &url, &[("x-vigil-key", "secret")], batch.as_bytes()).2;
+            (wrong_key, serde_json::from_slice::<Value>(&partial).unwrap())
         })
         .await
         .unwrap();
@@ -919,11 +912,8 @@ mod tests {
         // The encoding most SDKs use unless told otherwise, answered in kind.
         let url = format!("{base}/v1/traces");
         let (kind, answer) = tokio::task::spawn_blocking(move || {
-            let response = ureq::post(&url).set("content-type", "application/x-protobuf").set("authorization", "Bearer secret").send_bytes(&protobuf::tests::sample(1_700_000_000_000_000_000)).unwrap();
-            let kind = response.header("content-type").unwrap().to_string();
-            let mut answer = Vec::new();
-            std::io::Read::read_to_end(&mut response.into_reader(), &mut answer).unwrap();
-            (kind, answer)
+            let (_, headers, answer) = ask("POST", &url, &[("content-type", "application/x-protobuf"), ("authorization", "Bearer secret")], &protobuf::tests::sample(1_700_000_000_000_000_000));
+            (headers["content-type"].to_str().unwrap().to_string(), answer)
         }).await.unwrap();
         assert_eq!((kind.as_str(), answer), ("application/x-protobuf", protobuf::response(1, "spans without a trace id, a span id or a start time were skipped")));
         assert_eq!(get(format!("{base}/api/traces/{}", "ab".repeat(16))).await["spans"][0]["tool"], "lookup_order");
@@ -957,12 +947,12 @@ mod tests {
         // Every answer, page or data, says what the browser may load beside it and that no other site may frame it.
         let (page, data) = tokio::task::spawn_blocking({
             let base = base.clone();
-            move || (ureq::get(&base).call().unwrap(), ureq::get(&format!("{base}/api/meta")).call().unwrap())
+            move || (ask("GET", &base, &[], b"").1, ask("GET", &format!("{base}/api/meta"), &[], b"").1)
         }).await.unwrap();
-        for response in [&page, &data] {
-            let policy = response.header("content-security-policy").unwrap();
+        for headers in [&page, &data] {
+            let policy = headers["content-security-policy"].to_str().unwrap();
             assert!(policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe"), "{policy}");
-            assert_eq!((response.header("x-content-type-options"), response.header("x-frame-options")), (Some("nosniff"), Some("DENY")));
+            assert_eq!((&headers["x-content-type-options"], &headers["x-frame-options"]), (&"nosniff".parse::<header::HeaderValue>().unwrap(), &"DENY".parse().unwrap()));
         }
 
         // Stop, reopen the same folder, and the run is still there.
@@ -1037,7 +1027,7 @@ mod tests {
         let (base, dir, engine) = serve("metrics", None, None).await;
         let at = now_ns() - 1_000_000;
         engine.ingest(vec![Span { service: "say \"hi\"\\\n".into(), error: Some("gave up".into()), ..span("t1", "1", None, Kind::Agent, at) }]).unwrap();
-        let text = tokio::task::spawn_blocking(move || ureq::get(&format!("{base}/metrics")).call().unwrap().into_string().unwrap()).await.unwrap();
+        let text = tokio::task::spawn_blocking(move || String::from_utf8(ask("GET", &format!("{base}/metrics"), &[], b"").2).unwrap()).await.unwrap();
         for line in ["vigil_runs_held 1", "vigil_spans_received_total 1", "vigil_log_ok 1", "vigil_open_issues{severity=\"critical\"} 0", r#"vigil_agent_failed_runs_last_hour{agent="say \"hi\"\\\n"} 1"#] {
             assert!(text.lines().any(|l| l == line), "{line} is not in\n{text}");
         }
