@@ -350,6 +350,8 @@ async function traceDetail(id) {
     for (const [key, row] of rows) { row.classList.toggle("on", key === spanId); row.setAttribute("aria-pressed", String(key === spanId)); }
     const span = data.spans.find((x) => x.span_id === spanId);
     const fact = (label, value) => value != null && value !== "" && [h("dt", null, label), h("dd", { title: String(value) }, String(value))];
+    // What does not fit on a line beside its name gets a block of its own, where all of it can be read.
+    const attrs = Object.entries(span.attrs || {}), long = (value) => value.length > 32 || value.includes("\n");
     inspector.replaceChildren(
       h("header", null, h("h2", null, shortName(span.name)), h("small", null, kindName[span.kind])),
       h("div", { class: "body" },
@@ -361,7 +363,7 @@ async function traceDetail(id) {
         span.tool_args && recorded("Arguments", span.tool_args),
         span.input && recorded("Input", span.input),
         span.output && recorded("Output", span.output),
-        span.attrs && [h("h4", null, "Other attributes"), h("dl", null, Object.entries(span.attrs).map(([key, value]) => fact(key, value)))]));
+        span.attrs && [h("h4", null, "Other attributes"), h("dl", null, attrs.filter(([, value]) => !long(value)).map(([key, value]) => fact(key, value))), attrs.filter(([, value]) => long(value)).map(([key, value]) => recorded(key, value))]));
     if (scroll) rows.get(spanId)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
   const fall = h("div", { class: "fall" },
