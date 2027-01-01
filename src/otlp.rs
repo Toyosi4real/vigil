@@ -9,6 +9,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const TEXT_LIMIT: usize = 32 * 1024;
+/// More tokens than any call could hold. A count above this is a broken exporter's, and a few of them added together
+/// would pass the largest number there is and come out small.
+const MOST_TOKENS: f64 = 1e12;
 /// OTLP's ids are 32 and 16 characters. Anything much longer is not an id.
 const LONGEST_ID: usize = 128;
 
@@ -160,7 +163,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 }).map(clip);
                 let end_ns = number(raw.get("endTimeUnixNano")).max(start_ns);
                 let parent_id = id(raw, "parentSpanId");
-                let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.max(0.0) as u64).unwrap_or(0);
+                let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.clamp(0.0, MOST_TOKENS) as u64).unwrap_or(0);
                 let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt"]);
                 let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"]);
                 let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens", "llm.token_count.prompt_details.cache_read"]);
@@ -338,6 +341,16 @@ mod tests {
             let (spans, skipped) = parse(&request(json!({ "traceId": "a", "spanId": "b", "startTimeUnixNano": start, "endTimeUnixNano": "20" }))).unwrap();
             assert_eq!((spans.len(), skipped), (0, 1), "{start}");
         }
+    }
+
+    #[test]
+    fn impossible_token_counts_are_held_to_what_can_be_added_up() {
+        let count = |value: Value| {
+            let span = parse(&request(json!({ "traceId": "ab", "spanId": "01", "startTimeUnixNano": 5, "attributes": [{ "key": "gen_ai.usage.input_tokens", "value": value }] }))).unwrap().0.remove(0);
+            span.input_tokens
+        };
+        assert_eq!((count(json!({ "intValue": "18446744073709551615" })), count(json!({ "stringValue": "inf" }))), (MOST_TOKENS as u64, MOST_TOKENS as u64));
+        assert_eq!((count(json!({ "intValue": "-5" })), count(json!({ "stringValue": "NaN" })), count(json!({ "doubleValue": 12.0 }))), (0, 0, 12));
     }
 
     #[test]
