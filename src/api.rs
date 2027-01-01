@@ -51,9 +51,34 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MOST_SENT))
+        .layer(axum::middleware::from_fn(explain))
         .layer(axum::middleware::map_response(harden))
         .with_state(app)
+}
+
+/// Puts refusals that come from the router, before any of the functions below was reached, into the same JSON as the
+/// rest: no such address, a method an address does not take, a body too large or not what it should be.
+async fn explain(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (method, path) = (request.method().clone(), request.uri().path().to_string());
+    let response = next.run(request).await;
+    let status = response.status();
+    let told = response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind == "application/json");
+    if told || !(status.is_client_error() || status.is_server_error()) || !(path.starts_with("/api/") || path.starts_with("/v1/")) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let message = match status {
+        StatusCode::NOT_FOUND => format!("there is nothing at {path}"),
+        StatusCode::METHOD_NOT_ALLOWED => format!("{path} does not take {method}"),
+        StatusCode::PAYLOAD_TOO_LARGE => format!("the request is larger than {} MB. Send smaller batches, or compress them with gzip.", MOST_SENT >> 20),
+        _ => axum::body::to_bytes(body, 4_096).await.ok().map(|said| String::from_utf8_lossy(&said).into_owned()).filter(|said| !said.is_empty()).unwrap_or_else(|| status.to_string()),
+    };
+    let mut answer = problem(status, message);
+    if let Some(allow) = parts.headers.get(header::ALLOW) {
+        answer.headers_mut().insert(header::ALLOW, allow.clone());
+    }
+    answer
 }
 
 /// What the dashboard may load and where it may be shown: its own files and nothing else, in no other site's frame.
@@ -101,7 +126,8 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim_start_matches(' '))
 }
 
-/// The most bytes a compressed request may unpack to.
+/// The most bytes a request may send, and the most a compressed one may unpack to.
+const MOST_SENT: usize = 16 * 1024 * 1024;
 const MOST_UNPACKED: usize = 64 * 1024 * 1024;
 
 async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
@@ -855,6 +881,24 @@ mod tests {
         let (status, answer) = call("POST", format!("{base}/v1/traces"), &[], Some(body)).await;
         assert!(status == 503 && answer["error"].as_str().unwrap().contains("could not write to the log"), "{status} {answer}");
         assert!(engine.inner.read().unwrap().traces.is_empty(), "what is not on disk is not shown either");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_refusal_is_json_that_says_what_was_wrong_even_when_no_handler_was_reached() {
+        use crate::admin::tests::{call, serve};
+        let (base, dir, _engine) = serve("refusals", None, None).await;
+        for (method, path, body, status, said) in [
+            ("GET", "/api/nowhere", None, 404, "nothing at /api/nowhere"),
+            ("POST", "/v1/metrics", Some(json!({})), 404, "nothing at /v1/metrics"),
+            ("GET", "/v1/traces", None, 405, "/v1/traces does not take GET"),
+            ("POST", "/api/issues/resolve", None, 415, "application/json"),
+            ("POST", "/v1/traces", Some(json!("x".repeat(MOST_SENT))), 413, "larger than 16 MB"),
+            ("GET", "/api/traces/none", None, 404, "no trace with that id"),
+        ] {
+            let (code, answer) = call(method, format!("{base}{path}"), &[], body).await;
+            assert!(code == status && answer["error"].as_str().is_some_and(|error| error.contains(said)), "{method} {path}: {code} {answer}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
