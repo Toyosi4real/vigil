@@ -50,7 +50,7 @@ const fmt = {
   },
   usd(v) { return v === 0 ? "$0" : v < 0.00005 ? "<$0.0001" : v < 0.01 ? "$" + v.toFixed(4) : v < 100 ? "$" + v.toFixed(2) : "$" + Math.round(v).toLocaleString("en-US"); },
   pct(v) { return v > 0 && v < 0.0005 ? "<0.1%" : (v * 100).toFixed(v < 0.1 ? 1 : 0) + "%"; },
-  bytes(b) { return b < 1e6 ? (b / 1e3).toFixed(0) + " kB" : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(2) + " GB"; },
+  bytes(b) { return b < 999.5e3 ? (b / 1e3).toFixed(0) + " kB" : b < 999.95e6 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(2) + " GB"; },
   ago(ms) { const sec = Math.max(0, (Date.now() - ms) / 1000); return sec < 5 ? "just now" : sec < 60 ? Math.floor(sec) + "s ago" : sec < 3600 ? Math.floor(sec / 60) + "m ago" : sec < 86400 ? Math.floor(sec / 3600) + "h ago" : Math.floor(sec / 86400) + "d ago"; },
   clock(ms, withDay) { const d = new Date(ms); const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); return withDay ? d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + t : t; },
 };
