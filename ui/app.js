@@ -258,6 +258,7 @@ async function traces() {
     data.traces.push(...page.traces);
     Object.assign(data, { more: page.more, next: page.next });
   }
+  const filtered = Object.keys(noFilters).some((key) => f[key] !== noFilters[key]);
   const longest = Math.max(1, ...data.traces.map((t) => t.duration_ms));
   const rerun = () => { state.limit = 100; history.replaceState(null, "", runsHref(state.arg)); render(); };
   const search = h("input", { type: "search", placeholder: "Search by name, agent, model, id, error or finding", value: f.q, "aria-label": "Search runs" });
@@ -275,7 +276,8 @@ async function traces() {
       h("td", { class: "r num" }, fmt.count(t.input_tokens + t.output_tokens)),
       h("td", { class: "r num" }, spent(t)),
       h("td", null, t.findings ? h("span", { class: `tag s${t.severity}` }, `${t.findings} ${t.findings === 1 ? "finding" : "findings"}`) : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")
-    : empty("No runs match", issue ? "Try fewer filters." : "Try a wider time range or fewer filters.");
+    : filtered ? [empty("No runs match", issue ? "No run with this issue passes the filters." : "Try a wider time range or fewer filters."), h("div", { class: "after" }, h("button", { class: "btn", type: "button", onclick: () => { Object.assign(f, noFilters); rerun(); } }, "Clear the filters"))]
+    : empty("No runs in this period", state.service ? `${state.service} has not run in it. Try a wider time range, or all agents.` : "Try a wider time range.");
   if (issue) document.getElementById("title").textContent = data.issue ? data.issue.title : "Runs with this issue";
   state.fresh.clear();
   return [

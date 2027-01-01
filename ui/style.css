@@ -95,6 +95,7 @@ select:focus-visible, input:focus-visible, button:focus-visible, a:focus-visible
 .chart .hover { fill: var(--ink); opacity: .06; }
 .empty { padding: 44px 16px; text-align: center; color: var(--ink-3); }
 .empty b { display: block; color: var(--ink-2); font-weight: 600; margin-bottom: 4px; }
+.empty + .after { margin-top: -28px; padding-bottom: 40px; text-align: center; }
 
 /* Tables */
 table { width: 100%; border-collapse: collapse; }
