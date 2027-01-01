@@ -47,6 +47,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/issues/resolve", post(resolve))
         .route("/api/meta", get(meta))
         .route("/api/stream", get(stream))
+        .route("/metrics", get(metrics))
         .merge(crate::admin::routes(app.clone()))
         .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
@@ -422,6 +423,53 @@ async fn trace(State(app): Shared, Path(id): Path<String>) -> Response {
         value
     }).collect();
     Json(json!({ "summary": summary_json(&trace.summary), "spans": spans, "findings": trace.findings })).into_response()
+}
+
+/// A label's value as Prometheus wants it quoted. Agents name themselves, so anything may be in there.
+fn label(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+/// The state of the server and of each agent's last hour, in the text format Prometheus and its like collect.
+async fn metrics(State(app): Shared) -> Response {
+    use std::fmt::Write;
+    let engine = &app.engine;
+    let mut out = String::new();
+    let mut family = |name: &str, kind: &str, help: &str, values: Vec<(String, f64)>| {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for (labels, value) in values {
+            let _ = writeln!(out, "{name}{labels} {value}");
+        }
+    };
+    let (intake, (_, bytes)) = (engine.intake(), engine.disk());
+    let plain = |value: f64| vec![(String::new(), value)];
+    family("vigil_spans_received_total", "counter", "Spans taken in since the start.", plain(intake.spans_total as f64));
+    family("vigil_batches_received_total", "counter", "Export requests taken in since the start.", plain(intake.batches_total as f64));
+    family("vigil_requests_refused_total", "counter", "Export requests turned away for a missing or wrong key since the start.", plain(intake.refused_total as f64));
+    family("vigil_log_bytes", "gauge", "Size of the log on disk.", plain(bytes as f64));
+    family("vigil_log_ok", "gauge", "1 while the log can be written and looked after, 0 when it cannot.", plain(engine.trouble().is_none() as u8 as f64));
+    let inner = engine.inner.read().unwrap();
+    family("vigil_runs_held", "gauge", "Runs held in memory.", plain(inner.traces.len() as f64));
+    family("vigil_spans_held", "gauge", "Spans held in memory.", plain(inner.spans as f64));
+    let mut open = [0u32; 4];
+    for issue in inner.issues.values().filter(|issue| !issue.resolved) {
+        open[(issue.severity as usize).min(3)] += 1;
+    }
+    family("vigil_open_issues", "gauge", "Issues not marked resolved.", [(1, "note"), (2, "warning"), (3, "critical")].map(|(n, word)| (format!("{{severity=\"{word}\"}}"), open[n] as f64)).to_vec());
+    let mut agents: BTreeMap<&str, Tally> = BTreeMap::new();
+    for (_, id) in inner.order.range((now_ns().saturating_sub(3_600 * 1_000_000_000), String::new())..) {
+        if let Some(trace) = inner.traces.get(id) {
+            agents.entry(&trace.summary.service).or_default().add(&trace.summary);
+        }
+    }
+    let each = |value: fn(&Tally) -> f64| agents.iter().map(|(name, tally)| (format!("{{agent=\"{}\"}}", label(name)), value(tally))).collect::<Vec<_>>();
+    family("vigil_agent_runs_last_hour", "gauge", "Runs started in the last hour.", each(|t| t.traces as f64));
+    family("vigil_agent_failed_runs_last_hour", "gauge", "Runs started in the last hour that ended in an error.", each(|t| t.errors as f64));
+    family("vigil_agent_flagged_runs_last_hour", "gauge", "Runs started in the last hour with a warning or critical finding.", each(|t| t.flagged as f64));
+    family("vigil_agent_cost_dollars_last_hour", "gauge", "What the runs started in the last hour cost, as far as their models have a price.", each(|t| t.cost));
+    family("vigil_agent_run_p95_seconds_last_hour", "gauge", "How long the slowest 5% of the runs started in the last hour took at least.", each(|t| t.latency.quantile(0.95) as f64 / 1e6));
+    drop(inner);
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], out).into_response()
 }
 
 /// One side of a comparison: the run's summary and its steps.
@@ -962,6 +1010,24 @@ mod tests {
         assert_eq!((ids(&second), &second["next"]), (vec!["t3".into(), "t1".into()], &Value::Null));
         assert_eq!(ids(&ask("&sort=started".into()).await.1)[0], "t4");
         assert_eq!((ask("&sort=name".into()).await.0, ask("&sort=cost&cursor=x-y".into()).await.0), (400, 400));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_metrics_page_can_be_collected_and_survives_any_agent_s_name() {
+        use crate::admin::tests::serve;
+        use crate::engine::tests::span;
+        use crate::model::{Kind, Span};
+        let (base, dir, engine) = serve("metrics", None, None).await;
+        let at = now_ns() - 1_000_000;
+        engine.ingest(vec![Span { service: "say \"hi\"\\\n".into(), error: Some("gave up".into()), ..span("t1", "1", None, Kind::Agent, at) }]).unwrap();
+        let text = tokio::task::spawn_blocking(move || ureq::get(&format!("{base}/metrics")).call().unwrap().into_string().unwrap()).await.unwrap();
+        for line in ["vigil_runs_held 1", "vigil_spans_received_total 1", "vigil_log_ok 1", "vigil_open_issues{severity=\"critical\"} 0", r#"vigil_agent_failed_runs_last_hour{agent="say \"hi\"\\\n"} 1"#] {
+            assert!(text.lines().any(|l| l == line), "{line} is not in\n{text}");
+        }
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            assert!(line.rsplit_once(' ').is_some_and(|(_, value)| value.parse::<f64>().is_ok()), "{line}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

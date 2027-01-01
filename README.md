@@ -163,6 +163,7 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 | `POST /api/issues/resolve` | `{"fingerprint": "...", "resolved": true}` |
 | `GET /api/meta` | Version, agents and models seen, runs and spans held, disk use, and the detector limits |
 | `GET /api/stream` | Server-sent events, one per run that changes |
+| `GET /metrics` | The same figures for Prometheus: what ingest took in, the log's size and health, open issues by severity, and each agent's runs, failures, findings, cost and 95th percentile over the last hour |
 
 The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <key>` or `x-vigil-admin-key: <key>`. Bodies are JSON; a field Vigil does not know is refused, not ignored.
 
