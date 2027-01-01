@@ -102,6 +102,22 @@ fn take(attrs: &mut BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| attrs.remove(*key))
 }
 
+/// Puts messages back together that were spread over one attribute per field, `gen_ai.prompt.0.role`,
+/// `gen_ai.prompt.0.content`, `gen_ai.prompt.1.role` and so on, as the JSON list they came from. Takes them out of `attrs`.
+fn messages(attrs: &mut BTreeMap<String, String>, prefix: &str) -> Option<String> {
+    let mut found: BTreeMap<u32, serde_json::Map<String, Value>> = BTreeMap::new();
+    let keys: Vec<String> = attrs.range(prefix.to_string()..).map(|(key, _)| key).take_while(|key| key.starts_with(prefix)).cloned().collect();
+    for key in keys {
+        let Some((index, field)) = key[prefix.len()..].split_once('.').and_then(|(index, field)| Some((index.parse().ok()?, field))) else { continue };
+        // OpenInference says "message" once more in between.
+        let field = field.strip_prefix("message.").unwrap_or(field).to_string();
+        if let Some(value) = attrs.remove(&key) {
+            found.entry(index).or_default().insert(field, Value::String(value));
+        }
+    }
+    (!found.is_empty()).then(|| Value::from_iter(found.into_values().map(Value::Object)).to_string())
+}
+
 /// What the last exception recorded on a span said. SDKs record a raised exception as a span event named
 /// `exception`, and many set the status to error without repeating the message there.
 fn exception(events: Option<&Value>) -> Option<String> {
@@ -185,6 +201,9 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens", "llm.token_count.prompt_details.cache_read"]);
                 let cache_write_tokens = amount(&mut attrs, &["gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens", "llm.token_count.prompt_details.cache_write"]);
                 // OpenInference has no attribute for a tool call's arguments: they are the tool span's input.
+                let finish = take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]).or_else(|| take(&mut attrs, &["gen_ai.completion.0.finish_reason"]));
+                let asked = messages(&mut attrs, "gen_ai.prompt.").or_else(|| messages(&mut attrs, "llm.input_messages."));
+                let answered = messages(&mut attrs, "gen_ai.completion.").or_else(|| messages(&mut attrs, "llm.output_messages."));
                 let tool_args = take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments"])
                     .or_else(|| if kind == Kind::Tool { take(&mut attrs, &["input.value", "traceloop.entity.input"]) } else { None });
                 spans.push(Span {
@@ -204,9 +223,9 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     cache_write_tokens,
                     tool: tool.map(clip_name),
                     tool_args: tool_args.map(clip),
-                    finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]).map(clip_name),
-                    input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value", "traceloop.entity.input"]).map(clip),
-                    output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value", "traceloop.entity.output"]).map(clip),
+                    finish: finish.map(clip_name),
+                    input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value", "traceloop.entity.input"]).or(asked).map(clip),
+                    output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value", "traceloop.entity.output"]).or(answered).map(clip),
                     // Attributes Vigil has no field for can be as long as a prompt, and are held in memory like one.
                     attrs: attrs.into_iter().map(|(key, value)| (key, clip(value))).collect(),
                     cost: None,
@@ -343,6 +362,26 @@ mod tests {
         for (request, kind) in [("chat", Kind::Llm), ("completion", Kind::Llm), ("embedding", Kind::Retrieval), ("rerank", Kind::Retrieval)] {
             assert_eq!(span(&[("llm.request.type", request), ("gen_ai.request.model", "some-model")]).kind, kind, "{request}");
         }
+    }
+
+    #[test]
+    fn messages_spread_over_numbered_attributes_are_put_back_together_in_order() {
+        let attr = |key: String, value: &str| json!({ "key": key, "value": { "stringValue": value } });
+        let mut attributes = vec![attr("gen_ai.request.model".into(), "claude-sonnet-5-6"), attr("gen_ai.completion.0.content".into(), "Your order"), attr("gen_ai.completion.0.finish_reason".into(), "max_tokens"), attr("gen_ai.prompt.cached".into(), "yes")];
+        // Twelve of them, so that the tenth must not sort before the second.
+        for index in 0..12 {
+            attributes.push(attr(format!("gen_ai.prompt.{index}.role"), if index % 2 == 0 { "user" } else { "assistant" }));
+            attributes.push(attr(format!("gen_ai.prompt.{index}.content"), &format!("message {index}")));
+        }
+        let span = parse(&request(json!({ "traceId": "aa", "spanId": "bb", "startTimeUnixNano": 10, "attributes": attributes }))).unwrap().0.remove(0);
+        let asked: Value = serde_json::from_str(span.input.as_deref().unwrap()).unwrap();
+        assert_eq!((asked.as_array().unwrap().len(), &asked[2], &asked[10]["content"]), (12, &json!({ "role": "user", "content": "message 2" }), &json!("message 10")));
+        assert_eq!(serde_json::from_str::<Value>(span.output.as_deref().unwrap()).unwrap(), json!([{ "content": "Your order" }]));
+        assert_eq!(span.finish.as_deref(), Some("max_tokens"), "so a cut-off answer is found here too");
+        assert_eq!(span.attrs.keys().collect::<Vec<_>>(), ["gen_ai.prompt.cached"]);
+        let inference = json!([attr("openinference.span.kind".into(), "LLM"), attr("llm.input_messages.0.message.role".into(), "user"), attr("llm.input_messages.0.message.content".into(), "hi")]);
+        let span = parse(&request(json!({ "traceId": "aa", "spanId": "bb", "startTimeUnixNano": 10, "attributes": inference }))).unwrap().0.remove(0);
+        assert_eq!(serde_json::from_str::<Value>(span.input.as_deref().unwrap()).unwrap(), json!([{ "role": "user", "content": "hi" }]));
     }
 
     #[test]
