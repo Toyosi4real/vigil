@@ -2,7 +2,7 @@
 //!
 //! It understands the GenAI semantic conventions (`gen_ai.*`), which is what the common agent
 //! frameworks and SDK instrumentations emit, and the OpenInference names (`openinference.span.kind`, `llm.*`,
-//! `tool.name`) and OpenLLMetry ones (`traceloop.*`, `llm.request.type`) that other instrumentations use for the same
+//! `tool.name`) and OpenLLMetry ones (`traceloop.*`, `llm.request.type`) and the Vercel AI SDK's (`ai.*`) that other instrumentations use for the same
 //! things. Anything else is kept as plain attributes.
 
 use crate::model::{Kind, Span};
@@ -161,8 +161,10 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 // OpenLLMetry marks its own spans with one attribute and its model calls with another, in small letters.
                 let traceloop = take(&mut attrs, &["traceloop.span.kind"]);
                 let request = take(&mut attrs, &["llm.request.type"]);
-                let tool = take(&mut attrs, &["gen_ai.tool.name", "tool.name"]).or_else(|| if traceloop.as_deref() == Some("tool") { take(&mut attrs, &["traceloop.entity.name"]) } else { None });
-                let model = take(&mut attrs, &["gen_ai.response.model"]).or_else(|| attrs.get("gen_ai.request.model").cloned()).or_else(|| take(&mut attrs, &["llm.model_name"]));
+                // The Vercel AI SDK names the function a span stands for. Only its model calls carry `gen_ai.*` names as well.
+                let sdk = take(&mut attrs, &["ai.operationId"]);
+                let tool = take(&mut attrs, &["gen_ai.tool.name", "tool.name", "ai.toolCall.name"]).or_else(|| if traceloop.as_deref() == Some("tool") { take(&mut attrs, &["traceloop.entity.name"]) } else { None });
+                let model = take(&mut attrs, &["gen_ai.response.model"]).or_else(|| attrs.get("gen_ai.request.model").cloned()).or_else(|| take(&mut attrs, &["llm.model_name", "ai.model.id"]));
                 attrs.remove("gen_ai.request.model");
                 let kind = match (operation.as_deref(), inference.as_deref()) {
                     (Some("chat" | "text_completion" | "generate_content"), _) => Kind::Llm,
@@ -175,6 +177,13 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     (_, Some("RETRIEVER" | "EMBEDDING" | "RERANKER")) => Kind::Retrieval,
                     // A chain or a guardrail that names a model is still not a model call.
                     (_, Some(_)) => Kind::Other,
+                    _ if sdk.as_deref().is_some_and(|name| name.starts_with("ai.")) => match sdk.as_deref().unwrap_or("") {
+                        "ai.toolCall" => Kind::Tool,
+                        name if name.starts_with("ai.embed") => if name.contains(".do") { Kind::Retrieval } else { Kind::Other },
+                        // `ai.generateText.doGenerate` is one call to the model; `ai.generateText` is the whole exchange around it.
+                        name if name.contains(".do") => Kind::Llm,
+                        _ => Kind::Agent,
+                    },
                     _ if traceloop.is_some() => match traceloop.as_deref() { Some("tool") => Kind::Tool, Some("agent" | "workflow") => Kind::Agent, _ => Kind::Other },
                     _ if matches!(request.as_deref(), Some("embedding" | "rerank")) => Kind::Retrieval,
                     _ if tool.is_some() => Kind::Tool,
@@ -196,15 +205,15 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let end_ns = number(raw.get("endTimeUnixNano")).max(start_ns);
                 let parent_id = id(raw, "parentSpanId");
                 let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.clamp(0.0, MOST_TOKENS) as u64).unwrap_or(0);
-                let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt"]);
-                let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"]);
-                let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens", "llm.token_count.prompt_details.cache_read"]);
+                let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt", "ai.usage.inputTokens", "ai.usage.promptTokens"]);
+                let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion", "ai.usage.outputTokens", "ai.usage.completionTokens"]);
+                let cached_tokens = amount(&mut attrs, &["gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens", "llm.token_count.prompt_details.cache_read", "ai.usage.cachedInputTokens"]);
                 let cache_write_tokens = amount(&mut attrs, &["gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens", "llm.token_count.prompt_details.cache_write"]);
                 // OpenInference has no attribute for a tool call's arguments: they are the tool span's input.
-                let finish = take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]).or_else(|| take(&mut attrs, &["gen_ai.completion.0.finish_reason"]));
+                let finish = take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason", "ai.response.finishReason"]).or_else(|| take(&mut attrs, &["gen_ai.completion.0.finish_reason"]));
                 let asked = messages(&mut attrs, "gen_ai.prompt.").or_else(|| messages(&mut attrs, "llm.input_messages."));
                 let answered = messages(&mut attrs, "gen_ai.completion.").or_else(|| messages(&mut attrs, "llm.output_messages."));
-                let tool_args = take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments"])
+                let tool_args = take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments", "ai.toolCall.args"])
                     .or_else(|| if kind == Kind::Tool { take(&mut attrs, &["input.value", "traceloop.entity.input"]) } else { None });
                 spans.push(Span {
                     trace_id,
@@ -224,8 +233,8 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     tool: tool.map(clip_name),
                     tool_args: tool_args.map(clip),
                     finish: finish.map(clip_name),
-                    input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value", "traceloop.entity.input"]).or(asked).map(clip),
-                    output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value", "traceloop.entity.output"]).or(answered).map(clip),
+                    input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value", "traceloop.entity.input", "ai.prompt.messages", "ai.prompt"]).or(asked).map(clip),
+                    output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value", "traceloop.entity.output", "ai.toolCall.result", "ai.response.text", "ai.response.object", "ai.response.toolCalls"]).or(answered).map(clip),
                     // Attributes Vigil has no field for can be as long as a prompt, and are held in memory like one.
                     attrs: attrs.into_iter().map(|(key, value)| (key, clip(value))).collect(),
                     cost: None,
@@ -362,6 +371,22 @@ mod tests {
         for (request, kind) in [("chat", Kind::Llm), ("completion", Kind::Llm), ("embedding", Kind::Retrieval), ("rerank", Kind::Retrieval)] {
             assert_eq!(span(&[("llm.request.type", request), ("gen_ai.request.model", "some-model")]).kind, kind, "{request}");
         }
+    }
+
+    #[test]
+    fn spans_of_the_vercel_ai_sdk_are_read_as_the_exchange_its_model_calls_and_its_tool_calls() {
+        let span = |attributes: &[(&str, &str)]| {
+            let attributes: Vec<Value> = attributes.iter().map(|(key, value)| json!({ "key": key, "value": { "stringValue": value } })).collect();
+            parse(&request(json!({ "traceId": "aa", "spanId": "bb", "name": "step", "startTimeUnixNano": 10, "attributes": attributes }))).unwrap().0.remove(0)
+        };
+        // The outer span repeats the model and the usage of the calls inside it. It must not count as one more call.
+        let outer = span(&[("ai.operationId", "ai.generateText"), ("ai.model.id", "claude-sonnet-5-6"), ("ai.usage.promptTokens", "900"), ("ai.prompt", "{\"prompt\":\"hi\"}"), ("ai.response.text", "hello")]);
+        assert_eq!((outer.kind, outer.input.as_deref(), outer.output.as_deref()), (Kind::Agent, Some("{\"prompt\":\"hi\"}"), Some("hello")));
+        let call = span(&[("ai.operationId", "ai.streamText.doStream"), ("gen_ai.request.model", "claude-sonnet-5-6"), ("gen_ai.usage.input_tokens", "900"), ("ai.usage.promptTokens", "900"), ("ai.usage.completionTokens", "12"), ("ai.response.finishReason", "length"), ("ai.prompt.messages", "[]")]);
+        assert_eq!((call.kind, call.input_tokens, call.output_tokens, call.finish.as_deref(), call.input.as_deref()), (Kind::Llm, 900, 12, Some("length"), Some("[]")));
+        let tool = span(&[("ai.operationId", "ai.toolCall"), ("ai.toolCall.name", "weather"), ("ai.toolCall.args", "{\"city\":\"Oslo\"}"), ("ai.toolCall.result", "4 C")]);
+        assert_eq!((tool.kind, tool.tool.as_deref(), tool.tool_args.as_deref(), tool.output.as_deref()), (Kind::Tool, Some("weather"), Some("{\"city\":\"Oslo\"}"), Some("4 C")));
+        assert_eq!((span(&[("ai.operationId", "ai.embedMany.doEmbed"), ("ai.model.id", "e")]).kind, span(&[("ai.operationId", "ai.embedMany"), ("ai.model.id", "e")]).kind), (Kind::Retrieval, Kind::Other));
     }
 
     #[test]

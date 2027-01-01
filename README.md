@@ -18,7 +18,7 @@ Open http://127.0.0.1:4319. `--demo` fills the store with a day of simulated age
 
 ## Send it your own agent's traces
 
-Vigil accepts OpenTelemetry traces over HTTP, as protobuf or as JSON, and understands the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), so any SDK or framework that emits them works without a Vigil-specific library. Spans that follow the [OpenInference](https://github.com/Arize-ai/openinference) conventions instead (`openinference.span.kind`, `llm.model_name`, `llm.token_count.*`, `tool.name`), or those of [OpenLLMetry](https://github.com/traceloop/openllmetry) (`traceloop.span.kind`, `llm.request.type`), are read the same way:
+Vigil accepts OpenTelemetry traces over HTTP, as protobuf or as JSON, and understands the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), so any SDK or framework that emits them works without a Vigil-specific library. Spans that follow the [OpenInference](https://github.com/Arize-ai/openinference) conventions instead (`openinference.span.kind`, `llm.model_name`, `llm.token_count.*`, `tool.name`), or those of [OpenLLMetry](https://github.com/traceloop/openllmetry) (`traceloop.span.kind`, `llm.request.type`) and of the [Vercel AI SDK](https://ai-sdk.dev/docs/ai-sdk-core/telemetry) (`ai.operationId`, `ai.toolCall.*`), are read the same way:
 
 ```bash
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # http/json works too
