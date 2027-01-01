@@ -995,6 +995,9 @@ function connect() {
   };
 }
 connect();
+// A tab in the background is not redrawn. Coming back to it after more than a moment shows how things are now.
+let left = 0;
+document.addEventListener("visibilitychange", () => { if (document.hidden) left = Date.now(); else if (Date.now() - left > 2500) catchUp(); });
 setInterval(() => { if (!document.hidden && state.page !== "traces" && state.page !== "compare" && state.page !== "admin") render(true); }, 30000);
 refreshMeta();
 route();
