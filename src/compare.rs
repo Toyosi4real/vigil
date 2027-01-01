@@ -5,8 +5,8 @@
 //! aligned position where the runs did something different is the divergence.
 
 use crate::detect::Finding;
-use crate::engine::{Inner, Trace};
-use crate::model::{stop, Kind, Span, Stop};
+use crate::engine::Engine;
+use crate::model::{stop, Kind, Span, Stop, Summary};
 use serde::Serialize;
 
 /// Longer runs are compared on their first steps only; the table is this many squared at most.
@@ -359,8 +359,8 @@ pub struct Choice {
     pub unusable: usize,
 }
 
-pub fn is_healthy(trace: &Trace) -> bool {
-    !trace.summary.error && trace.summary.severity < 2
+pub fn is_healthy(run: &Summary) -> bool {
+    !run.error && run.severity < 2
 }
 
 /// Puts candidates in order: most steps in common from the start, then the closest alignment, then nearest in time.
@@ -382,51 +382,19 @@ pub fn rank(subject: &[Step], subject_start_ns: u64, candidates: impl IntoIterat
 }
 
 /// Looks for healthy runs of the same agent doing the same job as `subject`, nearest in time first, and ranks them.
-pub fn baseline(inner: &Inner, subject: &Trace, subject_steps: &[Step]) -> Choice {
-    let at = subject.summary.start_ns;
-    let key = (at, subject.summary.trace_id.clone());
-    let mut earlier = inner.order.range(..&key).rev().peekable();
-    let mut later = inner.order.range(&key..).peekable();
-    let mut choice = Choice::default();
-    let mut found = Vec::new();
-    for _ in 0..MAX_SCANNED {
-        // Walk outwards from the run in both directions, always taking whichever neighbour is nearer in time.
-        let next = match (earlier.peek(), later.peek()) {
-            (Some(e), Some(l)) => if at - e.0 <= l.0 - at { earlier.next() } else { later.next() },
-            (Some(_), None) => earlier.next(),
-            (None, Some(_)) => later.next(),
-            (None, None) => break,
-        };
-        let Some((start, id)) = next else { break };
-        let Some(trace) = inner.traces.get(id) else { continue };
-        if id == &subject.summary.trace_id || trace.summary.service != subject.summary.service || trace.summary.name != subject.summary.name {
-            continue;
-        }
-        choice.peers += 1;
-        if !is_healthy(trace) {
-            continue;
-        }
-        choice.healthy += 1;
-        let mut candidate = steps(&trace.spans, &trace.findings);
-        if candidate.is_empty() {
-            choice.unusable += 1;
-            continue;
-        }
+pub fn baseline(engine: &Engine, subject: &Summary, subject_steps: &[Step]) -> Choice {
+    let peers = engine.peers(subject, MAX_SCANNED, MAX_CANDIDATES, is_healthy, |spans, findings| {
+        let mut candidate = steps(spans, findings);
         candidate.truncate(MAX_STEPS);
-        found.push((id.clone(), *start, candidate));
-        if found.len() >= MAX_CANDIDATES {
-            break;
-        }
-    }
-    choice.ranked = rank(subject_steps, at, found);
-    choice
+        candidate
+    });
+    Choice { ranked: rank(subject_steps, subject.start_ns, peers.found), peers: peers.peers, healthy: peers.healthy, unusable: peers.unusable }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::tests::{config, scratch, span};
-    use crate::engine::Engine;
 
     fn chat(n: usize, finish: &str) -> Step {
         Step { n, span_id: format!("c{n}"), kind: Kind::Llm, name: "claude-haiku-5-5".into(), args: None, error: None, outcome: "ok", finish: Some(finish.into()), input_tokens: 1_000, output_tokens: 100, cost: Some(0.01), offset_us: n as u64 * 1_000, duration_us: 900, finding: None }
@@ -629,19 +597,17 @@ mod tests {
         engine.ingest(stored("good-near", "support-agent", 99 * second, &["lookup_order", "send_email"], false)).unwrap();
         engine.ingest(stored("good-unlike", "support-agent", 100 * second + 5, &["search_kb"], false)).unwrap();
         engine.ingest(vec![Span { name: "invoke_agent support-agent".into(), ..span("good-empty", "root", None, Kind::Agent, 100 * second + 9) }]).unwrap();
-        let inner = engine.inner.read().unwrap();
-        let subject = &inner.traces["bad"];
+        let subject = engine.run("bad").unwrap().unwrap();
         let subject_steps = steps(&subject.spans, &subject.findings);
-        let choice = baseline(&inner, subject, &subject_steps);
+        let choice = baseline(&engine, &subject.summary, &subject_steps);
         let order: Vec<&str> = choice.ranked.iter().map(|c| c.trace_id.as_str()).collect();
         assert_eq!(order, ["good-near", "good-far", "good-unlike"], "the nearest of the two that took the same steps comes first");
         assert_eq!((choice.peers, choice.healthy, choice.unusable), (5, 4, 1));
 
         // Against the chosen baseline, the failed lookup is where the runs part.
-        let best = &inner.traces[&choice.ranked[0].trace_id];
+        let best = engine.run(&choice.ranked[0].trace_id).unwrap().unwrap();
         let rows = rows(&subject_steps, &steps(&best.spans, &best.findings));
         assert_eq!((divergence(&rows), rows[0].why), (Some(0), Some("outcome")));
-        drop(inner);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -652,12 +618,10 @@ mod tests {
         engine.ingest(stored("bad", "support-agent", 5_000, &["lookup_order"], true)).unwrap();
         engine.ingest(stored("bad-too", "support-agent", 6_000, &["lookup_order"], true)).unwrap();
         engine.ingest(stored("elsewhere", "billing-agent", 7_000, &["lookup_order"], false)).unwrap();
-        let inner = engine.inner.read().unwrap();
-        let subject = &inner.traces["bad"];
-        let choice = baseline(&inner, subject, &steps(&subject.spans, &subject.findings));
+        let subject = engine.run("bad").unwrap().unwrap();
+        let choice = baseline(&engine, &subject.summary, &steps(&subject.spans, &subject.findings));
         assert!(choice.ranked.is_empty());
         assert_eq!((choice.peers, choice.healthy), (1, 0));
-        drop(inner);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

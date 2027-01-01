@@ -137,19 +137,22 @@ The settings live beside the log: `settings.json` (retention, detectors, the ale
 ```
 OTLP over HTTP ──> parser ──> write-ahead log (CRC per record, 32 MB segments)
                                    │
-                                   └─> in-memory index ──> detectors ──> issues
+                                   ├─> in-memory index ──> detectors ──> issues
+                                   │          │
+                                   └─ older runs, on demand
                                               │
                           HTTP API + live event stream ──> dashboard
 ```
 
-- **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is replayed into memory. A record cut short by a crash is detected and trimmed, one that was damaged on the disk is stepped over, and the rest of the data is kept. Old segments are deleted once the log passes its size limit, or once everything in them is older than the age limit.
+- **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is read through once. A record cut short by a crash is detected and trimmed, one that was damaged on the disk is stepped over, and the rest of the data is kept. Old segments are deleted once the log passes its size limit, or once everything in them is older than the age limit; runs that were only in those go with them.
+- **Memory** (`src/engine.rs`, `src/shelf.rs`). For every run held, its summary, findings and the places of its records in the log are in memory, so lists, charts, search and issues never touch the disk. The steps themselves are kept for the runs that reported last, up to `--memory-mb` (1024 by default). Opening an older run, comparing it, adding to it, or judging all runs by new settings reads those steps back from the log. Reading the log at the start keeps to the same limit.
 - **Pruning.** A prune closes the segment being written, so that new runs go to the next one, and then works through the closed segments: one that holds a pruned run gets a replacement without it, the others are left alone. The replacements take effect together once all are written. If Vigil is stopped before that, nothing was removed; if after, the next start finishes the job. Memory is given up a few runs at a time, so ingest never waits for the whole.
 - **Durability.** A batch is written before the request is answered and flushed to disk within 200 ms, so a power cut can lose at most that window. A killed process loses nothing that was acknowledged. The data folder is locked while a server has it open, and a second server pointed at the same folder refuses to start.
 - **Protobuf** (`src/protobuf.rs`). The few OTLP messages that carry traces are decoded by hand into the JSON form of the same request, so there is one reading of spans however they arrived. Compressed requests are unpacked by `src/inflate.rs`, to 64 MB at most.
 - **Percentiles** (`src/hist.rs`). Latency goes into a log-linear histogram with 16 buckets per doubling, which keeps the median and 95th percentile within about 6% using 1,024 counters, and merges exactly across time buckets.
 - **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix, with input read from or written to the prompt cache at its own price. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
-- **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
-- **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint. Findings are never stored, so new limits apply to old runs as well.
+- **Comparison** (`src/compare.rs`). Candidates are picked from the index, and their steps are read from the log where they are not in memory; ranking and step alignment are pure functions. Nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
+- **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint. Findings are never stored, so new limits apply to old runs as well. Ingest goes on while old runs are judged again.
 - **Alerts** (`src/alerts.rs`). Ingest notes the critical issues a batch opens; a thread of its own looks at them again once they have stood for a moment and sends one message, so a slow address holds up neither ingest nor a shutdown. What waits is written down before the batch that raised it is acknowledged. HTTPS is rustls with the system's certificate authorities.
 - **Settings** (`src/settings.rs`, `src/admin.rs`, `src/keys.rs`). The saved settings, the audit trail, the admin API and its access rule, and key hashing. SHA-256 is implemented in the binary and tested against the published vectors, so keys add no dependency.
 - **Sign-in** (`src/signin.rs`). One check stands before every route and lets through only what is named as open, so a new route is protected without anyone remembering to. The cookie holds when it runs out and an HMAC-SHA-256 made with the key's digest; nothing is stored on the server.
@@ -164,9 +167,11 @@ On an Apple-silicon laptop, release build, one client sending one run per reques
 | Ingest | 3,000 runs (24,410 spans) in 0.60 s; one run of 40,000 steps, sent 5,000 at a time, in 0.32 s |
 | Disk | 12.2 MB for those runs, about 500 bytes a span |
 | Recovery | After `kill -9` and a log cut mid-record: 24,398 of 24,410 spans loaded, the one torn record dropped |
-| Start | 100,000 runs (700,000 spans, a 222 MB log) loaded and judged in 0.7 s |
+| Start | 100,000 runs (700,000 spans, a 210 MB log) loaded and judged in 0.8 to 0.9 s |
+| Larger than memory | 700,000 runs with long texts, a 60.5 GB log on a machine with 16 GB of memory, default settings but for `--max-traces` and `--max-disk-mb`: opened in 28 s, with 2.8 GB of memory at most. The oldest run was found by its id in 0.6 s and opened in 4 ms; judging every run by a new limit took 33 s |
+| Index | About 2.5 KB of memory for each run of 7 or 8 steps, besides the steps themselves |
 | Prune | 100,000 of 200,000 runs taken out of a 478 MB log in 1.3 to 2.7 s, while a client went on sending: its slowest request took 7, 12 and 19 ms in three tries, and the median one under 1 ms |
-| Binary | 7.6 MB |
+| Binary | 7.9 MB |
 
 These are single runs on one machine, not a benchmark suite.
 
@@ -174,7 +179,7 @@ These are single runs on one machine, not a benchmark suite.
 
 ```
 vigil serve [--port 4319] [--host 127.0.0.1] [--data ./vigil-data] [--demo]
-            [--key <secret>] [--max-traces 200000] [--max-disk-mb 2048]
+            [--key <secret>] [--max-traces 200000] [--max-disk-mb 2048] [--memory-mb 1024]
 vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 ```
 
@@ -193,9 +198,9 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 | `GET /api/compare/{id}?with=` | The run lined up against the most comparable healthy run of the same agent, or against the run named in `with`. `status` is `ok` (with `rows`, `divergence`, both runs' steps, and how the baseline was chosen), `no_baseline` or `not_enough`, the last two with a `message` saying why |
 | `GET /api/issues?status=open&service=` | Grouped findings. `status` is `open`, `resolved` or `all` |
 | `POST /api/issues/resolve` | `{"fingerprint": "...", "resolved": true}` |
-| `GET /api/meta` | Version, agents and models seen, runs and spans held, disk use, and the detector limits |
+| `GET /api/meta` | Version, agents and models seen, runs and spans held, how many of the runs are in memory, disk use, and the detector limits |
 | `GET /api/stream` | Server-sent events, one per run that changes |
-| `GET /metrics` | The same figures for Prometheus: what ingest took in, the log's size and health, open issues by severity, and each agent's runs, failures, findings, cost and 95th percentile over the last hour |
+| `GET /metrics` | The same figures for Prometheus: what ingest took in, the log's size and health, runs held and in memory, open issues by severity, and each agent's runs, failures, findings, cost and 95th percentile over the last hour |
 
 With `VIGIL_READ_KEY` set, everything but ingest requires `Authorization: Bearer <key>`, with a read key or a person's admin key, or the cookie of a sign-in, and answers 401 otherwise.
 
@@ -211,7 +216,7 @@ The admin API. With `VIGIL_ADMIN_KEY` set, or once someone has an admin key, sen
 | `GET /api/admin/state` | Everything the Admin page shows: status, retention, detectors, prices, ingest keys (never the keys themselves) and the latest audit entries |
 | `PUT /api/admin/retention` | `{"max_age_hours": 72, "max_runs": 200000, "max_disk_mb": 2048}`; `max_age_hours` may be `null` for no age limit |
 | `POST /api/admin/retention/preview` | The same body; answers with the runs and log segments it would remove, and removes nothing |
-| `POST /api/admin/prune` | `{"older_than_hours": 168}` or `{"keep_newest": 5000}`. Removes those runs for good, from memory and from the log, without holding up ingest |
+| `POST /api/admin/prune` | `{"older_than_hours": 168}` or `{"keep_newest": 5000}`. Removes those runs for good, log included, without holding up ingest |
 | `POST /api/admin/prune/preview` | The same body; answers with what would be removed |
 | `PUT /api/admin/detectors` | Every detector's switch and limit, as `GET /api/admin/state` gives them under `detectors.limits` |
 | `POST /api/admin/detectors/preview?hours=24` | The same body; runs flagged now and under those settings, per detector |
@@ -232,19 +237,22 @@ The admin API. With `VIGIL_ADMIN_KEY` set, or once someone has an admin key, sen
 cargo test
 ```
 
-175 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+179 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, a prune that leaves the log holding only what remains, and the longest a batch waits while a large log is pruned; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 and HMAC against their published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
+
+A store with next to no memory for steps is put through the same things as one with plenty (runs that arrive in pieces, restarts, new limits and prices, prunes) and must give the same answers each time.
 
 The read key is tested on every route found in the source: each is refused without the key. So are the cookie (run out, altered, or made with a key since taken away), signing in and out, and the live stream. Admin keys are tested with two people who change settings with keys of their own and are each named in the trail, before and after a restart, and with one who signs in, changes something from the page, and is shut out once the key is revoked.
 
 Alerts are tested against a listener on the same machine: a new critical issue announced once, a failure whose retry arrives held back, a message refused or redirected and tried again, nothing sent while alerts are off or for issues that were open before they were turned on, what waited at a stop sent once after the next start, an https address sent to only when its certificate is trusted and is for that address, and no webhook path in the audit trail or an error.
 
-Twelve of them run the built binary itself: `serve` on a port the system picks or on an IPv6 address, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, even one sent the moment it is up, with or without anyone reading its output and with a client stalled halfway through a request; help and the version; each mistake on the command line named with a non-zero exit; a read key from the environment asked for, and refused when it is too short; a server on a network address that only people's own admin keys open; an alert queued when the server is killed reaching an https address after the next start; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
+Thirteen of them run the built binary itself: `serve` on a port the system picks or on an IPv6 address, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, even one sent the moment it is up, with or without anyone reading its output and with a client stalled halfway through a request; help and the version; each mistake on the command line named with a non-zero exit; a read key from the environment asked for, and refused when it is too short; a server on a network address that only people's own admin keys open; an alert queued when the server is killed reaching an https address after the next start; a log more than three times the size of the server's memory taken in, opened again and searched for its oldest run; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
 
 ## Limits
 
-- All runs held are also kept in memory, so one node holds what fits in RAM (`--max-traces` caps it). There is no clustering.
+- The index of every run held is in memory, a few kilobytes a run, so that is what bounds how many one node holds (`--max-traces` caps it). Search looks at a run's name, agent, error, models and findings, not at the text of its steps. There is no clustering.
+- New detector limits or prices take as long to save as it takes to read the steps of every older run from the log.
 - Ingest is OTLP over HTTP only; gRPC is not implemented.
 - The dashboard is open to anyone who can reach it until `VIGIL_READ_KEY` is set. A read key shows the runs of every agent; there is no narrower one. Signing out clears the browser's cookie; to end a sign-in from the server's side, take its key away.
 - Admin keys have names but no roles: each of them may change everything. The audit trail covers the Admin page; marking an issue resolved is not in it.

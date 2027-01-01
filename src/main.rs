@@ -15,6 +15,7 @@ mod otlp;
 mod pricing;
 mod protobuf;
 mod settings;
+mod shelf;
 mod signin;
 mod wal;
 mod web;
@@ -41,7 +42,9 @@ SERVE OPTIONS
   --demo               Fill with a day of simulated traffic and keep it flowing
   --key <secret>       Require this key on ingest (Authorization: Bearer <secret>).
                        VIGIL_INGEST_KEY does the same and keeps it out of the process list
-  --max-traces <n>     Traces kept in memory (default 200000)
+  --max-traces <n>     Runs to hold (default 200000). The oldest go first
+  --memory-mb <n>      Memory for the steps of the latest runs (default 1024). Those of older runs
+                       are read from the log when asked for
   --max-disk-mb <n>    Size the log is pruned to (default 2048)
 
 SEND OPTIONS
@@ -172,12 +175,16 @@ fn serve(mut args: Args) -> Result<(), String> {
     let key = args.ingest_key(std::env::var(KEY_VARIABLE).ok())?;
     let max_traces: usize = args.number("--max-traces", 200_000)?;
     let max_disk_mb: u64 = args.number("--max-disk-mb", 2_048)?;
+    let memory_mb: usize = args.number("--memory-mb", 1_024)?;
     args.done()?;
     if max_traces == 0 {
         return Err("--max-traces must be at least 1, or every run would be dropped as soon as it arrived".into());
     }
     if max_disk_mb == 0 {
         return Err("--max-disk-mb must be at least 1, or every log segment would be deleted as soon as it was full".into());
+    }
+    if memory_mb == 0 {
+        return Err("--memory-mb must be at least 1".into());
     }
     // The same ceilings the Admin page keeps to, so that what starts the server can also be saved from the page.
     settings::Retention { max_age_hours: None, max_runs: Some(max_traces), max_disk_mb: Some(max_disk_mb) }.validate()
@@ -187,7 +194,7 @@ fn serve(mut args: Args) -> Result<(), String> {
     let admin = admin::access(&host, std::env::var(admin::KEY_VARIABLE).ok().as_deref(), people)?;
     let read = signin::Readers::from(std::env::var(signin::KEY_VARIABLE).ok().as_deref())?;
 
-    let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024), limits: Default::default() })?);
+    let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces, max_memory_bytes: memory_mb.saturating_mul(1024 * 1024), segment_bytes: wal::SEGMENT_BYTES, max_disk_bytes: max_disk_mb.saturating_mul(1024 * 1024), limits: Default::default() })?);
     let replay = engine.replay;
     if replay.spans > 0 {
         say!("vigil: loaded {} spans from {} segment(s) in {}", replay.spans, replay.segments, dir.display());

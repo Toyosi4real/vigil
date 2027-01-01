@@ -6,10 +6,13 @@
 
 use crate::model::Span;
 use crate::settings::write_atomically;
+use crate::shelf::{Place, Shelf};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// The version of the record layout above.
@@ -56,6 +59,8 @@ pub struct Wal {
     /// back stops at the damage, and whatever came after would be lost.
     torn: bool,
     segment_bytes: u64,
+    /// Where every record is, for whoever wants to read one again.
+    pub shelf: Arc<Shelf>,
 }
 
 /// What reading the log back found.
@@ -70,7 +75,7 @@ pub struct Replay {
     pub damaged_segments: usize,
 }
 
-fn name(number: u64) -> String {
+pub fn name(number: u64) -> String {
     format!("{number:08}.seg")
 }
 
@@ -100,16 +105,28 @@ fn frame(payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
-/// One record's place in a segment: where its payload begins and ends, if that much of it is there.
-fn record(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
-    let length = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
-    let end = at + 8 + length as usize;
-    (length <= RECORD_LIMIT && end <= bytes.len()).then_some((at + 8, end))
+/// The payload of the record at `at`, if a whole one with the right checksum is there.
+pub fn read_record(mut file: &File, at: u64) -> io::Result<Option<Vec<u8>>> {
+    let length = file.metadata()?.len();
+    if at + 8 > length {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(at))?;
+    let mut header = [0; 8];
+    file.read_exact(&mut header)?;
+    let (size, checksum) = header_of(&header);
+    if size > RECORD_LIMIT || at + 8 + size as u64 > length {
+        return Ok(None);
+    }
+    let mut payload = vec![0; size as usize];
+    file.read_exact(&mut payload)?;
+    Ok((crc32fast::hash(&payload) == checksum).then_some(payload))
 }
 
-/// Whether a whole record with the right checksum starts at `at`.
-fn sound(bytes: &[u8], at: usize) -> bool {
-    record(bytes, at).is_some_and(|(from, to)| crc32fast::hash(&bytes[from..to]).to_le_bytes() == bytes[at + 4..at + 8])
+/// The length and the checksum a record begins with.
+fn header_of(header: &[u8; 8]) -> (u32, u32) {
+    let number = |at: usize| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+    (number(0), number(4))
 }
 
 /// What reading one segment found.
@@ -123,29 +140,39 @@ struct Found {
     stepped_over: usize,
 }
 
-/// Hands every good record of a segment to `each`, in order: the record as it stands in the file, and the spans in it.
-fn read_segment(path: &Path, mut each: impl FnMut(&[u8], Vec<Span>)) -> io::Result<Found> {
-    let mut bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut bytes)?;
+/// Hands every good record of a segment to `each`, in order: where it begins, its payload, and the spans in it. Only one
+/// record is held at a time, so a segment of any size can be read in little memory.
+fn read_segment(path: &Path, mut each: impl FnMut(u64, &[u8], Vec<Span>)) -> io::Result<Found> {
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut out = Found { good: 0, torn: false, records: 0, stepped_over: 0 };
-    let (mut at, mut passed) = (0, 0);
-    while at < bytes.len() {
-        let Some((from, to)) = record(&bytes, at) else { break };
-        let spans = if sound(&bytes, at) { serde_json::from_slice::<Vec<Span>>(&bytes[from..to]).ok() } else { None };
+    let (mut at, mut passed) = (0u64, 0);
+    let (mut header, mut payload) = ([0; 8], Vec::new());
+    while at + 8 <= length {
+        reader.read_exact(&mut header)?;
+        let (size, checksum) = header_of(&header);
+        let to = at + 8 + size as u64;
+        if size > RECORD_LIMIT || to > length {
+            break;
+        }
+        payload.resize(size as usize, 0);
+        reader.read_exact(&mut payload)?;
+        let spans = if crc32fast::hash(&payload) == checksum { serde_json::from_slice::<Vec<Span>>(&payload).ok() } else { None };
         match spans {
             Some(spans) => {
-                each(&bytes[at..to], spans);
+                each(at, &payload, spans);
                 out.records += 1;
                 out.stepped_over += std::mem::take(&mut passed);
-                out.good = to as u64;
+                out.good = to;
             }
             // A bad byte inside a record leaves its length right, and the next one in its place.
-            None if sound(&bytes, to) => passed += 1,
+            None if read_record(&File::open(path)?, to)?.is_some() => passed += 1,
             None => break,
         }
         at = to;
     }
-    out.torn = out.good < bytes.len() as u64;
+    out.torn = out.good < length;
     Ok(out)
 }
 
@@ -153,6 +180,7 @@ fn read_segment(path: &Path, mut each: impl FnMut(&[u8], Vec<Span>)) -> io::Resu
 pub struct Sweep {
     dir: PathBuf,
     segments: Vec<u64>,
+    shelf: Arc<Shelf>,
 }
 
 /// What a sweep will do once it is committed. It is written to the log's folder first, so that a sweep interrupted
@@ -172,9 +200,9 @@ fn replacement(number: u64) -> String {
 }
 
 /// Finishes a sweep that was committed but interrupted, and clears away what one that was not had written.
-fn settle(dir: &Path) -> io::Result<()> {
+fn settle(dir: &Path, shelf: &Shelf) -> io::Result<()> {
     match fs::read(dir.join(PLAN)) {
-        Ok(text) => carry_out(dir, &serde_json::from_slice(&text).map_err(|error| io::Error::other(format!("{} cannot be read: {error}", dir.join(PLAN).display())))?)?,
+        Ok(text) => carry_out(dir, &serde_json::from_slice(&text).map_err(|error| io::Error::other(format!("{} cannot be read: {error}", dir.join(PLAN).display())))?, shelf)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -188,16 +216,17 @@ fn settle(dir: &Path) -> io::Result<()> {
 }
 
 /// Does what a plan says, or what is left of it, and then forgets the plan.
-fn carry_out(dir: &Path, plan: &Plan) -> io::Result<()> {
+fn carry_out(dir: &Path, plan: &Plan, shelf: &Shelf) -> io::Result<()> {
     let done_before = |result: io::Result<()>| match result {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     };
     for number in &plan.replace {
-        done_before(fs::rename(dir.join(replacement(*number)), dir.join(name(*number))))?;
+        shelf.replace(*number, || done_before(fs::rename(dir.join(replacement(*number)), dir.join(name(*number)))))?;
     }
     for number in &plan.delete {
         done_before(fs::remove_file(dir.join(name(*number))))?;
+        shelf.remove(*number);
     }
     // The plan may only go once what it says is sure to last.
     sync_folder(dir);
@@ -210,6 +239,7 @@ impl Sweep {
     /// Writes a replacement for every segment that holds a run `keep` says no to, leaving the log itself as it is. When
     /// this fails nothing has been removed.
     pub fn prepare(&self, keep: impl Fn(&str) -> bool) -> io::Result<Plan> {
+        self.shelf.nothing_moves();
         let mut plan = Plan::default();
         for number in &self.segments {
             if let Err(error) = self.filter(*number, &keep, &mut plan) {
@@ -225,11 +255,15 @@ impl Sweep {
     fn filter(&self, number: u64, keep: &impl Fn(&str) -> bool, plan: &mut Plan) -> io::Result<()> {
         let path = self.dir.join(name(number));
         let (mut kept, mut removed, mut failed) = (Vec::new(), false, None);
-        let found = read_segment(&path, |record, mut spans| {
+        let mut moved = HashMap::new();
+        let found = read_segment(&path, |at, payload, mut spans| {
             let before = spans.len();
             spans.retain(|span| keep(&span.trace_id));
+            if !spans.is_empty() {
+                moved.insert(at as u32, kept.len() as u32);
+            }
             if spans.len() == before {
-                kept.extend_from_slice(record);
+                frame(payload, &mut kept);
                 return;
             }
             removed = true;
@@ -256,6 +290,7 @@ impl Sweep {
         // The age limit goes by when a segment was last written to, which this is not.
         file.set_modified(fs::metadata(&path)?.modified()?)?;
         file.sync_all()?;
+        self.shelf.will_move(number, moved);
         plan.replace.push(number);
         Ok(())
     }
@@ -272,36 +307,42 @@ impl Sweep {
     }
 
     pub fn carry_out(&self, plan: &Plan) -> io::Result<()> {
-        carry_out(&self.dir, plan)
+        carry_out(&self.dir, plan, &self.shelf)
     }
 }
 
 impl Wal {
-    /// Opens the log in `dir`, handing every stored batch to `each` in the order it was written.
-    pub fn open(dir: &Path, mut each: impl FnMut(Vec<Span>)) -> io::Result<(Self, Replay)> {
-        Self::open_sized(dir, SEGMENT_BYTES, &mut each)
-    }
-
-    pub fn open_sized(dir: &Path, segment_bytes: u64, each: &mut dyn FnMut(Vec<Span>)) -> io::Result<(Self, Replay)> {
+    /// Opens the log in `dir`, handing every stored batch to `each` in the order it was written, with the place of the
+    /// record it is in. Up to `hands` segments are decoded at once, and held in memory for it; one is not.
+    pub fn open(dir: &Path, segment_bytes: u64, hands: usize, each: &mut dyn FnMut(Place, Vec<Span>)) -> io::Result<(Self, Replay)> {
         fs::create_dir_all(dir)?;
-        settle(dir)?;
+        let shelf = Arc::new(Shelf::new(dir));
+        settle(dir, &shelf)?;
         let numbers = segments(dir)?;
         let mut replay = Replay { segments: numbers.len(), ..Replay::default() };
         let mut tail = 0u64;
         // Nearly all the time goes into decoding, so a few segments are decoded at once and handed on in their order.
-        let hands = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-        let mut decoded = numbers.chunks(hands).flat_map(|group| std::thread::scope(|scope| {
+        let mut decoded = numbers.chunks(hands.max(1)).filter(|_| hands > 1).flat_map(|group| std::thread::scope(|scope| {
             let tasks: Vec<_> = group.iter().map(|number| scope.spawn(move || {
                 let mut batches = Vec::new();
-                read_segment(&dir.join(name(*number)), |_, batch| batches.push(batch)).map(|read| (read, batches))
+                read_segment(&dir.join(name(*number)), |at, _, batch| batches.push((at, batch))).map(|read| (read, batches))
             })).collect();
             tasks.into_iter().map(|task| task.join().unwrap_or_else(|_| Err(io::Error::other("a segment could not be decoded")))).collect::<Vec<_>>()
         }));
         for (position, number) in numbers.iter().enumerate() {
             let path = dir.join(name(*number));
-            let (read, batches) = decoded.next().unwrap_or_else(|| Err(io::Error::other("a segment was not read")))?;
-            let spans: usize = batches.iter().map(Vec::len).sum();
-            batches.into_iter().for_each(&mut *each);
+            let mut spans = 0;
+            let mut hand_on = |at: u64, batch: Vec<Span>| {
+                spans += batch.len();
+                each(shelf.add(*number, at), batch);
+            };
+            let read = if hands > 1 {
+                let (read, batches) = decoded.next().unwrap_or_else(|| Err(io::Error::other("a segment was not read")))?;
+                batches.into_iter().for_each(|(at, batch)| hand_on(at, batch));
+                read
+            } else {
+                read_segment(&path, |at, _, batch| hand_on(at, batch))?
+            };
             replay.records += read.records;
             replay.spans += spans;
             let newest = position == numbers.len() - 1;
@@ -321,34 +362,43 @@ impl Wal {
         let number = numbers.last().copied().unwrap_or(1);
         let file = OpenOptions::new().create(true).append(true).open(dir.join(name(number)))?;
         sync_folder(dir);
-        Ok((Self { dir: dir.to_path_buf(), file: Box::new(file), number, size: tail, dirty: false, torn: false, segment_bytes }, replay))
+        Ok((Self { dir: dir.to_path_buf(), file: Box::new(file), number, size: tail, dirty: false, torn: false, segment_bytes, shelf }, replay))
     }
 
     /// Appends one batch. The bytes are handed to the operating system before this returns; `sync` makes them durable.
-    pub fn append(&mut self, spans: &[Span]) -> io::Result<()> {
+    /// Returns the place each span went to.
+    pub fn append(&mut self, spans: &[Span]) -> io::Result<Vec<Place>> {
         if spans.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // One record nearly always. A batch that would come near the record limit is spread over several, written in
         // one go so that it is still kept whole or not at all.
         let mut records = Vec::new();
+        // Where each record begins among these, and how many spans it holds.
+        let mut starts: Vec<(u64, usize)> = Vec::new();
+        let mut held = 0;
         let mut payload = vec![b'['];
         for span in spans {
             if payload.len() > 1 {
                 payload.push(b',');
             }
             serde_json::to_writer(&mut payload, span).map_err(io::Error::other)?;
+            held += 1;
             if payload.len() >= RECORD_FULL {
                 payload.push(b']');
+                starts.push((records.len() as u64, std::mem::take(&mut held)));
                 frame(&payload, &mut records);
                 payload.truncate(1);
             }
         }
         if payload.len() > 1 {
             payload.push(b']');
+            starts.push((records.len() as u64, held));
             frame(&payload, &mut records);
         }
-        self.write(&records)
+        self.write(&records)?;
+        let base = self.size - records.len() as u64;
+        Ok(starts.into_iter().flat_map(|(at, held)| std::iter::repeat_n(self.shelf.add(self.number, base + at), held)).collect())
     }
 
     /// Writes framed records, starting a new segment first when this one is full or damaged. A write that fails, as on
@@ -433,6 +483,7 @@ impl Wal {
         let doomed = self.doomed(limit, before)?;
         for (number, _) in &doomed {
             fs::remove_file(self.dir.join(name(*number)))?;
+            self.shelf.lose(*number);
         }
         Ok(doomed.len())
     }
@@ -441,12 +492,12 @@ impl Wal {
     /// of taking runs out of those. That work needs no hold on the log: appends go to a segment it never touches.
     /// `prune` must not run until it is done.
     pub fn sweep(&mut self) -> io::Result<Sweep> {
-        settle(&self.dir)?;
+        settle(&self.dir, &self.shelf)?;
         if self.size > 0 || self.torn {
             self.roll()?;
         }
         let segments = segments(&self.dir)?.into_iter().filter(|number| *number < self.number).collect();
-        Ok(Sweep { dir: self.dir.clone(), segments })
+        Ok(Sweep { dir: self.dir.clone(), segments, shelf: self.shelf.clone() })
     }
 
     /// Puts a full disk under the log.
@@ -483,9 +534,22 @@ mod tests {
         dir
     }
 
+    fn open_sized(dir: &Path, segment_bytes: u64) -> io::Result<(Wal, Replay)> {
+        Wal::open(dir, segment_bytes, 1, &mut |_, _| {})
+    }
+
     fn reopen(dir: &Path) -> (Vec<Span>, Replay) {
+        // However many segments are decoded at once, the log reads the same.
+        let (one, several) = (read_back(dir, 1), read_back(dir, 8));
+        assert_eq!(one.0, several.0);
+        // What was torn off the end is only there to be found the first time.
+        assert_eq!(Replay { torn_bytes: 0, ..one.1 }, several.1);
+        one
+    }
+
+    fn read_back(dir: &Path, hands: usize) -> (Vec<Span>, Replay) {
         let mut all = Vec::new();
-        let (_, replay) = Wal::open(dir, |batch| all.extend(batch)).unwrap();
+        let (_, replay) = Wal::open(dir, SEGMENT_BYTES, hands, &mut |_, batch| all.extend(batch)).unwrap();
         (all, replay)
     }
 
@@ -493,7 +557,7 @@ mod tests {
     fn what_was_appended_comes_back_in_order() {
         let dir = scratch("order");
         {
-            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, SEGMENT_BYTES).unwrap();
             wal.append(&[span("a", "1"), span("a", "2")]).unwrap();
             wal.append(&[span("b", "3")]).unwrap();
             wal.sync().unwrap();
@@ -508,7 +572,7 @@ mod tests {
     fn a_half_written_record_is_cut_off_and_the_log_stays_usable() {
         let dir = scratch("torn");
         {
-            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, SEGMENT_BYTES).unwrap();
             wal.append(&[span("a", "1")]).unwrap();
             wal.append(&[span("a", "2")]).unwrap();
         }
@@ -521,7 +585,7 @@ mod tests {
         assert!(replay.torn_bytes > 0);
         // Appending after recovery must produce a log that reads back whole.
         {
-            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, SEGMENT_BYTES).unwrap();
             wal.append(&[span("a", "3")]).unwrap();
         }
         let (all, replay) = reopen(&dir);
@@ -537,7 +601,7 @@ mod tests {
         let service = "s".repeat(16 * 1024);
         let batch: Vec<Span> = (0..4_500).map(|i| Span { service: service.clone(), ..span("a", &i.to_string()) }).collect();
         {
-            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, SEGMENT_BYTES).unwrap();
             wal.append(&batch).unwrap();
             assert!(wal.usage().1 > RECORD_LIMIT as u64);
             wal.append(&[span("b", "after")]).unwrap();
@@ -584,7 +648,7 @@ mod tests {
         for cuts in [true, false] {
             let dir = scratch(if cuts { "full-cut" } else { "full-uncut" });
             {
-                let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+                let (mut wal, _) = open_sized(&dir, SEGMENT_BYTES).unwrap();
                 wal.append(&[span("a", "1")]).unwrap();
                 let file = OpenOptions::new().append(true).open(dir.join(name(1))).unwrap();
                 wal.file = Box::new(Full { file, room: 100, cuts });
@@ -606,7 +670,7 @@ mod tests {
     fn a_flipped_bit_is_caught_by_the_checksum() {
         let dir = scratch("flip");
         {
-            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, SEGMENT_BYTES).unwrap();
             wal.append(&[span("a", "1")]).unwrap();
             wal.append(&[span("a", "2")]).unwrap();
         }
@@ -626,7 +690,7 @@ mod tests {
         let dir = scratch("older");
         {
             // About 350 bytes a record and 1,000 a segment: two records to a segment.
-            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
             for i in 0..6 {
                 wal.append(&[span("a", &i.to_string())]).unwrap();
             }
@@ -649,7 +713,7 @@ mod tests {
     fn segments_roll_over_and_old_ones_can_be_pruned() {
         let dir = scratch("roll");
         {
-            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
             for i in 0..20 {
                 wal.append(&[span("a", &i.to_string())]).unwrap();
             }
@@ -668,7 +732,7 @@ mod tests {
     #[test]
     fn segments_last_written_before_a_cutoff_are_pruned_whatever_the_size_limit() {
         let dir = scratch("aged");
-        let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+        let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
         for i in 0..8 {
             wal.append(&[span("a", &i.to_string())]).unwrap();
         }
@@ -714,7 +778,7 @@ mod tests {
     fn a_sweep_takes_out_whole_runs_and_leaves_segments_without_them_untouched() {
         let dir = scratch("sweep");
         {
-            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
             // Two records to a segment: [a a] [a b] [b b] and then one batch holding both runs.
             for (trace, id) in [("a", "1"), ("a", "2"), ("a", "3"), ("b", "4"), ("b", "5"), ("b", "6")] {
                 wal.append(&[span(trace, id)]).unwrap();
@@ -737,7 +801,7 @@ mod tests {
         assert!(leftovers(&dir).is_empty());
         // Sweeping everything out leaves an empty, usable log.
         {
-            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
             sweep(&mut wal, |_| false);
             assert_eq!(wal.usage(), (1, 0));
         }
@@ -749,7 +813,7 @@ mod tests {
     fn batches_are_appended_at_every_stage_of_a_sweep_and_none_is_lost() {
         let dir = scratch("sweep-append");
         {
-            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
             for i in 0..8 {
                 wal.append(&[span(if i % 2 == 0 { "old" } else { "kept" }, &i.to_string())]).unwrap();
             }
@@ -772,7 +836,7 @@ mod tests {
         for (committed, renamed) in [(false, false), (true, false), (true, true)] {
             let dir = scratch(&format!("sweep-crash-{committed}-{renamed}"));
             {
-                let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+                let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
                 for i in 0..6 {
                     wal.append(&[span(if i % 2 == 0 { "old" } else { "kept" }, &i.to_string())]).unwrap();
                 }
@@ -798,7 +862,7 @@ mod tests {
     fn a_sweep_that_cannot_write_removes_nothing_and_clears_up() {
         let dir = scratch("sweep-fails");
         {
-            let (mut wal, _) = Wal::open_sized(&dir, 1_000, &mut |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, 1_000).unwrap();
             for i in 0..4 {
                 wal.append(&[span(if i % 2 == 0 { "old" } else { "kept" }, &i.to_string())]).unwrap();
             }
@@ -817,14 +881,14 @@ mod tests {
     fn a_damaged_record_costs_itself_and_not_the_good_ones_after_it() {
         let dir = scratch("bitrot");
         {
-            let (mut wal, _) = Wal::open(&dir, |_| {}).unwrap();
+            let (mut wal, _) = open_sized(&dir, SEGMENT_BYTES).unwrap();
             for id in ["1", "2", "3", "4"] {
                 wal.append(&[span("a", id)]).unwrap();
             }
         }
         let path = dir.join(name(1));
         let mut bytes = fs::read(&path).unwrap();
-        let (_, first) = record(&bytes, 0).unwrap();
+        let first = 8 + header_of(bytes[..8].try_into().unwrap()).0 as usize;
         bytes[first + 40] ^= 0x20;
         fs::write(&path, &bytes).unwrap();
         for _ in 0..2 {

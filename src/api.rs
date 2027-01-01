@@ -1,7 +1,7 @@
 //! The HTTP surface: OTLP ingest, the query API the dashboard reads, a live event stream, and the dashboard itself.
 
 use crate::compare;
-use crate::engine::{now_ns, Engine, Inner, Issue, Trace};
+use crate::engine::{now_ns, Engine, Inner, Issue, Run, Trace};
 use crate::hist::Histogram;
 use crate::inflate::{self, Trouble};
 use crate::model::Summary;
@@ -423,10 +423,19 @@ fn page(inner: &Inner, params: &HashMap<String, String>, mut answer: Value) -> R
     Json(answer).into_response()
 }
 
+/// A run with its spans. That may take a read from the disk, which the thread is told about.
+fn held(engine: &Engine, id: &str, missing: &str) -> Result<Run, Box<Response>> {
+    match tokio::task::block_in_place(|| engine.run(id)) {
+        Ok(Some(run)) => Ok(run),
+        Ok(None) => Err(Box::new(problem(StatusCode::NOT_FOUND, missing))),
+        Err(error) => Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, format!("this run could not be read back from the log: {error}")))),
+    }
+}
+
 async fn trace(State(app): Shared, Path(id): Path<String>) -> Response {
-    let inner = app.engine.inner.read().unwrap();
-    let Some(trace) = inner.traces.get(&id.to_lowercase()) else {
-        return problem(StatusCode::NOT_FOUND, "no trace with that id is in memory");
+    let trace = match held(&app.engine, &id.to_lowercase(), "no trace with that id is held") {
+        Ok(trace) => trace,
+        Err(response) => return *response,
     };
     let origin = trace.summary.start_ns;
     let spans: Vec<Value> = trace.spans.iter().map(|span| {
@@ -464,8 +473,11 @@ async fn metrics(State(app): Shared) -> Response {
     family("vigil_log_bytes", "gauge", "Size of the log on disk.", plain(bytes as f64));
     family("vigil_log_ok", "gauge", "1 while the log can be written and looked after, 0 when it cannot.", plain(engine.trouble().is_none() as u8 as f64));
     let inner = engine.inner.read().unwrap();
-    family("vigil_runs_held", "gauge", "Runs held in memory.", plain(inner.traces.len() as f64));
-    family("vigil_spans_held", "gauge", "Spans held in memory.", plain(inner.spans as f64));
+    family("vigil_runs_held", "gauge", "Runs held.", plain(inner.traces.len() as f64));
+    family("vigil_spans_held", "gauge", "Spans of the runs held.", plain(inner.spans as f64));
+    let (warm, warm_bytes) = inner.in_memory();
+    family("vigil_runs_in_memory", "gauge", "Runs whose spans are in memory. Those of the others are read from the log when asked for.", plain(warm as f64));
+    family("vigil_span_memory_bytes", "gauge", "About how much memory those spans take up.", plain(warm_bytes as f64));
     let mut open = [0u32; 4];
     for issue in inner.issues.values().filter(|issue| !issue.resolved) {
         open[(issue.severity as usize).min(3)] += 1;
@@ -488,8 +500,8 @@ async fn metrics(State(app): Shared) -> Response {
 }
 
 /// One side of a comparison: the run's summary and its steps.
-fn side(trace: &Trace, steps: &[compare::Step]) -> Value {
-    json!({ "summary": summary_json(&trace.summary), "steps": steps, "healthy": compare::is_healthy(trace) })
+fn side(trace: &Run, steps: &[compare::Step]) -> Value {
+    json!({ "summary": summary_json(&trace.summary), "steps": steps, "healthy": compare::is_healthy(&trace.summary) })
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -504,14 +516,15 @@ async fn compare_runs(State(app): Shared, Path(id): Path<String>, Query(params):
     if picked.as_deref() == Some(id.as_str()) {
         return problem(StatusCode::BAD_REQUEST, "a run cannot be compared with itself");
     }
-    let inner = app.engine.inner.read().unwrap();
-    let Some(subject) = inner.traces.get(&id) else {
-        return problem(StatusCode::NOT_FOUND, "no trace with that id is in memory");
+    let subject = match held(&app.engine, &id, "no trace with that id is held") {
+        Ok(subject) => subject,
+        Err(response) => return *response,
     };
+    let subject = &subject;
     let mut notes: Vec<String> = Vec::new();
     let mut a = compare::steps(&subject.spans, &subject.findings);
     let chosen = if picked.is_some() { "picked" } else { "auto" };
-    let unrecorded = |which: &str, trace: &Trace| format!(
+    let unrecorded = |which: &str, trace: &Run| format!(
         "{which} has no model call, tool call or retrieval recorded ({} held, none marked as one), so there are no steps to line up. Vigil tells them apart by gen_ai.operation.name, or openinference.span.kind, on each span.",
         plural(trace.spans.len(), "span is", "spans are"));
     if a.is_empty() {
@@ -525,12 +538,9 @@ async fn compare_runs(State(app): Shared, Path(id): Path<String>, Query(params):
     let mut selection = json!(null);
     let mut alternatives: Vec<Value> = Vec::new();
     let other = match &picked {
-        Some(other_id) => match inner.traces.get(other_id) {
-            Some(trace) => trace,
-            None => return problem(StatusCode::NOT_FOUND, "no trace with the id given in `with` is in memory"),
-        },
+        Some(other_id) => held(&app.engine, other_id, "no trace with the id given in `with` is held"),
         None => {
-            let choice = compare::baseline(&inner, subject, &a);
+            let choice = tokio::task::block_in_place(|| compare::baseline(&app.engine, &subject.summary, &a));
             let Some(best) = choice.ranked.first() else {
                 let s = &subject.summary;
                 let message = if choice.peers == 0 {
@@ -545,9 +555,14 @@ async fn compare_runs(State(app): Shared, Path(id): Path<String>, Query(params):
             selection = json!({ "peers": choice.peers, "healthy": choice.healthy, "unusable": choice.unusable, "considered": choice.ranked.len(),
                 "shared_prefix": best.shared_prefix, "apart_ms": best.apart_ms, "earlier": best.start_ns <= subject.summary.start_ns });
             alternatives = choice.ranked.iter().take(8).map(|c| { let mut v = serde_json::to_value(c).unwrap_or_default(); v["start_ms"] = json!(c.start_ns / 1_000_000); v }).collect();
-            &inner.traces[&best.trace_id]
+            held(&app.engine, &best.trace_id, "the run chosen to compare with was removed a moment ago. Try again")
         }
     };
+    let other = match other {
+        Ok(other) => other,
+        Err(response) => return *response,
+    };
+    let other = &other;
     let mut b = compare::steps(&other.spans, &other.findings);
     if b.is_empty() {
         return Json(json!({ "status": "not_enough", "chosen": chosen, "message": unrecorded("The run to compare with", other), "subject": side(subject, &a), "baseline": side(other, &b) })).into_response();
@@ -556,7 +571,7 @@ async fn compare_runs(State(app): Shared, Path(id): Path<String>, Query(params):
         notes.push(format!("The run compared with has {} steps; only the first {} are compared.", b.len(), compare::MAX_STEPS));
         b.truncate(compare::MAX_STEPS);
     }
-    let healthy = compare::is_healthy(other);
+    let healthy = compare::is_healthy(&other.summary);
     if picked.is_some() {
         if other.summary.service != subject.summary.service {
             notes.push(format!("These runs come from different agents ({} and {}), so expect them to differ throughout.", subject.summary.service, other.summary.service));
@@ -639,7 +654,7 @@ async fn meta(State(app): Shared) -> Json<Value> {
     let limits = app.engine.limits();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"), "demo": app.demo, "read_key": !app.read.open(), "services": services, "models": models,
-        "traces": inner.traces.len(), "spans": inner.spans, "segments": segments, "disk_bytes": bytes,
+        "traces": inner.traces.len(), "in_memory": inner.in_memory().0, "spans": inner.spans, "segments": segments, "disk_bytes": bytes,
         "uptime_s": app.engine.started.elapsed().as_secs(),
         "log_trouble": app.engine.trouble(),
         "recovered": { "spans": app.engine.replay.spans, "torn_bytes": app.engine.replay.torn_bytes, "damaged_segments": app.engine.replay.damaged_segments },
@@ -745,7 +760,7 @@ mod tests {
     async fn an_open_event_stream_does_not_hold_up_shutdown() {
         use std::io::{Read, Write};
         let dir = std::env::temp_dir().join(format!("vigil-stop-{}-{}", std::process::id(), now_ns()));
-        let engine = Arc::new(Engine::open(crate::engine::Config { dir: dir.clone(), max_traces: 10, max_disk_bytes: 1 << 20, limits: Default::default() }).unwrap());
+        let engine = Arc::new(Engine::open(crate::engine::Config { dir: dir.clone(), max_traces: 10, max_memory_bytes: 1 << 30, segment_bytes: crate::wal::SEGMENT_BYTES, max_disk_bytes: 1 << 20, limits: Default::default() }).unwrap());
         let (stopping, stop) = tokio::sync::watch::channel(false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -779,7 +794,7 @@ mod tests {
         use crate::engine::tests::span;
         use crate::model::{Kind, Span};
         let dir = std::env::temp_dir().join(format!("vigil-compare-{}-{}", std::process::id(), now_ns()));
-        let engine = Arc::new(Engine::open(crate::engine::Config { dir: dir.clone(), max_traces: 100, max_disk_bytes: 1 << 20, limits: Default::default() }).unwrap());
+        let engine = Arc::new(Engine::open(crate::engine::Config { dir: dir.clone(), max_traces: 100, max_memory_bytes: 1 << 30, segment_bytes: crate::wal::SEGMENT_BYTES, max_disk_bytes: 1 << 20, limits: Default::default() }).unwrap());
         let run = |trace: &str, service: &str, at: u64, tools: &[&str], broken: bool| {
             let mut spans = vec![Span { service: service.into(), name: "invoke_agent".into(), end_ns: at + 900_000_000, ..span(trace, "root", None, Kind::Agent, at) }];
             for (i, name) in tools.iter().enumerate() {
@@ -858,7 +873,7 @@ mod tests {
     async fn a_trace_sent_over_http_can_be_read_back_and_survives_a_restart() {
         use crate::engine::{now_ns, Config};
         let dir = std::env::temp_dir().join(format!("vigil-api-{}-{}", std::process::id(), now_ns()));
-        let config = || Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() };
+        let config = || Config { dir: dir.clone(), max_traces: 1_000, max_memory_bytes: 1 << 30, segment_bytes: crate::wal::SEGMENT_BYTES, max_disk_bytes: 1 << 30, limits: Default::default() };
         let serve = |engine: Arc<Engine>| crate::admin::tests::listen(engine, None, Some("secret"));
         let get = |url: String| async move { tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&ask("GET", &url, &[], b"").2).unwrap()).await.unwrap() };
 

@@ -68,6 +68,15 @@ fn none(count: &u64) -> bool {
 }
 
 impl Span {
+    /// About how many bytes the span takes up in memory, with what each text and map entry costs beyond its length.
+    pub fn weight(&self) -> usize {
+        const PIECE: usize = 16;
+        let texts = [&self.parent_id, &self.error, &self.model, &self.tool, &self.tool_args, &self.finish, &self.input, &self.output];
+        let attrs: usize = self.attrs.iter().map(|(key, value)| key.len() + value.len() + 2 * (PIECE + std::mem::size_of::<String>())).sum();
+        std::mem::size_of::<Self>() + [&self.trace_id, &self.span_id, &self.name, &self.service].iter().map(|text| text.len() + PIECE).sum::<usize>()
+            + texts.iter().filter_map(|text| text.as_ref()).map(|text| text.len() + PIECE).sum::<usize>() + attrs
+    }
+
     pub fn duration_us(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns) / 1_000
     }

@@ -87,6 +87,7 @@ fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
         (&["serve", "--key", ""], "--key was given an empty value"),
         (&["serve", "--max-traces", "0"], "--max-traces must be at least 1"),
         (&["serve", "--max-disk-mb", "0"], "--max-disk-mb must be at least 1"),
+        (&["serve", "--memory-mb", "0"], "--memory-mb must be at least 1"),
         (&["serve", "--max-traces", "50000001"], "--max-traces must be between 1 and 50000000 runs"),
         (&["serve", "--max-disk-mb", "4000001"], "--max-disk-mb must be between 1 and 4000000 MB"),
         (&["serve", "--host", "0.0.0.0"], "VIGIL_ADMIN_KEY"),
@@ -300,6 +301,76 @@ fn an_alert_queued_when_the_server_was_killed_reaches_its_https_address_after_th
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(alerts()["waiting"] == 0 && alerts()["last"]["error"].is_null(), "{}", alerts());
+    stop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_store_several_times_larger_than_the_memory_it_runs_in_opens_and_its_oldest_runs_are_found() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const RUNS: u64 = 1_000;
+    let dir = scratch("larger-than-memory");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let text = "what the tool gave back, ".repeat(1_250);
+    let run = |n: u64| {
+        let (trace, start) = (format!("{:032x}", n + 1), (now - (RUNS - n) * 1_000_000_000).to_string());
+        let spans: Vec<serde_json::Value> = (1..=6u64).map(|i| serde_json::json!({
+            "traceId": trace, "spanId": format!("{i:016x}"), "parentSpanId": if i == 1 { "" } else { "0000000000000001" }, "name": if n == 0 { "the very first run" } else { "a run" },
+            "startTimeUnixNano": start, "endTimeUnixNano": start, "attributes": [{ "key": "result", "value": { "stringValue": text } }, { "key": "run", "value": { "stringValue": n.to_string() } }],
+        })).collect();
+        serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": spans }] }] }).to_string()
+    };
+    // The most memory the server has had, as the system counts it.
+    let watched = |server: &std::process::Child, work: &mut dyn FnMut()| -> u64 {
+        let (done, most, id) = (AtomicBool::new(false), AtomicU64::new(0), server.id().to_string());
+        std::thread::scope(|scope| {
+            scope.spawn(|| loop {
+                let last = done.load(Ordering::Relaxed);
+                let told = Command::new("ps").args(["-o", "rss=", "-p", &id]).output().unwrap();
+                most.fetch_max(String::from_utf8_lossy(&told.stdout).trim().parse::<u64>().unwrap_or(0) * 1024, Ordering::Relaxed);
+                if last { break; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            });
+            // A check that fails must end the watching too, or the test would never end.
+            let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            done.store(true, Ordering::Relaxed);
+            worked.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+        });
+        most.into_inner()
+    };
+    let asks = |base: &str| {
+        let (_, meta) = ask("GET", &format!("{base}/api/meta"), &[], "");
+        assert!(meta["traces"] == RUNS && meta["spans"] == RUNS * 6 && meta["in_memory"].as_u64().unwrap() < RUNS / 10, "{meta}");
+        let (_, found) = ask("GET", &format!("{base}/api/traces?range=7d&q=very+first"), &[], "");
+        assert_eq!((found["matched"].as_u64(), found["traces"][0]["trace_id"].as_str()), (Some(1), Some(format!("{:032x}", 1).as_str())), "{found}");
+        for n in [0, 1, RUNS / 2, RUNS - 1] {
+            let (status, run) = ask("GET", &format!("{base}/api/traces/{:032x}", n + 1), &[], "");
+            let spans = run["spans"].as_array().unwrap();
+            assert!(status == 200 && spans.len() == 6 && spans.iter().all(|span| span["attrs"]["run"] == n.to_string() && span["attrs"]["result"] == *text), "run {n}");
+        }
+        meta["disk_bytes"].as_u64().unwrap()
+    };
+
+    let options = ["--memory-mb", "8", "--max-disk-mb", "2000"];
+    let (server, _out, base) = serve(&dir, &options);
+    let most = watched(&server, &mut || {
+        let next = AtomicU64::new(0);
+        std::thread::scope(|scope| for _ in 0..3 {
+            scope.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= RUNS { break; }
+                assert_eq!(ask("POST", &format!("{base}/v1/traces"), &[], &run(n)).0, 200);
+            });
+        });
+        asks(&base);
+    });
+    let log = asks(&base);
+    assert!(log > 3 * most, "a log of {log} bytes was taken in with {most} bytes of memory");
+    stop(server);
+
+    let (server, _out, base) = serve(&dir, &options);
+    let most = watched(&server, &mut || { asks(&base); });
+    assert!(log > 3 * most, "a log of {log} bytes was opened with {most} bytes of memory");
     stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }

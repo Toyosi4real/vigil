@@ -733,14 +733,15 @@ function adminStatus(state) {
       h("div", null, h("label", null, "Up for"), h("span", null, uptime(st.uptime_s)), h("small", null, `since ${fmt.clock(st.now_ms - st.uptime_s * 1000, true)}`)),
       h("div", null, h("label", null, "Ingest, last minute"), h("span", null, `${fmt.count(intake.spans_last_minute)} steps`), h("small", null, `in ${several(intake.batches_last_minute, "batch", "batches")}`)),
       h("div", null, h("label", null, "Storage"), h("span", null, fmt.bytes(st.disk_bytes)), h("small", null, `${several(st.segments, "log segment", "log segments")}`)),
-      h("div", null, h("label", null, "Held in memory"), h("span", null, `${fmt.count(st.runs)} runs`), h("small", null, `${fmt.count(st.spans)} steps`)),
+      h("div", null, h("label", null, "Runs held"), h("span", null, fmt.count(st.runs)), h("small", null, `${fmt.count(st.spans)} steps`)),
       h("div", null, h("label", null, "Formats"), h("span", null, `v${st.settings_format} · v${st.log_format}`), h("small", null, "settings file · log file"))),
     h("dl", { class: "plain" },
       h("dt", null, "Data folder"), h("dd", { class: "num", title: st.data_dir }, st.data_dir),
       h("dt", null, "Loaded at start"), h("dd", null, `${several(st.recovered.spans, "step", "steps")} read back from the log` + (st.recovered.torn_bytes ? `, ${whole(st.recovered.torn_bytes)} bytes of an unfinished write dropped` : "") + (st.recovered.damaged_segments ? `, ${several(st.recovered.damaged_segments, "damaged segment", "damaged segments")} partly skipped` : "")),
+      h("dt", null, "In memory"), h("dd", null, st.in_memory < st.runs ? `the steps of the ${several(st.in_memory, "run", "runs")} that reported last; those of older runs are read from the log when opened` : "the steps of every run held"),
       h("dt", null, "Taken in since start"), h("dd", null, `${several(intake.spans_total, "step", "steps")} in ${several(intake.batches_total, "batch", "batches")}`),
       h("dt", null, "Ingest refused"), h("dd", null, intake.refused_total ? `${several(intake.refused_total, "request", "requests")} with a missing or wrong key since start` : "none since start"),
-      h("dt", null, "Admin access"), h("dd", null, state.access.admin_key ? [state.access.your_key ? `You are ${state.access.you}. ` : "You are using the key all admins share. ", adminUi.key && h("button", { class: "linkish", type: "button", onclick: () => { useAdminKey(""); render(); } }, "Lock this tab")] : `Open to this machine only. Set ${state.access.key_variable} on the server to require a key; Vigil will not listen on a network address without one.`)),
+      h("dt", null, "Admin access"), h("dd", null, state.access.admin_key ? [state.access.your_key ? `You are ${state.access.you}. ` : "You are using the key all admins share. ", adminUi.key && h("button", { class: "linkish", type: "button", onclick: () => { useAdminKey(""); render(); } }, "Lock this tab")] : `Open to this machine only. Make an admin key below, or set ${state.access.key_variable} on the server, to require one; Vigil will not listen on a network address before that.`)),
   ];
 }
 
@@ -769,7 +770,7 @@ function adminRetention(state, apply, flash) {
   };
   const preview = h("button", { class: "btn", type: "button", onclick: () => during(preview, out, async () => {
     const found = await adminCall("POST", "retention/preview", read());
-    out.replaceChildren(note("info", h("b", null, "If saved now"), removalText(found.removal, "would leave memory"),
+    out.replaceChildren(note("info", h("b", null, "If saved now"), removalText(found.removal, "would be dropped"),
       found.segments_removed ? ` ${several(found.segments_removed, "log segment", "log segments")} (${fmt.bytes(found.bytes_removed)}) would be deleted from disk.` : " No log segment would be deleted yet."));
   }) }, "Preview");
   const save = h("button", { class: "btn primary", type: "button", onclick: () => during(save, out, async () => apply(await adminCall("PUT", "retention", read()), "retention", "Saved. These limits are in force now and after a restart.")) }, "Save");
@@ -803,11 +804,11 @@ function adminRetention(state, apply, flash) {
     h("div", { id: "admin-disk" }, diskMeter(state)),
     h("div", { class: "fields" },
       field("Keep runs for", [ageValue, ageUnit], "Runs that started longer ago are dropped."),
-      field("Keep at most", [runs, h("span", { class: "unit" }, "runs")], source.max_runs === "saved" ? "Held in memory; the oldest go first." : "From --max-traces until saved here."),
+      field("Keep at most", [runs, h("span", { class: "unit" }, "runs")], source.max_runs === "saved" ? "The oldest go first." : "From --max-traces until saved here."),
       field("Let the log grow to", [disk, h("span", { class: "unit" }, "MB")], source.max_disk_mb === "saved" ? "The oldest segments are deleted past this." : "From --max-disk-mb until saved here.")),
-    h("p", { class: "hint" }, `Runs over a limit leave memory at once. Disk space comes back a segment (${Math.round(state.retention.segment_bytes / 1048576)} MB) at a time: a segment is deleted once everything in it is older than the age limit, or when the log passes its size limit. To free the space now, prune.`),
+    h("p", { class: "hint" }, `Runs over a limit are dropped at once, and with a segment go the runs that are only in it. Disk space comes back a segment (${Math.round(state.retention.segment_bytes / 1048576)} MB) at a time: a segment is deleted once everything in it is older than the age limit, or when the log passes its size limit. To free the space now, prune.`),
     h("div", { class: "actions" }, preview, save), out,
-    h("div", { class: "subsection" }, h("h3", null, "Prune now"), h("p", { class: "hint" }, "Removes runs once, from memory and from the log, without changing the limits above."),
+    h("div", { class: "subsection" }, h("h3", null, "Prune now"), h("p", { class: "hint" }, "Removes runs once and for good, without changing the limits above."),
       h("div", { class: "inline" }, modes, pruneValue, pruneUnit, runsWord, look), pruneOut),
   ];
 }

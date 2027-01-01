@@ -106,7 +106,7 @@ impl Outbox {
                 return true;
             }
             let Some(issue) = inner.issues.get(print).filter(|issue| issue.severity >= 3 && !issue.resolved) else { return false };
-            let finished = |id: &String| inner.traces.get(id).is_some_and(|trace| trace.spans.iter().any(|span| span.parent_id.is_none()));
+            let finished = |id: &String| inner.traces.get(id).is_some_and(|trace| trace.rooted);
             if waited >= UNFINISHED_NS || issue.samples.iter().any(finished) {
                 out.push((candidate.since_ns, print.clone(), json!({
                     "fingerprint": print, "kind": issue.kind, "title": issue.title, "detail": issue.detail, "service": issue.service, "reopened": candidate.reopened,

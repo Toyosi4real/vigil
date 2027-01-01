@@ -165,9 +165,9 @@ pub fn read<T: DeserializeOwned>(headers: &HeaderMap, body: &Bytes) -> Result<T,
 fn snapshot(app: &App, by: &By) -> Value {
     let engine = &app.engine;
     let (segments, disk_bytes) = engine.disk();
-    let (runs, spans, oldest_ms) = {
+    let (runs, in_memory, spans, oldest_ms) = {
         let inner = engine.inner.read().unwrap();
-        (inner.traces.len(), inner.spans, inner.order.first().map(|(start, _)| start / 1_000_000))
+        (inner.traces.len(), inner.in_memory().0, inner.spans, inner.order.first().map(|(start, _)| start / 1_000_000))
     };
     let (keys, people) = (engine.ingest_keys(), engine.admin_keys());
     let listed = |keys: &[(SavedKey, Option<u64>)]| keys.iter().map(|(key, used)| json!({ "id": key.id, "name": key.name, "hint": key.hint, "created_ms": key.created_ms, "last_used_ms": used })).collect::<Vec<_>>();
@@ -186,7 +186,7 @@ fn snapshot(app: &App, by: &By) -> Value {
         "access": { "admin_key": app.admin.is_some() || !people.is_empty(), "shared_key": app.admin.is_some(), "key_variable": KEY_VARIABLE, "you": by.name, "your_key": by.id, "most": crate::settings::MOST_KEYS, "people": listed(&people) },
         "status": {
             "version": env!("CARGO_PKG_VERSION"), "uptime_s": engine.started.elapsed().as_secs(), "now_ms": now_ns() / 1_000_000, "demo": app.demo,
-            "intake": engine.intake(), "runs": runs, "spans": spans, "segments": segments, "disk_bytes": disk_bytes,
+            "intake": engine.intake(), "runs": runs, "in_memory": in_memory, "spans": spans, "segments": segments, "disk_bytes": disk_bytes,
             "data_dir": std::fs::canonicalize(&engine.config.dir).unwrap_or_else(|_| engine.config.dir.clone()).display().to_string(),
             "settings_format": crate::settings::FORMAT, "log_format": crate::wal::FORMAT,
             "recovered": { "spans": engine.replay.spans, "torn_bytes": engine.replay.torn_bytes, "damaged_segments": engine.replay.damaged_segments },
@@ -441,7 +441,7 @@ pub mod tests {
     /// Starts the real server on a free port over a fresh data folder. Returns its address and the folder.
     pub async fn serve(label: &str, admin: Option<&str>, key: Option<&str>) -> (String, std::path::PathBuf, Arc<Engine>) {
         let dir = std::env::temp_dir().join(format!("vigil-admin-{label}-{}-{}", std::process::id(), now_ns()));
-        let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }).unwrap());
+        let engine = Arc::new(Engine::open(Config { dir: dir.clone(), max_traces: 1_000, max_memory_bytes: 1 << 30, segment_bytes: crate::wal::SEGMENT_BYTES, max_disk_bytes: 1 << 30, limits: Default::default() }).unwrap());
         (listen(engine.clone(), admin, key).await, dir, engine)
     }
 
@@ -468,7 +468,7 @@ pub mod tests {
         server.abort();
         let _ = server.await;
         for _ in 0..400 {
-            match Engine::open(Config { dir: dir.to_path_buf(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Default::default() }) {
+            match Engine::open(Config { dir: dir.to_path_buf(), max_traces: 1_000, max_memory_bytes: 1 << 30, segment_bytes: crate::wal::SEGMENT_BYTES, max_disk_bytes: 1 << 30, limits: Default::default() }) {
                 Ok(engine) => return Arc::new(engine),
                 // Connections the stopped server had open take a moment to close and release the store.
                 Err(error) if error.contains("in use") => tokio::time::sleep(std::time::Duration::from_millis(25)).await,

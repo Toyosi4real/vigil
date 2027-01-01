@@ -1,4 +1,6 @@
-//! The store: every trace in memory behind one lock, backed by the log on disk.
+//! The store. What the lists, charts and issues need of every run held is in memory behind one lock. The spans themselves
+//! are there only for the runs that reported last, as many as the memory allowed for them holds; those of older runs are
+//! read back from the log when someone asks for them.
 
 use crate::detect::{detect, Finding, Limits, DETECTORS};
 use crate::model::{Call, Kind, Span, Summary};
@@ -6,18 +8,69 @@ use crate::pricing::{Price, Prices};
 use crate::keys::{digest, generate, hex, same, sha256, ADMIN_PREFIX, PREFIX};
 use crate::alerts::{self, Delivery, Outbox};
 use crate::settings::{changes, key_name, person_name, write_atomically, Alerts, Audit, Entry, Retention, SavedKey, Settings, MOST_KEYS};
+use crate::shelf::{hands, share_out, Place, Shelf};
 use crate::wal::{Replay, Wal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 
+/// One run as it is held.
 pub struct Trace {
-    pub spans: Vec<Span>,
+    /// In start order. `None` for a run whose spans are only in the log.
+    pub spans: Option<Arc<Vec<Span>>>,
     pub summary: Summary,
     pub findings: Vec<Finding>,
+    /// Whether the span everything else hangs from has arrived.
+    pub rooted: bool,
+    /// Whether any model call, tool call or retrieval was recorded, which is what runs are compared by.
+    pub stepped: bool,
+    /// Where in the log the spans are, in the order they arrived.
+    places: Vec<Place>,
+    /// About how many bytes the spans take up.
+    weight: usize,
+    /// Another one each time the run changes, and higher than any before it.
+    version: u64,
+}
+
+impl Trace {
+    /// Prices and judges a run. `spans` must be in start order and not empty.
+    fn judge(mut spans: Vec<Span>, places: Vec<Place>, prices: &Prices, limits: &Limits) -> Self {
+        let (findings, summary) = evaluate(&mut spans, prices, limits);
+        Self {
+            rooted: spans.iter().any(|span| span.parent_id.is_none()),
+            stepped: spans.iter().any(|span| matches!(span.kind, Kind::Llm | Kind::Tool | Kind::Retrieval)),
+            weight: spans.iter().map(Span::weight).sum(), version: 0, spans: Some(Arc::new(spans)), summary, findings, places,
+        }
+    }
+
+    /// The same run without its spans.
+    fn cold(self) -> Self {
+        Self { spans: None, ..self }
+    }
+}
+
+/// A run with its spans, wherever they came from.
+pub struct Run {
+    pub spans: Arc<Vec<Span>>,
+    pub summary: Summary,
+    pub findings: Vec<Finding>,
+}
+
+/// What it takes to get at the spans of a run later, without holding on to the store.
+struct Ticket {
+    id: String,
+    spans: Option<Arc<Vec<Span>>>,
+    places: Vec<Place>,
+    version: u64,
+}
+
+impl Ticket {
+    fn of(id: &str, trace: &Trace) -> Self {
+        Self { id: id.to_string(), spans: trace.spans.clone(), places: if trace.spans.is_some() { Vec::new() } else { trace.places.clone() }, version: trace.version }
+    }
 }
 
 /// One problem, however many traces it showed up on.
@@ -64,13 +117,29 @@ pub struct Inner {
     /// When each issue was marked resolved; an occurrence after that reopens it.
     resolved: HashMap<String, u64>,
     pub spans: usize,
+    /// The runs whose spans are in memory, by version: the one that changed longest ago comes first.
+    warm: BTreeMap<u64, String>,
+    /// About how many bytes those spans take up.
+    warm_bytes: usize,
+    versions: u64,
+}
+
+impl Inner {
+    /// How many runs have their spans in memory, and about how many bytes those take up.
+    pub fn in_memory(&self) -> (usize, usize) {
+        (self.warm.len(), self.warm_bytes)
+    }
 }
 
 /// What the command line asked for. The Admin page's saved settings, where there are any, take precedence.
 pub struct Config {
     pub dir: PathBuf,
-    /// Oldest traces are dropped from memory past this many. They stay on disk until pruned.
+    /// Oldest traces are dropped past this many. They stay on disk until pruned.
     pub max_traces: usize,
+    /// How many bytes of spans to keep in memory, about. Older ones are read from the log when asked for.
+    pub max_memory_bytes: usize,
+    /// How large a segment of the log may grow.
+    pub segment_bytes: u64,
     /// The log is pruned to this many bytes.
     pub max_disk_bytes: u64,
     pub limits: Limits,
@@ -192,7 +261,7 @@ impl Removal {
         let Some(trace) = inner.traces.get(id) else { return };
         let start_ms = trace.summary.start_ns / 1_000_000;
         self.runs += 1;
-        self.spans += trace.spans.len();
+        self.spans += trace.summary.spans;
         self.oldest_ms.get_or_insert(start_ms);
         self.newest_ms = Some(start_ms);
         *self.agents.entry(trace.summary.service.clone()).or_default() += 1;
@@ -247,7 +316,7 @@ struct Late {
     /// Every run that got spans since, with when it started as of the beginning. `None` for one that was not held then.
     touched: HashMap<String, Option<u64>>,
     /// Those spans, where the run they belong to is being removed. They are not part of what goes.
-    spans: HashMap<String, Vec<Span>>,
+    spans: HashMap<String, Vec<(Place, Span)>>,
 }
 
 impl Late {
@@ -269,9 +338,25 @@ fn after(key: &(u64, String)) -> (u64, String) {
     (key.0, format!("{}\0", key.1))
 }
 
+/// What a search for runs to compare another with came to.
+pub struct Peers<R> {
+    /// Runs of the same agent and workflow that are held, healthy or not.
+    pub peers: usize,
+    /// Of those, the healthy ones.
+    pub healthy: usize,
+    /// Healthy ones with no step recorded.
+    pub unusable: usize,
+    /// For each of the others, its id, when it started, and what was made of it. Nearest in time first.
+    pub found: Vec<(String, u64, R)>,
+}
+
 pub struct Engine {
     pub inner: RwLock<Inner>,
+    /// Whoever changes which spans a run has holds this, from the log to the memory.
     wal: Mutex<Wal>,
+    shelf: Arc<Shelf>,
+    /// Held while all runs are judged again: one pass at a time.
+    judging: Mutex<()>,
     /// Held for the length of a prune: there is one at a time, and no segment may be deleted under it.
     sweeping: Mutex<()>,
     /// Set while a prune is under way. Only touched with `wal` held.
@@ -362,12 +447,16 @@ fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
 
 /// Prices a run's model calls and runs the detectors over it. `spans` must be in start order and not empty.
 fn evaluate(spans: &mut [Span], prices: &Prices, limits: &Limits) -> (Vec<Finding>, Summary) {
-    for span in spans.iter_mut() {
-        span.cost = span.model.as_deref().filter(|_| span.kind == Kind::Llm).and_then(|m| prices.cost(m, span.input_tokens, span.output_tokens, span.cached_tokens, span.cache_write_tokens));
-    }
+    price(spans, prices);
     let findings = findings(spans, limits);
     let summary = summarise(spans, &findings);
     (findings, summary)
+}
+
+fn price(spans: &mut [Span], prices: &Prices) {
+    for span in spans {
+        span.cost = span.model.as_deref().filter(|_| span.kind == Kind::Llm).and_then(|m| prices.cost(m, span.input_tokens, span.output_tokens, span.cached_tokens, span.cache_write_tokens));
+    }
 }
 
 /// What the detectors make of a run whose spans are already priced.
@@ -397,6 +486,21 @@ fn merge(held: &mut Vec<Span>, incoming: Vec<Span>) {
     held.extend(new.into_iter().map(|(_, span)| span));
 }
 
+/// A run's spans in start order, put together from everything that was sent for it.
+fn assemble(sent: Vec<Span>) -> Vec<Span> {
+    let mut spans = Vec::new();
+    merge(&mut spans, sent);
+    spans.sort_by_key(|s| (s.start_ns, s.end_ns));
+    spans
+}
+
+/// Adds the place of a span that arrived. Spans that arrived together are mostly in one record, which is noted once.
+fn note_place(places: &mut Vec<Place>, place: Place) {
+    if places.last() != Some(&place) {
+        places.push(place);
+    }
+}
+
 /// Puts a run into the issue of each finding it has.
 fn file(issues: &mut HashMap<String, Issue>, id: &str, summary: &Summary, findings: &[Finding]) {
     let mut seen = HashSet::new();
@@ -424,12 +528,16 @@ fn excess(inner: &Inner, max_traces: usize, cutoff_ns: Option<u64>) -> usize {
     over.max(aged)
 }
 
-/// Sums up the `count` oldest runs without touching them.
-fn removal(inner: &Inner, count: usize) -> Removal {
-    let mut out = Removal { runs_left: inner.order.len().saturating_sub(count), ..Removal::default() };
-    for (_, id) in inner.order.iter().take(count) {
-        out.add(inner, id);
+/// Sums up the runs that would go: the `count` oldest, and those with nothing in the log but in the segments `doomed`.
+fn removal(inner: &Inner, count: usize, doomed: &HashSet<u32>) -> Removal {
+    let mut out = Removal::default();
+    let lost = |id: &String| inner.traces.get(id).is_some_and(|trace| trace.places.iter().all(|place| doomed.contains(&place.segment)));
+    for (index, (_, id)) in inner.order.iter().enumerate().take(if doomed.is_empty() { count } else { usize::MAX }) {
+        if index < count || lost(id) {
+            out.add(inner, id);
+        }
     }
+    out.runs_left = inner.order.len() - out.runs;
     out
 }
 
@@ -442,22 +550,188 @@ fn forget(inner: &mut Inner, count: usize) -> Vec<Trace> {
 /// Takes runs out of memory, and brings the issues they were filed under up to date.
 fn take_out(inner: &mut Inner, ids: &[String]) -> Vec<Trace> {
     let mut touched = HashSet::new();
-    let mut out = Vec::new();
-    for id in ids {
-        let Some(trace) = inner.traces.remove(id) else { continue };
-        let key = (trace.summary.start_ns, id.clone());
-        inner.order.remove(&key);
-        inner.spans -= trace.spans.len();
-        for finding in &trace.findings {
-            if let Some(issue) = inner.issues.get_mut(&finding.fingerprint) {
-                issue.traces.remove(&key);
-                touched.insert(finding.fingerprint.clone());
-            }
-        }
-        out.push(trace);
-    }
+    let out = ids.iter().filter_map(|id| {
+        let trace = inner.traces.remove(id)?;
+        detach(inner, id, &trace, &mut touched);
+        Some(trace)
+    }).collect();
     refresh_issues(inner, touched.iter().map(String::as_str));
     out
+}
+
+/// Takes a run that was just removed out of everything else that speaks of it. `touched` gets the issues it was in.
+fn detach(inner: &mut Inner, id: &str, trace: &Trace, touched: &mut HashSet<String>) {
+    let key = (trace.summary.start_ns, id.to_string());
+    inner.order.remove(&key);
+    inner.spans -= trace.summary.spans;
+    if inner.warm.remove(&trace.version).is_some() {
+        inner.warm_bytes -= trace.weight;
+    }
+    for finding in &trace.findings {
+        if let Some(issue) = inner.issues.get_mut(&finding.fingerprint) {
+            issue.traces.remove(&key);
+            touched.insert(finding.fingerprint.clone());
+        }
+    }
+}
+
+/// Puts a run in, in the stead of what was held of it. The issues in `touched` are to be refreshed afterwards.
+fn put(inner: &mut Inner, id: String, mut trace: Trace, touched: &mut HashSet<String>) {
+    if let Some(old) = inner.traces.remove(&id) {
+        detach(inner, &id, &old, touched);
+    }
+    inner.versions += 1;
+    trace.version = inner.versions;
+    if trace.spans.is_some() {
+        inner.warm.insert(trace.version, id.clone());
+        inner.warm_bytes += trace.weight;
+    }
+    inner.order.insert((trace.summary.start_ns, id.clone()));
+    inner.spans += trace.summary.spans;
+    file(&mut inner.issues, &id, &trace.summary, &trace.findings);
+    touched.extend(trace.findings.iter().map(|finding| finding.fingerprint.clone()));
+    inner.traces.insert(id, trace);
+}
+
+/// Lets go of the spans of the runs that changed longest ago until the rest fit in `budget` bytes. The latest run stays
+/// whatever its size, since more of it is likely on the way. Returns what is to be freed once no lock is held.
+fn cool_down(inner: &mut Inner, budget: usize) -> Vec<Arc<Vec<Span>>> {
+    let mut out = Vec::new();
+    while inner.warm_bytes > budget && inner.warm.len() > 1 {
+        let Some((_, id)) = inner.warm.pop_first() else { break };
+        if let Some(trace) = inner.traces.get_mut(&id) {
+            inner.warm_bytes -= trace.weight;
+            out.extend(trace.spans.take());
+        }
+    }
+    out
+}
+
+/// Files every run under its issues from the start, oldest first, so that each issue ends up titled by its latest run,
+/// as it would had the runs just arrived.
+fn regroup(inner: &mut Inner) {
+    let Inner { traces, issues, order, .. } = inner;
+    issues.clear();
+    for (_, id) in order.iter() {
+        if let Some(trace) = traces.get(id) {
+            file(issues, id, &trace.summary, &trace.findings);
+        }
+    }
+    let all: Vec<String> = inner.issues.keys().cloned().collect();
+    refresh_issues(inner, all.iter().map(String::as_str));
+}
+
+/// A run being put together while the log is read at the start.
+#[derive(Default)]
+struct Pending {
+    spans: Vec<Span>,
+    places: Vec<Place>,
+    weight: usize,
+    /// When it last got a span, as a count that goes up.
+    turn: u64,
+}
+
+/// Reads the log into memory without ever holding more spans than there is room for. Runs are gathered in the order they
+/// arrived; when room runs out, the one that has been quiet longest is judged and its spans let go. Should more of it
+/// turn up later, it is judged again from the log at the end.
+struct Loader<'a> {
+    budget: usize,
+    max_traces: usize,
+    prices: &'a Prices,
+    limits: &'a Limits,
+    pending: HashMap<String, Pending>,
+    quiet: BTreeMap<u64, String>,
+    bytes: usize,
+    turn: u64,
+    judged: HashMap<String, Trace>,
+    unfinished: HashSet<String>,
+    /// Runs that are past the limit on how many are held, and can only be further past it once more of them is read.
+    over: HashSet<String>,
+}
+
+impl<'a> Loader<'a> {
+    fn new(budget: usize, max_traces: usize, prices: &'a Prices, limits: &'a Limits) -> Self {
+        Self { budget, max_traces, prices, limits, pending: HashMap::new(), quiet: BTreeMap::new(), bytes: 0, turn: 0, judged: HashMap::new(), unfinished: HashSet::new(), over: HashSet::new() }
+    }
+
+    fn take(&mut self, place: Place, batch: Vec<Span>) {
+        let first = self.turn + 1;
+        for span in batch {
+            if !self.over.is_empty() && self.over.contains(&span.trace_id) {
+                continue;
+            }
+            if !self.judged.is_empty() {
+                if let Some(trace) = self.judged.get_mut(&span.trace_id) {
+                    note_place(&mut trace.places, place);
+                    if !self.unfinished.contains(&span.trace_id) {
+                        self.unfinished.insert(span.trace_id);
+                    }
+                    continue;
+                }
+            }
+            if !self.pending.contains_key(&span.trace_id) {
+                self.pending.insert(span.trace_id.clone(), Pending::default());
+            }
+            let Some(run) = self.pending.get_mut(&span.trace_id) else { continue };
+            // Once for each batch is enough to know which runs are quiet.
+            if run.turn < first {
+                self.turn += 1;
+                let id = self.quiet.remove(&run.turn).unwrap_or_else(|| span.trace_id.clone());
+                run.turn = self.turn;
+                self.quiet.insert(run.turn, id);
+            }
+            note_place(&mut run.places, place);
+            let weight = span.weight();
+            run.weight += weight;
+            self.bytes += weight;
+            run.spans.push(span);
+        }
+        while self.bytes > self.budget {
+            let Some((_, id)) = self.quiet.pop_first() else { break };
+            if let Some(run) = self.pending.remove(&id) {
+                self.bytes -= run.weight;
+                self.judged.insert(id, Trace::judge(assemble(run.spans), run.places, self.prices, self.limits).cold());
+            }
+        }
+        if self.judged.len() + self.pending.len() > self.max_traces.saturating_mul(2) {
+            self.drop_excess(0);
+        }
+    }
+
+    /// Drops the oldest runs past the limit, and those that started before `cutoff`.
+    fn drop_excess(&mut self, cutoff: u64) {
+        let started = |spans: &[Span]| spans.iter().map(|span| span.start_ns).min().unwrap_or(0);
+        let mut order: Vec<(u64, String)> = self.judged.iter().map(|(id, trace)| (trace.summary.start_ns, id.clone()))
+            .chain(self.pending.iter().map(|(id, run)| (started(&run.spans), id.clone()))).collect();
+        order.sort_unstable();
+        let over = order.len().saturating_sub(self.max_traces).max(order.partition_point(|(start, _)| *start < cutoff));
+        for (_, id) in order.into_iter().take(over) {
+            self.judged.remove(&id);
+            self.unfinished.remove(&id);
+            if let Some(run) = self.pending.remove(&id) {
+                self.bytes -= run.weight;
+                self.quiet.remove(&run.turn);
+            }
+            self.over.insert(id);
+        }
+    }
+
+    /// The runs read, oldest first.
+    fn finish(mut self, shelf: &Shelf, cutoff: u64) -> std::io::Result<Vec<(String, Trace)>> {
+        let again: Vec<(String, Vec<Place>)> = self.unfinished.drain().filter_map(|id| { let places = self.judged.remove(&id)?.places; Some((id, places)) }).collect();
+        let (prices, limits) = (self.prices, self.limits);
+        for trace in share_out(shelf, &again, |reader, (id, places)| {
+            let spans = assemble(reader.spans(id, places)?);
+            Ok::<_, std::io::Error>((!spans.is_empty()).then(|| (id.clone(), Trace::judge(spans, places.clone(), prices, limits).cold())))
+        }) {
+            self.judged.extend(trace?);
+        }
+        self.drop_excess(cutoff);
+        let Self { judged, pending, .. } = self;
+        let mut runs: Vec<(String, Trace)> = judged.into_iter().chain(pending.into_iter().map(|(id, run)| (id, Trace::judge(assemble(run.spans), run.places, prices, limits)))).collect();
+        runs.sort_unstable_by(|a, b| (a.1.summary.start_ns, &a.0).cmp(&(b.1.summary.start_ns, &b.0)));
+        Ok(runs)
+    }
 }
 
 /// Brings the named issues up to date with the runs filed under them: count, first and last seen, samples, and
@@ -502,20 +776,21 @@ fn claim(dir: &std::path::Path) -> Result<std::fs::File, String> {
 }
 
 impl Engine {
-    /// Opens the data folder and loads everything in the log back into memory.
+    /// Opens the data folder and goes through everything in the log.
     pub fn open(config: Config) -> Result<Self, String> {
         let lock = claim(&config.dir)?;
         let prices = Prices::load(&config.dir)?;
         let settings = Settings::load(&config.dir)?;
-        // Gathered by run, in the order they arrived, so that each run is put together and judged once however many
-        // batches it came in.
-        let mut loaded: HashMap<String, Vec<Span>> = HashMap::new();
-        let (wal, replay) = Wal::open(&config.dir.join("log"), |batch| for span in batch {
-            match loaded.get_mut(&span.trace_id) {
-                Some(spans) => spans.push(span),
-                None => { loaded.insert(span.trace_id.clone(), vec![span]); }
-            }
-        }).map_err(|e| format!("could not open the log in {}: {e}", config.dir.display()))?;
+        let tuning = Tuning::new(&config, &settings, prices);
+        let mut loader = Loader::new(config.max_memory_bytes, tuning.max_traces, &tuning.prices, &tuning.limits);
+        // Segments decoded side by side are in memory all at once, as spans, which takes a few times what they take on disk.
+        let hands = hands().min(config.max_memory_bytes / (config.segment_bytes as usize).saturating_mul(8).max(1));
+        let (wal, replay) = Wal::open(&config.dir.join("log"), config.segment_bytes, hands, &mut |place, batch| loader.take(place, batch))
+            .map_err(|e| format!("could not open the log in {}: {e}", config.dir.display()))?;
+        let shelf = wal.shelf.clone();
+        // The limits hold here too.
+        let runs = loader.finish(&shelf, tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)).unwrap_or(0))
+            .map_err(|e| format!("could not read the log in {}: {e}", config.dir.display()))?;
         let mut inner = Inner::default();
         let resolved = config.dir.join("resolved.json");
         if let Ok(text) = std::fs::read_to_string(&resolved) {
@@ -524,6 +799,12 @@ impl Engine {
                 Default::default()
             });
         }
+        let mut touched = HashSet::new();
+        // Oldest first, so that each issue ends up titled by its latest run.
+        for (id, trace) in runs {
+            put(&mut inner, id, trace, &mut touched);
+        }
+        refresh_issues(&mut inner, touched.iter().map(String::as_str));
         let waiting = config.dir.join(WAITING);
         // Without an address there is nobody to tell, and what comes up before there is one is not news.
         let outbox = match std::fs::read_to_string(&waiting) {
@@ -534,39 +815,94 @@ impl Engine {
             _ => Outbox::default(),
         };
         let (events, _) = broadcast::channel(256);
-        let engine = Self {
-            inner: RwLock::new(inner), wal: Mutex::new(wal), sweeping: Mutex::new(()), late: Mutex::new(None), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
+        Ok(Self {
+            inner: RwLock::new(inner), wal: Mutex::new(wal), shelf, judging: Mutex::new(()), sweeping: Mutex::new(()), late: Mutex::new(None), tuning: RwLock::new(tuning), settings: Mutex::new(settings),
             audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), trouble: Mutex::new(None), used: Mutex::new(HashMap::new()), outbox: Mutex::new(outbox), outbox_saved: Mutex::new((0, None)), config, events, replay, started: std::time::Instant::now(), _lock: lock,
-        };
-        engine.load(loaded);
-        Ok(engine)
+        })
     }
 
-    /// Takes in the runs read back from the log.
-    fn load(&self, loaded: HashMap<String, Vec<Span>>) {
-        let mut runs: Vec<(u64, String, Vec<Span>)> = loaded.into_iter().map(|(id, sent)| {
-            let mut spans = Vec::new();
-            merge(&mut spans, sent);
-            spans.sort_by_key(|s| (s.start_ns, s.end_ns));
-            (spans.first().map(|s| s.start_ns).unwrap_or(0), id, spans)
-        }).collect();
-        runs.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let mut inner = self.inner.write().unwrap();
-        let tuning = self.tuning.read().unwrap();
-        // The limits hold here too, and a run they would drop need not be judged first.
-        let cutoff = tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)).unwrap_or(0);
-        let over = runs.len().saturating_sub(tuning.max_traces).max(runs.partition_point(|(start, ..)| *start < cutoff));
-        let inner = &mut *inner;
-        // Oldest first, so that each issue ends up titled by its latest run.
-        for (start, id, mut spans) in runs.into_iter().skip(over) {
-            let (findings, summary) = evaluate(&mut spans, &tuning.prices, &tuning.limits);
-            file(&mut inner.issues, &id, &summary, &findings);
-            inner.order.insert((start, id.clone()));
-            inner.spans += spans.len();
-            inner.traces.insert(id, Trace { spans, summary, findings });
+    /// A run and its spans, read from the log if need be. `None` when no such run is held, or when the last of it is just
+    /// being removed.
+    pub fn run(&self, id: &str) -> std::io::Result<Option<Run>> {
+        let (ticket, summary, findings) = {
+            let inner = self.inner.read().unwrap();
+            let Some(trace) = inner.traces.get(id) else { return Ok(None) };
+            (Ticket::of(id, trace), trace.summary.clone(), trace.findings.clone())
+        };
+        let spans = self.fetch(std::slice::from_ref(&ticket), |spans| spans).pop().unwrap_or_else(|| Ok(Default::default()))?;
+        Ok((!spans.is_empty()).then_some(Run { spans, summary, findings }))
+    }
+
+    /// Hands the spans of each run to `work`, priced and in start order. Those in the log are read by several threads at
+    /// once, each with one run in memory at a time. A run may have no spans left when a limit just caught up with it.
+    fn fetch<R: Send>(&self, tickets: &[Ticket], work: impl Fn(Arc<Vec<Span>>) -> R + Sync) -> Vec<std::io::Result<R>> {
+        let prices = self.prices();
+        share_out(&self.shelf, tickets, |reader, ticket| {
+            let spans = match &ticket.spans {
+                Some(spans) => spans.clone(),
+                None => {
+                    let mut spans = assemble(reader.spans(&ticket.id, &ticket.places)?);
+                    price(&mut spans, &prices);
+                    Arc::new(spans)
+                }
+            };
+            Ok(work(spans))
+        })
+    }
+
+    /// Goes through the runs of the same agent doing the same job as `subject`, nearest in time first, and hands the spans
+    /// and findings of the healthy ones to `work`, until `most` had any step to compare. See `compare::baseline`.
+    pub fn peers<R: Send>(&self, subject: &Summary, scan: usize, most: usize, healthy: impl Fn(&Summary) -> bool, work: impl Fn(&[Span], &[Finding]) -> R + Sync) -> Peers<R> {
+        let mut out = Peers { peers: 0, healthy: 0, unusable: 0, found: Vec::new() };
+        let mut chosen = Vec::new();
+        {
+            let inner = self.inner.read().unwrap();
+            let at = subject.start_ns;
+            let key = (at, subject.trace_id.clone());
+            let mut earlier = inner.order.range(..&key).rev().peekable();
+            let mut later = inner.order.range(&key..).peekable();
+            for _ in 0..scan {
+                // Walk outwards from the run in both directions, always taking whichever neighbour is nearer in time.
+                let next = match (earlier.peek(), later.peek()) {
+                    (Some(e), Some(l)) => if at - e.0 <= l.0 - at { earlier.next() } else { later.next() },
+                    (Some(_), None) => earlier.next(),
+                    (None, Some(_)) => later.next(),
+                    (None, None) => break,
+                };
+                let Some((start, id)) = next else { break };
+                let Some(trace) = inner.traces.get(id) else { continue };
+                if id == &subject.trace_id || trace.summary.service != subject.service || trace.summary.name != subject.name {
+                    continue;
+                }
+                out.peers += 1;
+                if !healthy(&trace.summary) {
+                    continue;
+                }
+                out.healthy += 1;
+                if !trace.stepped {
+                    out.unusable += 1;
+                    continue;
+                }
+                chosen.push((Ticket::of(id, trace), *start, trace.findings.clone()));
+                if chosen.len() >= most {
+                    break;
+                }
+            }
         }
-        let all: Vec<String> = inner.issues.keys().cloned().collect();
-        refresh_issues(inner, all.iter().map(String::as_str));
+        let prices = self.prices();
+        out.found = share_out(&self.shelf, &chosen, |reader, (ticket, start, findings)| {
+            let done = match &ticket.spans {
+                Some(spans) => work(spans, findings),
+                None => {
+                    // One that cannot be read is no good as a baseline, and there are others.
+                    let mut spans = reader.spans(&ticket.id, &ticket.places).map(assemble).ok().filter(|spans| !spans.is_empty())?;
+                    price(&mut spans, &prices);
+                    work(&spans, findings)
+                }
+            };
+            Some((ticket.id.clone(), *start, done))
+        }).into_iter().flatten().collect();
+        out
     }
 
     /// Makes every further write to the log fail, as a full disk would.
@@ -584,9 +920,11 @@ impl Engine {
         // The log stays locked until the batch is in memory too, so a prune cannot begin in between: it would choose
         // what stays without the batch, and then take the batch out of the log.
         let mut wal = self.wal.lock().unwrap();
-        wal.append(&spans)?;
-        self.note_late(&spans);
-        let added = self.apply(spans);
+        let places = wal.append(&spans)?;
+        let arrived: Vec<(Place, Span)> = places.into_iter().zip(spans).collect();
+        self.note_late(&arrived);
+        let read = self.read_for(&arrived);
+        let added = self.apply(arrived, read);
         drop(wal);
         // Before the sender hears that its spans are safe, so that a server killed right after still announces them.
         self.save_outbox();
@@ -596,11 +934,11 @@ impl Engine {
 
     /// While a prune is under way, notes which runs a batch is about to change, and puts aside the spans of those that
     /// are being removed.
-    fn note_late(&self, spans: &[Span]) {
+    fn note_late(&self, arrived: &[(Place, Span)]) {
         let mut late = self.late.lock().unwrap();
         let Some(late) = late.as_mut() else { return };
         let inner = self.inner.read().unwrap();
-        for span in spans {
+        for (place, span) in arrived {
             let start = match late.touched.get(&span.trace_id) {
                 Some(start) => *start,
                 None => {
@@ -610,15 +948,40 @@ impl Engine {
                 }
             };
             if start.is_some_and(|start| !late.stays(start, &span.trace_id)) {
-                late.spans.entry(span.trace_id.clone()).or_default().push(span.clone());
+                late.spans.entry(span.trace_id.clone()).or_default().push((*place, span.clone()));
             }
         }
     }
 
-    fn apply(&self, spans: Vec<Span>) -> usize {
-        let mut by_trace: BTreeMap<String, Vec<Span>> = BTreeMap::new();
-        for span in spans {
-            by_trace.entry(span.trace_id.clone()).or_default().push(span);
+    /// Reads back the spans of those runs a batch adds to that are only in the log. A run that cannot be read is left out.
+    fn read_for(&self, arrived: &[(Place, Span)]) -> HashMap<String, Vec<Span>> {
+        let mut cold: HashMap<&str, Vec<Place>> = HashMap::new();
+        {
+            let inner = self.inner.read().unwrap();
+            let mut last = "";
+            for (_, span) in arrived {
+                if span.trace_id == last {
+                    continue;
+                }
+                last = &span.trace_id;
+                if let Some(trace) = inner.traces.get(last).filter(|trace| trace.spans.is_none()) {
+                    cold.entry(last).or_insert_with(|| trace.places.clone());
+                }
+            }
+        }
+        let cold: Vec<(&str, Vec<Place>)> = cold.into_iter().collect();
+        share_out(&self.shelf, &cold, |reader, (id, places)| reader.spans(id, places).map(|spans| (id.to_string(), assemble(spans)))).into_iter().filter_map(|read| {
+            read.map_err(|error| eprintln!("vigil: could not read a run back from the log to add to it: {error}")).ok()
+        }).collect()
+    }
+
+    /// Takes in spans that are in the log already. `read` has the spans held so far of the runs that are not in memory.
+    fn apply(&self, arrived: Vec<(Place, Span)>, mut read: HashMap<String, Vec<Span>>) -> usize {
+        let mut by_trace: BTreeMap<String, (Vec<Place>, Vec<Span>)> = BTreeMap::new();
+        for (place, span) in arrived {
+            let (places, spans) = by_trace.entry(span.trace_id.clone()).or_default();
+            note_place(places, place);
+            spans.push(span);
         }
         let mut added = 0;
         let mut changed = Vec::new();
@@ -627,49 +990,36 @@ impl Engine {
         let mut raised: Vec<(String, bool)> = Vec::new();
         let mut inner = self.inner.write().unwrap();
         let tuning = self.tuning.read().unwrap();
-        for (id, incoming) in by_trace {
-            let (mut spans, old_key, old_prints) = match inner.traces.remove(&id) {
-                Some(trace) => {
-                    let prints: Vec<String> = trace.findings.iter().map(|f| f.fingerprint.clone()).collect();
-                    (trace.spans, Some((trace.summary.start_ns, id.clone())), prints)
-                }
-                None => (Vec::new(), None, Vec::new()),
-            };
+        for (id, (new_places, incoming)) in by_trace {
+            let (mut spans, mut places) = (Vec::new(), Vec::new());
+            if let Some(trace) = inner.traces.get_mut(&id) {
+                let held = trace.spans.take().map(Arc::unwrap_or_clone).or_else(|| read.remove(&id));
+                let Some(held) = held else {
+                    // Its spans are safe in the log, and are judged with the rest of the run when that can be read again.
+                    new_places.into_iter().for_each(|place| note_place(&mut trace.places, place));
+                    continue;
+                };
+                (spans, places) = (held, std::mem::take(&mut trace.places));
+            }
             let before = spans.len();
             merge(&mut spans, incoming);
             added += spans.len() - before;
-            inner.spans += spans.len() - before;
             spans.sort_by_key(|s| (s.start_ns, s.end_ns));
-            let (findings, summary) = evaluate(&mut spans, &tuning.prices, &tuning.limits);
-
-            if let Some(key) = &old_key {
-                inner.order.remove(key);
-            }
-            inner.order.insert((summary.start_ns, id.clone()));
-            // Issues: take this trace out of any it no longer has, and put it into those it has now.
-            if let Some(key) = &old_key {
-                for print in &old_prints {
-                    if let Some(issue) = inner.issues.get_mut(print) {
-                        issue.traces.remove(key);
-                    }
-                }
-            }
+            new_places.into_iter().for_each(|place| note_place(&mut places, place));
+            let trace = Trace::judge(spans, places, &tuning.prices, &tuning.limits);
             if tuning.alerts.is_some() {
-                raised.extend(findings.iter().filter(|f| f.severity >= 3).filter_map(|f| match inner.issues.get(&f.fingerprint) {
+                raised.extend(trace.findings.iter().filter(|f| f.severity >= 3).filter_map(|f| match inner.issues.get(&f.fingerprint) {
                     Some(issue) => issue.resolved.then(|| (f.fingerprint.clone(), true)),
                     None => Some((f.fingerprint.clone(), false)),
                 }));
             }
-            file(&mut inner.issues, &id, &summary, &findings);
-            touched.extend(old_prints);
-            touched.extend(findings.iter().map(|f| f.fingerprint.clone()));
-            changed.push(serde_json::to_string(&summary).unwrap_or_default());
-            inner.traces.insert(id, Trace { spans, summary, findings });
+            changed.push(serde_json::to_string(&trace.summary).unwrap_or_default());
+            put(&mut inner, id, trace, &mut touched);
         }
-        // Keep memory bounded: the oldest traces go first, and so does anything older than the age limit.
+        // Keep to the limits: the oldest traces go first, and so does anything older than the age limit.
         let over = excess(&inner, tuning.max_traces, tuning.max_age_ns.map(|age| now_ns().saturating_sub(age)));
         refresh_issues(&mut inner, touched.iter().map(String::as_str));
-        let gone = forget(&mut inner, over);
+        let gone = (forget(&mut inner, over), cool_down(&mut inner, self.config.max_memory_bytes));
         raised.retain(|(print, _)| inner.issues.get(print).is_some_and(|issue| !issue.resolved));
         if !raised.is_empty() {
             let mut outbox = self.outbox.lock().unwrap();
@@ -687,19 +1037,112 @@ impl Engine {
     }
 
     /// Prices and judges every run held again, after the price table or the detectors changed, and regroups the issues.
-    fn reevaluate(inner: &mut Inner, tuning: &Tuning) {
-        let Inner { traces, issues, order, .. } = inner;
-        issues.clear();
-        // Oldest first, so that each issue ends up titled by its latest run, as it would had the runs just arrived.
-        for (_, id) in order.iter() {
-            let Some(trace) = traces.get_mut(id) else { continue };
-            let (findings, summary) = evaluate(&mut trace.spans, &tuning.prices, &tuning.limits);
-            file(issues, id, &summary, &findings);
-            trace.findings = findings;
-            trace.summary = summary;
+    /// Runs are gone through in turns, several at once, while ingest and the dashboard go on. What arrives meanwhile is
+    /// judged by the new settings already.
+    fn judge_again(&self) {
+        let _judging = self.judging.lock().unwrap();
+        let (mut from, mut unread) = ((0, String::new()), 0);
+        loop {
+            let turn: Vec<(u64, String)> = self.inner.read().unwrap().order.range(from..).take(TURN * hands()).cloned().collect();
+            let Some(last) = turn.last() else { break };
+            from = after(last);
+            let mut ids: Vec<String> = turn.into_iter().map(|(_, id)| id).collect();
+            while !ids.is_empty() {
+                ids = self.judge_turn(ids, &mut unread);
+            }
+            step_aside();
         }
-        let all: Vec<String> = inner.issues.keys().cloned().collect();
-        refresh_issues(inner, all.iter().map(String::as_str));
+        regroup(&mut self.inner.write().unwrap());
+        if unread > 0 {
+            eprintln!("vigil: {unread} run(s) could not be read back from the log, and keep the findings and costs they had");
+        }
+    }
+
+    /// Judges some runs again. Returns those to come back to: their spans left memory while the others were read.
+    fn judge_turn(&self, ids: Vec<String>, unread: &mut usize) -> Vec<String> {
+        let cold: Vec<Ticket> = {
+            let inner = self.inner.read().unwrap();
+            ids.iter().filter_map(|id| inner.traces.get(id).filter(|trace| trace.spans.is_none()).map(|trace| Ticket::of(id, trace))).collect()
+        };
+        let (prices, limits) = (self.prices(), self.limits());
+        let judged = share_out(&self.shelf, &cold, |reader, ticket| {
+            let spans = reader.spans(&ticket.id, &ticket.places).map(assemble).ok().filter(|spans| !spans.is_empty())?;
+            Some(Trace::judge(spans, ticket.places.clone(), &prices, &limits).cold())
+        });
+        let mut judged: HashMap<String, (u64, Option<Trace>)> = cold.into_iter().zip(judged).map(|(ticket, trace)| (ticket.id, (ticket.version, trace))).collect();
+        let (mut again, mut touched) = (Vec::new(), HashSet::new());
+        let mut inner = self.inner.write().unwrap();
+        let tuning = self.tuning.read().unwrap();
+        for id in ids {
+            let Some(trace) = inner.traces.get_mut(&id) else { continue };
+            if let Some(spans) = trace.spans.take() {
+                let trace = Trace::judge(Arc::unwrap_or_clone(spans), std::mem::take(&mut trace.places), &tuning.prices, &tuning.limits);
+                put(&mut inner, id, trace, &mut touched);
+                continue;
+            }
+            match judged.remove(&id) {
+                // It changed since, and was judged by the new settings when it did.
+                Some((version, _)) if version != trace.version => {}
+                Some((_, Some(trace))) => put(&mut inner, id, trace, &mut touched),
+                Some((_, None)) => *unread += 1,
+                None => again.push(id),
+            }
+        }
+        refresh_issues(&mut inner, touched.iter().map(String::as_str));
+        again
+    }
+
+    /// Brings the runs up to date with segments that were deleted to keep to a limit: a run with nothing left in the log
+    /// goes, and one that lost a part is judged by what is left, as both would be after a restart.
+    fn let_go(&self, lost: &HashSet<u32>) {
+        let hit = |trace: &Trace| trace.places.iter().any(|place| lost.contains(&place.segment));
+        let mut from = (0, String::new());
+        loop {
+            let (mut ids, mut last) = (Vec::new(), None);
+            {
+                let inner = self.inner.read().unwrap();
+                for key in inner.order.range(from..).take(TURN * 20) {
+                    last = Some(after(key));
+                    if inner.traces.get(&key.1).is_some_and(hit) {
+                        ids.push(key.1.clone());
+                    }
+                }
+            }
+            let Some(next) = last else { break };
+            from = next;
+            for ids in ids.chunks(TURN) {
+                // With the log held no batch is halfway in.
+                let _wal = self.wal.lock().unwrap();
+                let (mut gone, mut cut) = (Vec::new(), Vec::new());
+                {
+                    let inner = self.inner.read().unwrap();
+                    for (id, trace) in ids.iter().filter_map(|id| Some((id, inner.traces.get(id)?))) {
+                        let places: Vec<Place> = trace.places.iter().filter(|place| !lost.contains(&place.segment)).copied().collect();
+                        if places.is_empty() { gone.push(id.clone()); } else { cut.push((id.clone(), places)); }
+                    }
+                }
+                let (prices, limits) = (self.prices(), self.limits());
+                let left = share_out(&self.shelf, &cut, |reader, (id, places)| {
+                    let spans = reader.spans(id, places).map(assemble).ok().filter(|spans| !spans.is_empty())?;
+                    Some(Trace::judge(spans, places.clone(), &prices, &limits))
+                });
+                let mut touched = HashSet::new();
+                let mut inner = self.inner.write().unwrap();
+                let mut freed = take_out(&mut inner, &gone);
+                for ((id, places), trace) in cut.into_iter().zip(left) {
+                    let Some(held) = inner.traces.get_mut(&id) else { continue };
+                    match trace {
+                        Some(trace) if held.spans.is_some() => put(&mut inner, id, trace, &mut touched),
+                        Some(trace) => put(&mut inner, id, trace.cold(), &mut touched),
+                        None => held.places = places,
+                    }
+                }
+                refresh_issues(&mut inner, touched.iter().map(String::as_str));
+                drop(inner);
+                freed.clear();
+            }
+            step_aside();
+        }
     }
 
     /// Marks an issue resolved, or open again. Returns false when there is no such issue.
@@ -758,6 +1201,10 @@ impl Engine {
         if let Ok(_sweeping) = self.sweeping.try_lock() {
             if let Err(error) = self.wal.lock().unwrap().prune(max_disk_bytes, before) {
                 trouble.get_or_insert_with(|| format!("could not prune the log: {error}"));
+            }
+            let lost = self.shelf.take_lost();
+            if !lost.is_empty() {
+                self.let_go(&lost);
             }
         }
         // This runs several times a second. A disk in trouble is reported when that begins, changes and ends, not each time.
@@ -1030,61 +1477,66 @@ impl Engine {
         let next = Settings { detectors: Some(limits.clone()), ..settings.clone() };
         next.save(&self.config.dir)?;
         *settings = next;
-        let mut inner = self.inner.write().unwrap();
-        let mut tuning = self.tuning.write().unwrap();
-        let detail = changes(&tuning.limits, &limits);
-        tuning.limits = limits;
-        Self::reevaluate(&mut inner, &tuning);
-        drop((tuning, inner));
+        let detail = changes(&std::mem::replace(&mut self.tuning.write().unwrap().limits, limits.clone()), &limits);
+        drop(settings);
         self.record("detectors.update", detail, by);
+        self.judge_again();
         Ok(())
     }
 
     /// What the detectors found in the runs of the last `hours`, and what they would have found under `proposed`.
     pub fn preview_detectors(&self, proposed: &Limits, hours: u64) -> Result<DetectorPreview, String> {
         proposed.validate()?;
-        let inner = self.inner.read().unwrap();
         let limits = self.limits();
         let from = now_ns().saturating_sub(hours.saturating_mul(HOUR_NS));
         let mut out = DetectorPreview {
             hours, runs: 0, flagged_now: 0, flagged_proposed: 0, newly_flagged: Vec::new(), no_longer_flagged: Vec::new(),
             detectors: DETECTORS.iter().map(|d| Flagged { id: d.id, now: 0, proposed: 0 }).collect(),
         };
-        for (_, id) in inner.order.range((from, String::new())..).rev() {
-            let Some(trace) = inner.traces.get(id) else { continue };
-            out.runs += 1;
-            let after = if *proposed == limits { None } else { Some(findings(&trace.spans, proposed)) };
-            let after = after.as_deref().unwrap_or(&trace.findings);
-            for (detector, tally) in DETECTORS.iter().zip(&mut out.detectors) {
-                tally.now += trace.findings.iter().any(|f| detector.kinds.contains(&f.kind)) as usize;
-                tally.proposed += after.iter().any(|f| detector.kinds.contains(&f.kind)) as usize;
+        let ids: Vec<String> = self.inner.read().unwrap().order.range((from, String::new())..).rev().map(|(_, id)| id.clone()).collect();
+        // In turns, newest first: older runs are read from the log, and ingest would wait for all of it.
+        for turn in ids.chunks(TURN * hands()) {
+            let (tickets, held): (Vec<Ticket>, Vec<Vec<Finding>>) = {
+                let inner = self.inner.read().unwrap();
+                turn.iter().filter_map(|id| inner.traces.get(id).map(|trace| (Ticket::of(id, trace), trace.findings.clone()))).unzip()
+            };
+            let judged: Vec<Option<Vec<Finding>>> = if *proposed == limits { tickets.iter().map(|_| None).collect() } else {
+                self.fetch(&tickets, |spans| (!spans.is_empty()).then(|| findings(&spans, proposed))).into_iter().map(|judged| judged.ok().flatten()).collect()
+            };
+            for ((ticket, held), judged) in tickets.iter().zip(&held).zip(&judged) {
+                out.runs += 1;
+                let after = judged.as_ref().unwrap_or(held);
+                for (detector, tally) in DETECTORS.iter().zip(&mut out.detectors) {
+                    tally.now += held.iter().any(|f| detector.kinds.contains(&f.kind)) as usize;
+                    tally.proposed += after.iter().any(|f| detector.kinds.contains(&f.kind)) as usize;
+                }
+                let (was, will) = (held.iter().any(|f| f.severity >= 2), after.iter().any(|f| f.severity >= 2));
+                out.flagged_now += was as usize;
+                out.flagged_proposed += will as usize;
+                if will && !was && out.newly_flagged.len() < 5 {
+                    out.newly_flagged.push(ticket.id.clone());
+                }
+                if was && !will && out.no_longer_flagged.len() < 5 {
+                    out.no_longer_flagged.push(ticket.id.clone());
+                }
             }
-            let (was, will) = (trace.findings.iter().any(|f| f.severity >= 2), after.iter().any(|f| f.severity >= 2));
-            out.flagged_now += was as usize;
-            out.flagged_proposed += will as usize;
-            if will && !was && out.newly_flagged.len() < 5 {
-                out.newly_flagged.push(id.clone());
-            }
-            if was && !will && out.no_longer_flagged.len() < 5 {
-                out.no_longer_flagged.push(id.clone());
-            }
+            step_aside();
         }
         Ok(out)
     }
 
     /// Replaces the price table and prices every run held by the new one. The built-in table removes `prices.json`.
     pub fn set_prices(&self, prices: Prices, by: Option<&str>) -> Result<(), String> {
-        let _settings = self.settings.lock().unwrap();
+        let settings = self.settings.lock().unwrap();
         let path = self.config.dir.join("prices.json");
         prices.save(&self.config.dir).map_err(|e| format!("could not save {}: {e}", path.display()))?;
-        let mut inner = self.inner.write().unwrap();
         let mut tuning = self.tuning.write().unwrap();
         let detail = if prices == Prices::builtin() { "back to the built-in table".to_string() } else { price_changes(&tuning.prices, &prices) };
         let action = if prices == Prices::builtin() { "prices.reset" } else { "prices.update" };
         tuning.prices = prices;
-        Self::reevaluate(&mut inner, &tuning);
-        drop((tuning, inner));
+        drop((tuning, settings));
         self.record(action, detail, by);
+        self.judge_again();
         Ok(())
     }
 
@@ -1124,16 +1576,17 @@ impl Engine {
         Ok(Retention { max_age_hours: retention.max_age_hours, max_runs: retention.max_runs.or(current.max_runs), max_disk_mb: retention.max_disk_mb.or(current.max_disk_mb) })
     }
 
-    /// What `proposed` would remove the moment it was saved: runs from memory, and whole segments from the log.
+    /// What `proposed` would remove the moment it was saved: runs, and whole segments from the log.
     pub fn preview_retention(&self, proposed: &Retention) -> Result<(Removal, usize, u64), String> {
         let proposed = self.whole(proposed)?;
         let age = proposed.max_age_hours.map(|hours| hours.saturating_mul(HOUR_NS));
-        let removal = {
-            let inner = self.inner.read().unwrap();
-            removal(&inner, excess(&inner, proposed.max_runs.unwrap_or(usize::MAX), age.map(|age| now_ns().saturating_sub(age))))
-        };
         let before = age.map(|age| std::time::SystemTime::now() - std::time::Duration::from_nanos(age));
         let doomed = self.wal.lock().unwrap().doomed(proposed.max_disk_mb.unwrap_or(u64::MAX).saturating_mul(1024 * 1024), before).map_err(|e| format!("could not read the log: {e}"))?;
+        let removal = {
+            let inner = self.inner.read().unwrap();
+            let count = excess(&inner, proposed.max_runs.unwrap_or(usize::MAX), age.map(|age| now_ns().saturating_sub(age)));
+            removal(&inner, count, &doomed.iter().map(|(number, _)| *number as u32).collect())
+        };
         Ok((removal, doomed.len(), doomed.iter().map(|d| d.1).sum()))
     }
 
@@ -1258,13 +1711,13 @@ impl Engine {
         for turn in going.chunks(TURN) {
             // With the log held no batch is halfway in, so what was put aside is all that arrived for these runs.
             let wal = self.wal.lock().unwrap();
-            let arrived: Vec<Span> = match self.late.lock().unwrap().as_mut() {
+            let arrived: Vec<(Place, Span)> = match self.late.lock().unwrap().as_mut() {
                 Some(late) => turn.iter().filter_map(|id| late.spans.remove(id)).flatten().collect(),
                 None => Vec::new(),
             };
             let gone = take_out(&mut self.inner.write().unwrap(), turn);
             if !arrived.is_empty() {
-                self.apply(arrived);
+                self.apply(arrived, HashMap::new());
             }
             drop(wal);
             drop(gone);
@@ -1304,7 +1757,7 @@ pub mod tests {
         dir
     }
     pub fn config(dir: &Path) -> Config {
-        Config { dir: dir.to_path_buf(), max_traces: 1_000, max_disk_bytes: 1 << 30, limits: Limits::default() }
+        Config { dir: dir.to_path_buf(), max_traces: 1_000, max_memory_bytes: 1 << 30, segment_bytes: crate::wal::SEGMENT_BYTES, max_disk_bytes: 1 << 30, limits: Limits::default() }
     }
     pub fn span(trace: &str, id: &str, parent: Option<&str>, kind: Kind, at: u64) -> Span {
         Span {
@@ -1643,7 +2096,7 @@ pub mod tests {
             assert!((cost(&engine, "local") - 0.03).abs() < 1e-9);
             let inner = engine.inner.read().unwrap();
             assert!(!inner.traces["local"].summary.unpriced);
-            assert_eq!(inner.traces["local"].spans.iter().find(|s| s.kind == Kind::Llm).unwrap().cost.map(|c| (c * 1e6).round()), Some(30_000.0));
+            assert_eq!(inner.traces["local"].spans.iter().flat_map(|spans| spans.iter()).find(|s| s.kind == Kind::Llm).unwrap().cost.map(|c| (c * 1e6).round()), Some(30_000.0));
             drop(inner);
             assert!(engine.unpriced().is_empty());
             engine.maintain();
@@ -1797,7 +2250,7 @@ pub mod tests {
             });
             let held = |engine: &Engine| {
                 let inner = engine.inner.read().unwrap();
-                let mut ids: Vec<(String, String)> = inner.traces.values().flat_map(|t| t.spans.iter().map(|s| (s.trace_id.clone(), s.span_id.clone()))).collect();
+                let mut ids: Vec<(String, String)> = inner.traces.values().flat_map(|t| t.spans.iter().flat_map(|spans| spans.iter()).map(|s| (s.trace_id.clone(), s.span_id.clone()))).collect();
                 ids.sort();
                 assert_eq!((ids.len(), inner.traces.len()), (inner.spans, inner.order.len()));
                 ids
@@ -1966,5 +2419,162 @@ pub mod tests {
         engine.ingest(vec![Span { tool: Some("mail".into()), error: Some("down".into()), ..span("t1", "bad", Some("root"), Kind::Tool, 2_000) }]).unwrap();
         assert_eq!(worst(&engine), (Some("tool_swallowed"), 2));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Everything that can be asked of a store: each run with its steps, and each issue.
+    fn everything(engine: &Engine) -> serde_json::Value {
+        let (ids, issues) = {
+            let inner = engine.inner.read().unwrap();
+            assert_eq!(inner.spans, inner.traces.values().map(|trace| trace.summary.spans).sum::<usize>());
+            assert_eq!((inner.order.len(), inner.warm.len()), (inner.traces.len(), inner.traces.values().filter(|trace| trace.spans.is_some()).count()));
+            assert_eq!(inner.warm_bytes, inner.warm.values().map(|id| inner.traces[id].weight).sum::<usize>());
+            let ids: Vec<String> = inner.order.iter().map(|(_, id)| id.clone()).collect();
+            (ids, inner.issues.iter().map(|(print, issue)| (print.clone(), serde_json::to_value(issue).unwrap())).collect::<BTreeMap<_, _>>())
+        };
+        let runs: Vec<_> = ids.iter().map(|id| {
+            let run = engine.run(id).unwrap().unwrap();
+            serde_json::json!({ "summary": run.summary, "calls": run.summary.calls, "findings": run.findings, "spans": *run.spans })
+        }).collect();
+        serde_json::json!({ "runs": runs, "issues": issues })
+    }
+
+    /// Two stores that are told the same: one with room for everything in memory, one with room for next to nothing.
+    fn roomy_and_tight(label: &str) -> [Config; 2] {
+        [("roomy", 1 << 30), ("tight", 20_000)].map(|(which, max_memory_bytes)| Config { max_memory_bytes, segment_bytes: 40_000, ..config(&scratch(&format!("{label}-{which}"))) })
+    }
+    fn again(config: &Config) -> Config {
+        Config { dir: config.dir.clone(), limits: config.limits.clone(), ..*config }
+    }
+
+    #[test]
+    fn a_store_with_little_memory_gives_the_same_answers_as_one_with_plenty() {
+        let configs = roomy_and_tight("same");
+        let now = now_ns();
+        let mut engines = configs.each_ref().map(|config| Engine::open(again(config)).unwrap());
+        let same = |engines: &[Engine; 2], when: &str| {
+            let (roomy, tight) = (everything(&engines[0]), everything(&engines[1]));
+            assert_eq!(roomy["issues"], tight["issues"], "{when}");
+            assert!(roomy["runs"] == tight["runs"], "{when}");
+            let (held, warm) = { let inner = engines[1].inner.read().unwrap(); (inner.traces.len(), inner.in_memory()) };
+            assert!(warm.0 < held / 3 && warm.1 <= 20_000, "{when}: {warm:?} of {held} runs in memory");
+            roomy["runs"].as_array().unwrap().len()
+        };
+        // Runs that arrive in three pieces among those of others, the last long after the first and some sent twice, in
+        // batches that hold parts of several runs.
+        let text = "what the customer said ".repeat(8);
+        let piece = |n: u64, part: u64| -> Vec<Span> {
+            let (id, at) = (format!("run{n:03}"), now - (200 - n) * 60_000_000_000);
+            let called = |step: u64| Span { tool: Some(format!("tool{}", n % 3)), tool_args: Some(format!("{{\"n\":{}}}", if n % 5 == 0 { 0 } else { step })), input: Some(text.clone()), ..span(&id, &format!("s{step}"), Some("root"), Kind::Tool, at + step * 1_000) };
+            match part {
+                0 => vec![called(1), chat(&id, "c1", at + 1_500), called(2)],
+                1 => vec![called(3), Span { error: (n % 7 == 0).then(|| "upstream down".into()), ..called(4) }, called(2)],
+                _ => vec![span(&id, "root", None, Kind::Agent, at)],
+            }
+        };
+        let send = |engines: &[Engine; 2], from: u64, to: u64| for n in from..to + 40 {
+            let batch: Vec<Span> = [(n, 0), (n.wrapping_sub(3), 1), (n.wrapping_sub(40), 2)].into_iter().filter(|(n, _)| (from..to).contains(n)).flat_map(|(n, part)| piece(n, part)).collect();
+            let added = engines.each_ref().map(|engine| if batch.is_empty() { 0 } else { engine.ingest(batch.clone()).unwrap() });
+            assert_eq!(added[0], added[1], "batch {n}");
+        };
+        send(&engines, 0, 100);
+        assert_eq!(same(&engines, "after ingest"), 100);
+        let reopen = |engines: [Engine; 2]| { drop(engines); configs.each_ref().map(|config| Engine::open(again(config)).unwrap()) };
+        engines = reopen(engines);
+        assert_eq!(same(&engines, "after a restart"), 100);
+
+        for engine in &engines {
+            engine.set_detectors(Limits { loop_repeats: 2, context_tokens: 100_000, ..Limits::default() }, None).unwrap();
+        }
+        same(&engines, "after new detector limits");
+        let stricter = Limits { loop_repeats: 4, context_tokens: 2_000_000, ..Limits::default() };
+        let previews = engines.each_ref().map(|engine| serde_json::to_value(engine.preview_detectors(&stricter, 24).unwrap()).unwrap());
+        assert_eq!(previews[0], previews[1]);
+        assert!(previews[0]["detectors"].as_array().unwrap().iter().any(|row| row["now"] != row["proposed"]), "{}", previews[0]);
+        for engine in &engines {
+            engine.set_prices(Prices::from_table(vec![Price { prefix: "claude-sonnet".into(), input: 1.0, output: 2.0, cache_read: None, cache_write: None }]).unwrap(), None).unwrap();
+        }
+        same(&engines, "after a new price table");
+
+        // A prune rewrites segments under the runs that stay; what comes in later joins them.
+        let removed = engines.each_ref().map(|engine| engine.prune(&Prune { keep_newest: Some(70), ..Prune::default() }, None).unwrap().0);
+        assert_eq!((removed[0].runs, &removed[0]), (30, &removed[1]));
+        assert_eq!(same(&engines, "after a prune"), 70);
+        for n in 40..45 {
+            let late = vec![Span { error: Some("too late".into()), ..span(&format!("run{n:03}"), "late", Some("root"), Kind::Tool, now) }];
+            engines.iter().for_each(|engine| { engine.ingest(late.clone()).unwrap(); });
+        }
+        send(&engines, 100, 130);
+        engines.iter().for_each(|engine| { engine.prune(&Prune { keep_newest: Some(80), ..Prune::default() }, None).unwrap(); });
+        assert_eq!(same(&engines, "after a second prune"), 80);
+        engines = reopen(engines);
+        assert_eq!(same(&engines, "after a prune and a restart"), 80);
+
+        drop(engines);
+        configs.iter().for_each(|config| std::fs::remove_dir_all(&config.dir).unwrap());
+    }
+
+    #[test]
+    fn runs_leave_with_the_segments_that_hold_them_and_one_cut_in_two_is_judged_by_what_is_left() {
+        let configs = roomy_and_tight("lost");
+        for config in &configs {
+            let now = now_ns();
+            let engine = Engine::open(Config { max_disk_bytes: 1 << 20, ..again(config) }).unwrap();
+            // One long run begins before the others and ends after them.
+            engine.ingest(vec![span("long", "root", None, Kind::Agent, now - 10), chat("long", "first", now - 9)]).unwrap();
+            let text = "x".repeat(4_000);
+            for n in 0..400 {
+                engine.ingest(vec![Span { output: Some(text.clone()), ..span(&format!("run{n:03}"), "root", None, Kind::Agent, now + n) }]).unwrap();
+            }
+            engine.ingest(vec![chat("long", "last", now - 8)]).unwrap();
+            let limits = Retention { max_disk_mb: Some(1), ..Retention::default() };
+            let (preview, segments, _) = engine.preview_retention(&limits).unwrap();
+            assert!(segments > 0 && preview.runs > 100 && preview.oldest_ms.is_some(), "{preview:?}");
+            engine.maintain();
+            let held = everything(&engine);
+            let runs = held["runs"].as_array().unwrap();
+            assert_eq!((runs.len(), preview.runs_left), (401 - preview.runs, 401 - preview.runs), "what the preview said is what happened");
+            let long = runs.iter().find(|run| run["summary"]["trace_id"] == "long").expect("part of it is left");
+            assert_eq!((long["summary"]["spans"].as_u64(), long["summary"]["llm_calls"].as_u64(), long["spans"][0]["span_id"].as_str()), (Some(1), Some(1), Some("last")));
+            assert!(engine.run("run000").unwrap().is_none() && engine.run("run399").unwrap().is_some());
+            drop(engine);
+            assert!(everything(&Engine::open(again(config)).unwrap()) == held, "a restart finds the same");
+            std::fs::remove_dir_all(&config.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn runs_are_read_judged_added_to_and_pruned_at_the_same_time_without_any_going_missing() {
+        let [_, config] = roomy_and_tight("busy");
+        let engine = Engine::open(again(&config)).unwrap();
+        let now = now_ns();
+        let step = |n: u64, part: u64| Span { input: Some("y".repeat(300)), ..span(&format!("run{n:03}"), &format!("s{part}"), (part > 0).then_some("s0"), Kind::Tool, now + n * 1_000 + part) };
+        for n in 0..120 {
+            engine.ingest(vec![step(n, 0)]).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| for part in 1..6 {
+                (0..120).for_each(|n| { engine.ingest(vec![step(n, part)]).unwrap(); });
+            });
+            scope.spawn(|| for repeats in [2, 3, 4, 5] {
+                engine.set_detectors(Limits { loop_repeats: repeats, ..Limits::default() }, None).unwrap();
+            });
+            scope.spawn(|| for _ in 0..4 {
+                engine.prune(&Prune { older_than_hours: Some(1), ..Prune::default() }, None).unwrap();
+                engine.prune(&Prune { keep_newest: Some(119), ..Prune::default() }, None).unwrap();
+            });
+            while !sender.is_finished() {
+                for n in (1..120).step_by(7) {
+                    let run = engine.run(&format!("run{n:03}")).unwrap().unwrap();
+                    assert_eq!(run.spans.len(), run.summary.spans);
+                }
+            }
+        });
+        let held = everything(&engine);
+        for run in held["runs"].as_array().unwrap().iter().filter(|run| run["summary"]["trace_id"] != "run000") {
+            assert_eq!(run["spans"].as_array().unwrap().len(), 6, "{}", run["summary"]);
+        }
+        drop(engine);
+        assert!(everything(&Engine::open(again(&config)).unwrap())["runs"] == held["runs"]);
+        std::fs::remove_dir_all(&config.dir).unwrap();
     }
 }
