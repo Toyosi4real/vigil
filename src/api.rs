@@ -87,7 +87,7 @@ async fn explain(request: axum::extract::Request, next: axum::middleware::Next) 
         }
         StatusCode::NOT_FOUND => format!("there is nothing at {path}"),
         StatusCode::METHOD_NOT_ALLOWED => format!("{path} does not take {method}"),
-        StatusCode::PAYLOAD_TOO_LARGE => format!("the request is larger than {} MB. Send smaller batches, or compress them with gzip.", MOST_SENT >> 20),
+        StatusCode::PAYLOAD_TOO_LARGE => too_large(),
         _ => axum::body::to_bytes(body, 4_096).await.ok().map(|said| String::from_utf8_lossy(&said).into_owned()).filter(|said| !said.is_empty()).unwrap_or_else(|| status.to_string()),
     };
     let mut answer = problem(status, message);
@@ -143,49 +143,100 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// The most bytes a request may send, and the most a compressed one may unpack to.
-const MOST_SENT: usize = 16 * 1024 * 1024;
+pub const MOST_SENT: usize = 16 * 1024 * 1024;
 const MOST_UNPACKED: usize = 64 * 1024 * 1024;
 
-async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
-    // A key is wanted once one exists: given with --key, or made on the Admin page. Until then ingest is open.
-    let given = bearer(&headers).or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
-    if !app.engine.admits(given, app.key.as_deref()) {
-        return problem(StatusCode::UNAUTHORIZED, "missing or wrong ingest key");
+/// What is said of a request that sends more.
+pub fn too_large() -> String {
+    format!("the request is larger than {} MB. Send smaller batches, or compress them with gzip.", MOST_SENT >> 20)
+}
+
+/// Why a batch was not taken. Each way in puts it in its own protocol's terms.
+#[derive(Debug)]
+pub enum Refusal {
+    /// It carried no ingest key, or a wrong one.
+    Key,
+    TooLarge(String),
+    /// Compressed in a way Vigil does not read.
+    Encoding(String),
+    /// Not what it says it is. Sending it again would not help.
+    Unreadable(String),
+    /// The batch is fine and Vigil could not keep it. The exporter should send it again.
+    Later(String),
+}
+
+impl Refusal {
+    pub fn message(self) -> String {
+        match self {
+            Refusal::Key => "missing or wrong ingest key".into(),
+            Refusal::TooLarge(message) | Refusal::Encoding(message) | Refusal::Unreadable(message) | Refusal::Later(message) => message,
+        }
     }
-    let encoding = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("identity").trim().to_ascii_lowercase();
-    let body: Cow<[u8]> = match encoding.as_str() {
-        "identity" | "" => Cow::Borrowed(&body),
-        "gzip" | "x-gzip" | "deflate" => match tokio::task::block_in_place(|| if encoding == "deflate" { inflate::zlib(&body, MOST_UNPACKED) } else { inflate::gzip(&body, MOST_UNPACKED) }) {
-            Ok(unpacked) => Cow::Owned(unpacked),
-            Err(Trouble::TooLarge) => return problem(StatusCode::PAYLOAD_TOO_LARGE, format!("the body unpacks to more than {} MB. Send smaller batches.", MOST_UNPACKED >> 20)),
-            Err(Trouble::Damaged(why)) => return problem(StatusCode::BAD_REQUEST, format!("the {encoding} body could not be unpacked: {why}")),
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Refusal::Key => StatusCode::UNAUTHORIZED,
+            Refusal::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Refusal::Encoding(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Refusal::Unreadable(_) => StatusCode::BAD_REQUEST,
+            // Of the answers that say so, this is one an OTLP exporter waits and tries again after; on any other it drops the batch.
+            Refusal::Later(_) => return ([(header::RETRY_AFTER, "5")], problem(StatusCode::SERVICE_UNAVAILABLE, self.message())).into_response(),
+        };
+        problem(status, self.message())
+    }
+}
+
+/// Lets a batch in by its headers. A key is wanted once one exists: given with --key, or made on the Admin page. Until
+/// then ingest is open.
+pub fn admit(app: &App, headers: &HeaderMap) -> Result<(), Refusal> {
+    let given = bearer(headers).or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
+    if app.engine.admits(given, app.key.as_deref()) { Ok(()) } else { Err(Refusal::Key) }
+}
+
+/// Undoes the compression named in `header`.
+pub fn unpack<'a>(headers: &HeaderMap, header: &str, body: &'a [u8]) -> Result<Cow<'a, [u8]>, Refusal> {
+    let encoding = headers.get(header).and_then(|v| v.to_str().ok()).unwrap_or("identity").trim().to_ascii_lowercase();
+    match encoding.as_str() {
+        "identity" | "" => Ok(Cow::Borrowed(body)),
+        "gzip" | "x-gzip" | "deflate" => match tokio::task::block_in_place(|| if encoding == "deflate" { inflate::zlib(body, MOST_UNPACKED) } else { inflate::gzip(body, MOST_UNPACKED) }) {
+            Ok(unpacked) => Ok(Cow::Owned(unpacked)),
+            Err(Trouble::TooLarge) => Err(Refusal::TooLarge(format!("the body unpacks to more than {} MB. Send smaller batches.", MOST_UNPACKED >> 20))),
+            Err(Trouble::Damaged(why)) => Err(Refusal::Unreadable(format!("the {encoding} body could not be unpacked: {why}"))),
         },
-        _ => return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("Vigil reads gzip, deflate and uncompressed requests, not {encoding}. Set OTEL_EXPORTER_OTLP_COMPRESSION=gzip on the exporter.")),
-    };
-    let protobuf = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|kind| kind.contains("protobuf"));
-    let value = if protobuf {
-        protobuf::request(&body).map_err(|error| format!("the body is not an OTLP trace export in protobuf: {error}"))
-    } else {
-        serde_json::from_slice(&body).map_err(|error| format!("the body is not JSON: {error}"))
-    };
-    let (spans, skipped) = match value.and_then(|value: Value| otlp::parse(&value)) {
-        Ok(parsed) => parsed,
-        Err(error) => return problem(StatusCode::BAD_REQUEST, error),
-    };
-    let engine = app.engine.clone();
-    if let Err(error) = tokio::task::block_in_place(move || engine.ingest(spans)) {
-        // Of the answers that say so, this is one an OTLP exporter waits and tries again after; on any other it drops the batch.
-        return ([(header::RETRY_AFTER, "5")], problem(StatusCode::SERVICE_UNAVAILABLE, format!("could not write to the log: {error}"))).into_response();
+        _ => Err(Refusal::Encoding(format!("Vigil reads gzip, deflate and uncompressed requests, not {encoding}. Set OTEL_EXPORTER_OTLP_COMPRESSION=gzip on the exporter."))),
     }
+}
+
+pub fn read_protobuf(body: &[u8]) -> Result<Value, Refusal> {
+    protobuf::request(body).map_err(|error| Refusal::Unreadable(format!("the body is not an OTLP trace export in protobuf: {error}")))
+}
+
+/// Stores the spans of an export, and says how many had to be left out.
+pub fn keep(app: &App, export: &Value) -> Result<usize, Refusal> {
+    let (spans, skipped) = otlp::parse(export).map_err(Refusal::Unreadable)?;
+    tokio::task::block_in_place(|| app.engine.ingest(spans)).map_err(|error| Refusal::Later(format!("could not write to the log: {error}")))?;
+    Ok(skipped)
+}
+
+/// Why spans were left out of a batch that was taken.
+pub const LEFT_OUT: &str = "spans without a trace id, a span id or a start time were skipped";
+
+async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
+    admit(&app, &headers)?;
+    let body = unpack(&headers, "content-encoding", &body)?;
+    let protobuf = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|kind| kind.contains("protobuf"));
+    let export = if protobuf { read_protobuf(&body)? } else { serde_json::from_slice(&body).map_err(|error| Refusal::Unreadable(format!("the body is not JSON: {error}")))? };
+    let skipped = keep(&app, &export)?;
     // The OTLP success body, in the encoding of the request; rejected spans are reported the way the protocol defines.
-    const LEFT_OUT: &str = "spans without a trace id, a span id or a start time were skipped";
-    if protobuf {
+    Ok(if protobuf {
         ([(header::CONTENT_TYPE, "application/x-protobuf")], protobuf::response(skipped, LEFT_OUT)).into_response()
     } else if skipped == 0 {
         Json(json!({})).into_response()
     } else {
         Json(json!({ "partialSuccess": { "rejectedSpans": skipped, "errorMessage": LEFT_OUT } })).into_response()
-    }
+    })
 }
 
 #[derive(Default)]
