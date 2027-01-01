@@ -51,6 +51,12 @@ const fmt = {
 const kindName = { llm: "Model call", tool: "Tool call", agent: "Agent", retrieval: "Retrieval", other: "Step" };
 const shortName = (name) => name.replace(/^(invoke_agent|execute_tool|chat) /, "");
 
+// What a run cost. Where some of its model calls have no price the sum is a lower bound, and says so.
+function spent(t) {
+  if (!t.unpriced) return fmt.usd(t.cost);
+  return t.cost ? h("span", { title: "At least this much: some of the model calls have no price", "aria-label": `at least ${fmt.usd(t.cost)}` }, fmt.usd(t.cost) + "+") : "no price";
+}
+
 function showTip(event, title, rows) {
   tip.replaceChildren(h("h5", null, title), ...rows.map(([label, value, colour]) => h("div", null, h("span", null, colour && h("i", { style: `background:${colour}` }), label), h("span", null, value))));
   tip.hidden = false;
@@ -198,7 +204,7 @@ async function overview() {
       kpi("Runs with a problem", fmt.pct(flaggedRate), null, delta(flaggedRate, flaggedBefore, { lowerIsBetter: true, enough }), series.map((x) => (x.traces ? x.flagged / x.traces : 0)), warn),
       kpi("Failed runs", fmt.pct(k.error_rate), null, delta(k.error_rate, p.error_rate, { lowerIsBetter: true, enough }), series.map((x) => x.error_rate), bad),
       kpi("Slowest 5% take over", fmt.ms(k.p95_ms), null, delta(k.p95_ms, p.p95_ms, { lowerIsBetter: true, enough }), series.map((x) => x.p95_ms), ink3),
-      kpi("Spend", fmt.usd(k.cost), null, delta(k.cost, p.cost, { lowerIsBetter: true, enough }), series.map((x) => x.cost), accent)),
+      kpi("Spend", spent({ cost: k.cost, unpriced: data.models.some((m) => !m.priced && m.tokens_in + m.tokens_out > 0) }), null, delta(k.cost, p.cost, { lowerIsBetter: true, enough }), series.map((x) => x.cost), accent)),
     h("div", { class: "grid two" },
       h("div", { class: "stack" },
         card("Runs", h("div", { class: "legend" }, h("span", null, h("i", { style: `background:${good}` }), "Healthy"), h("span", null, h("i", { style: `background:${warn}` }), "Problem found"), h("span", null, h("i", { style: `background:${bad}` }), "Failed")),
@@ -263,7 +269,7 @@ async function traces() {
       h("td", null, h("i", { class: "bar", style: `width:${Math.max(2, (t.duration_ms / longest) * 70)}px;background:${t.error ? "var(--bad)" : "var(--accent)"}` }), h("span", { class: "num" }, fmt.ms(t.duration_ms))),
       h("td", { class: "r num", title: `${t.llm_calls} model calls, ${t.tool_calls} tool calls` }, `${t.llm_calls} · ${t.tool_calls}`),
       h("td", { class: "r num" }, fmt.count(t.input_tokens + t.output_tokens)),
-      h("td", { class: "r num" }, t.unpriced && !t.cost ? "no price" : fmt.usd(t.cost)),
+      h("td", { class: "r num" }, spent(t)),
       h("td", null, t.findings ? h("span", { class: `tag s${t.severity}` }, `${t.findings} ${t.findings === 1 ? "finding" : "findings"}`) : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")
     : empty("No runs match", issue ? "Try fewer filters." : "Try a wider time range or fewer filters.");
   if (issue) document.getElementById("title").textContent = data.issue ? data.issue.title : "Runs with this issue";
@@ -352,7 +358,7 @@ async function traceDetail(id) {
       h("div", null, h("label", null, "Model calls"), h("span", null, t.llm_calls)),
       h("div", null, h("label", null, "Tool calls"), h("span", null, t.tool_calls)),
       h("div", null, h("label", null, "Tokens in / out"), h("span", null, `${fmt.count(t.input_tokens)} / ${fmt.count(t.output_tokens)}`)),
-      h("div", null, h("label", null, "Cost"), h("span", null, t.unpriced && !t.cost ? "no price" : fmt.usd(t.cost)))),
+      h("div", null, h("label", null, "Cost"), h("span", null, spent(t)))),
     data.findings.map((f) => { const box = h("div", { class: `finding s${f.severity}`, style: !f.span_id && "cursor:default", onclick: () => f.span_id && select(f.span_id, true) }, h("div", null, h("b", null, `${severityWord[f.severity]}: ${f.title}`), h("span", null, f.detail))); return f.span_id ? pressable(box) : box; }),
     h("div", { class: "grid detail" }, h("div", { class: "card" }, h("header", null, h("h2", null, "Timeline"), h("div", { class: "legend" }, h("span", null, h("i", { style: "background:var(--accent)" }), "Model"), h("span", null, h("i", { style: "background:var(--tool)" }), "Tool"), h("span", null, h("i", { style: "background:var(--bad)" }), "Failed"))), fall), inspector),
   ];
