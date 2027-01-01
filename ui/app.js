@@ -582,16 +582,23 @@ const field = (label, control, hint) => h("label", { class: "field" }, h("span",
 const numberBox = (value, props) => h("input", { type: "number", inputmode: "decimal", value: value == null ? "" : String(value), ...props });
 // Runs `work` while the button is disabled, and puts whatever goes wrong into `out` in words.
 async function during(button, out, work) {
+  const held = document.activeElement === button;
   button.disabled = true;
-  try { await work(); } catch (error) { out.replaceChildren(note("err", error.message)); } finally { button.disabled = false; }
+  try { await work(); } catch (error) { out.replaceChildren(note("err", error.message)); } finally {
+    button.disabled = false;
+    // Disabling a button takes the keyboard off it. It goes back, unless it has been moved elsewhere meanwhile.
+    if (held && document.activeElement === document.body) button.focus({ preventScroll: true });
+  }
 }
-// A button for something that cannot be undone: the first press asks, the second within a few seconds does it.
+// A button for something that cannot be undone: the first press asks, the second within a few seconds does it. The second
+// half of a double-click comes before anyone can have read the question, and does not count.
 function twice(label, sure, act, cls = "btn") {
   const button = h("button", { class: cls, type: "button" }, label);
-  let armed = 0;
+  let armed = 0, asked = 0;
   button.addEventListener("click", () => {
+    if (armed && Date.now() - asked < 500) return;
     if (armed) { clearTimeout(armed); armed = 0; button.textContent = label; button.classList.remove("danger"); return void act(button); }
-    button.textContent = sure; button.classList.add("danger");
+    button.textContent = sure; button.classList.add("danger"); asked = Date.now();
     armed = setTimeout(() => { armed = 0; button.textContent = label; button.classList.remove("danger"); }, 4000);
   });
   return button;
