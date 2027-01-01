@@ -5,6 +5,7 @@ use crate::engine::{now_ns, Engine, Issue, Trace};
 use crate::hist::Histogram;
 use crate::model::Summary;
 use crate::otlp;
+use crate::protobuf;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -104,28 +105,32 @@ async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response
     if !app.engine.admits(given, app.key.as_deref()) {
         return problem(StatusCode::UNAUTHORIZED, "missing or wrong ingest key");
     }
-    let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if kind.contains("protobuf") {
-        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Vigil reads OTLP as JSON. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json on the exporter.");
-    }
     let encoding = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("identity");
     if !encoding.eq_ignore_ascii_case("identity") {
         return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("Vigil does not read {encoding}-compressed requests. Set OTEL_EXPORTER_OTLP_COMPRESSION=none on the exporter."));
     }
-    let value: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(error) => return problem(StatusCode::BAD_REQUEST, format!("the body is not JSON: {error}")),
+    let protobuf = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|kind| kind.contains("protobuf"));
+    let value = if protobuf {
+        protobuf::request(&body).map_err(|error| format!("the body is not an OTLP trace export in protobuf: {error}"))
+    } else {
+        serde_json::from_slice(&body).map_err(|error| format!("the body is not JSON: {error}"))
     };
-    let (spans, skipped) = match otlp::parse(&value) {
+    let (spans, skipped) = match value.and_then(|value: Value| otlp::parse(&value)) {
         Ok(parsed) => parsed,
         Err(error) => return problem(StatusCode::BAD_REQUEST, error),
     };
     let engine = app.engine.clone();
-    match tokio::task::block_in_place(move || engine.ingest(spans)) {
-        // The OTLP success body; rejected spans are reported the way the protocol defines.
-        Ok(_) if skipped == 0 => Json(json!({})).into_response(),
-        Ok(_) => Json(json!({ "partialSuccess": { "rejectedSpans": skipped, "errorMessage": "spans without a trace id, a span id or a start time were skipped" } })).into_response(),
-        Err(error) => problem(StatusCode::INSUFFICIENT_STORAGE, format!("could not write to the log: {error}")),
+    if let Err(error) = tokio::task::block_in_place(move || engine.ingest(spans)) {
+        return problem(StatusCode::INSUFFICIENT_STORAGE, format!("could not write to the log: {error}"));
+    }
+    // The OTLP success body, in the encoding of the request; rejected spans are reported the way the protocol defines.
+    const LEFT_OUT: &str = "spans without a trace id, a span id or a start time were skipped";
+    if protobuf {
+        ([(header::CONTENT_TYPE, "application/x-protobuf")], protobuf::response(skipped, LEFT_OUT)).into_response()
+    } else if skipped == 0 {
+        Json(json!({})).into_response()
+    } else {
+        Json(json!({ "partialSuccess": { "rejectedSpans": skipped, "errorMessage": LEFT_OUT } })).into_response()
     }
 }
 
@@ -748,7 +753,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(statuses, (401, 415, 415, 400, 200));
+        assert_eq!(statuses, (401, 400, 415, 400, 200));
 
         // The other way to send the key, and a batch in which one span has no ids and one no start time: accepted, with the skipped spans reported.
         let url = format!("{base}/v1/traces");
@@ -767,6 +772,18 @@ mod tests {
         assert_eq!(partial["partialSuccess"]["rejectedSpans"], 2);
         assert!(partial["partialSuccess"]["errorMessage"].as_str().unwrap().contains("start time"));
         assert_eq!(get(format!("{base}/api/traces/ab")).await["summary"]["name"], "kept");
+
+        // The encoding most SDKs use unless told otherwise, answered in kind.
+        let url = format!("{base}/v1/traces");
+        let (kind, answer) = tokio::task::spawn_blocking(move || {
+            let response = ureq::post(&url).set("content-type", "application/x-protobuf").set("authorization", "Bearer secret").send_bytes(&protobuf::tests::sample(1_700_000_000_000_000_000)).unwrap();
+            let kind = response.header("content-type").unwrap().to_string();
+            let mut answer = Vec::new();
+            std::io::Read::read_to_end(&mut response.into_reader(), &mut answer).unwrap();
+            (kind, answer)
+        }).await.unwrap();
+        assert_eq!((kind.as_str(), answer), ("application/x-protobuf", protobuf::response(1, "spans without a trace id, a span id or a start time were skipped")));
+        assert_eq!(get(format!("{base}/api/traces/{}", "ab".repeat(16))).await["spans"][0]["tool"], "lookup_order");
 
         let list = get(format!("{base}/api/traces?range=1h&status=flagged")).await;
         assert_eq!(list["matched"], 1);

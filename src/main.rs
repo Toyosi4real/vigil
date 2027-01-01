@@ -12,6 +12,7 @@ mod keys;
 mod model;
 mod otlp;
 mod pricing;
+mod protobuf;
 mod settings;
 mod wal;
 
@@ -51,7 +52,7 @@ ENVIRONMENT
                        Needed to listen on anything but a loopback address.
 
 Point any OpenTelemetry exporter at it:
-  OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+  OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf      (or http/json)
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ";
 
