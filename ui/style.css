@@ -108,6 +108,7 @@ tbody tr.link { cursor: pointer; transition: background .12s; }
 tbody tr.link:hover { background: var(--panel-2); }
 td.name { max-width: 0; width: 34%; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
 td .sub { display: block; color: var(--ink-3); font-size: 12px; font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
+.through:hover { color: var(--accent); text-decoration: underline; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); margin-right: 10px; flex: none; }
 .dot.s2 { background: var(--warn); } .dot.s3, .dot.err { background: var(--bad); } .dot.s1 { background: var(--ink-3); }
 .bar { display: inline-block; height: 6px; border-radius: 3px; background: var(--accent); vertical-align: middle; margin-right: 8px; min-width: 2px; }

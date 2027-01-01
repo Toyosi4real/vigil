@@ -647,7 +647,7 @@ async function models() {
   return [h("div", { class: "card" }, h("table", null,
     h("thead", null, h("tr", null, h("th", null, "Model"), h("th", { class: "r" }, "Calls"), h("th", { class: "r" }, "Failed"), h("th", { class: "r" }, "Tokens in"), h("th", { class: "r" }, "Tokens out"), h("th", { class: "r" }, "Typical"), h("th", { class: "r" }, "Slowest 5%"), h("th", { class: "r" }, "Per call"), h("th", { class: "r", style: "width:22%" }, "Spend"))),
     h("tbody", null, data.models.sort((a, b) => b.cost - a.cost).map((m) => h("tr", null,
-      h("td", { style: "font-weight:550" }, m.model), h("td", { class: "r num" }, fmt.count(m.calls)), h("td", { class: "r num" }, fmt.pct(m.errors / m.calls)), h("td", { class: "r num" }, fmt.count(m.tokens_in)), h("td", { class: "r num" }, fmt.count(m.tokens_out)),
+      h("td", { style: "font-weight:550" }, h("a", { class: "through", href: `#/traces?model=${encodeURIComponent(m.model)}`, title: "See the runs that called this model" }, m.model)), h("td", { class: "r num" }, fmt.count(m.calls)), h("td", { class: "r num" }, fmt.pct(m.errors / m.calls)), h("td", { class: "r num" }, fmt.count(m.tokens_in)), h("td", { class: "r num" }, fmt.count(m.tokens_out)),
       h("td", { class: "r num" }, fmt.ms(m.p50_ms)), h("td", { class: "r num" }, fmt.ms(m.p95_ms)), h("td", { class: "r num" }, m.priced ? fmt.usd(m.cost / m.calls) : "—"),
       h("td", { class: "r" }, h("div", { class: "share" }, h("i", { style: `width:${Math.max(2, (m.cost / total) * 100)}%` }), h("span", { class: "num" }, m.priced ? fmt.usd(m.cost) : "no price")))))))),
     h("div", { class: "card", style: "margin-top:14px" }, h("table", null,
