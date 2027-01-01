@@ -67,7 +67,7 @@ It does not guess. When no healthy run of that agent is held it says so instead 
 
 The Admin page in the sidebar changes how Vigil behaves while it runs. Every change is checked before it is accepted, saved in the data folder so it holds after a restart, and listed in an audit trail.
 
-- **Retention.** How long runs are kept, how many, and how large the log may grow, with the current disk use beside them. A preview says what a change would remove before you save it. "Prune now" removes runs once, older than a given age or all but the newest so many, and rewrites the log so they are gone from disk as well; it shows what it would remove first.
+- **Retention.** How long runs are kept, how many, and how large the log may grow, with the current disk use beside them. A preview says what a change would remove before you save it. "Prune now" removes runs once, older than a given age or all but the newest so many, and takes them out of the log so they are gone from disk as well; it shows what it would remove first, and new runs keep arriving while it works.
 - **Detectors.** Switch each detector on or off and set its limit: how many repeats make a loop, what a run may cost, how slow a tool may be, how many model calls, how many input tokens. Before saving, a preview judges the runs of the last 24 hours again and shows, detector by detector, how many it flags now and how many it would. Saving applies the settings to every run held, not only to new ones.
 - **Alerts.** Off until you give an address. From then on a critical issue that was not open before is sent there once, as JSON; see [Alerts](#alerts).
 - **Model prices.** The table used for cost, row by row. Change a price, add one for a model that showed up in traffic without a price, or go back to the built-in table. Runs already held are priced again on the spot.
@@ -115,6 +115,7 @@ OTLP over HTTP ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 ```
 
 - **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is replayed into memory. A record cut short by a crash is detected and trimmed, one that was damaged on the disk is stepped over, and the rest of the data is kept. Old segments are deleted once the log passes its size limit, or once everything in them is older than the age limit.
+- **Pruning.** A prune closes the segment being written, so that new runs go to the next one, and then works through the closed segments: one that holds a pruned run gets a replacement without it, the others are left alone. The replacements take effect together once all are written. If Vigil is stopped before that, nothing was removed; if after, the next start finishes the job. Memory is given up a few runs at a time, so ingest never waits for the whole.
 - **Durability.** A batch is written before the request is answered and flushed to disk within 200 ms, so a power cut can lose at most that window. A killed process loses nothing that was acknowledged. The data folder is locked while a server has it open, and a second server pointed at the same folder refuses to start.
 - **Protobuf** (`src/protobuf.rs`). The few OTLP messages that carry traces are decoded by hand into the JSON form of the same request, so there is one reading of spans however they arrived. Compressed requests are unpacked by `src/inflate.rs`, to 64 MB at most.
 - **Percentiles** (`src/hist.rs`). Latency goes into a log-linear histogram with 16 buckets per doubling, which keeps the median and 95th percentile within about 6% using 1,024 counters, and merges exactly across time buckets.
@@ -135,6 +136,7 @@ On an Apple-silicon laptop, release build, one client sending one run per reques
 | Disk | 12.2 MB for those runs, about 500 bytes a span |
 | Recovery | After `kill -9` and a log cut mid-record: 24,398 of 24,410 spans loaded, the one torn record dropped |
 | Start | 100,000 runs (700,000 spans, a 222 MB log) loaded and judged in 0.7 s |
+| Prune | 100,000 of 200,000 runs taken out of a 478 MB log in 1.3 to 2.7 s, while a client went on sending: its slowest request took 7, 12 and 19 ms in three tries, and the median one under 1 ms |
 | Binary | 4.1 MB |
 
 These are single runs on one machine, not a benchmark suite.
@@ -173,7 +175,7 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 | `GET /api/admin/state` | Everything the Admin page shows: status, retention, detectors, prices, ingest keys (never the keys themselves) and the latest audit entries |
 | `PUT /api/admin/retention` | `{"max_age_hours": 72, "max_runs": 200000, "max_disk_mb": 2048}`; `max_age_hours` may be `null` for no age limit |
 | `POST /api/admin/retention/preview` | The same body; answers with the runs and log segments it would remove, and removes nothing |
-| `POST /api/admin/prune` | `{"older_than_hours": 168}` or `{"keep_newest": 5000}`. Removes those runs for good and rewrites the log |
+| `POST /api/admin/prune` | `{"older_than_hours": 168}` or `{"keep_newest": 5000}`. Removes those runs for good, from memory and from the log, without holding up ingest |
 | `POST /api/admin/prune/preview` | The same body; answers with what would be removed |
 | `PUT /api/admin/detectors` | Every detector's switch and limit, as `GET /api/admin/state` gives them under `detectors.limits` |
 | `POST /api/admin/detectors/preview?hours=24` | The same body; runs flagged now and under those settings, per detector |
@@ -192,9 +194,9 @@ The admin API. With `VIGIL_ADMIN_KEY` set, send it as `Authorization: Bearer <ke
 cargo test
 ```
 
-157 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover and pruning), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+162 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
-The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, and a prune that leaves the log holding only what remains; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 against its published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
+The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, a prune that leaves the log holding only what remains, and the longest a batch waits while a large log is pruned; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 against its published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
 
 Alerts are tested against a listener on the same machine: a new critical issue announced once, a failure whose retry arrives held back, a message refused or redirected and tried again, nothing sent while alerts are off or for issues from before a restart, and no webhook path in the audit trail or an error.
 
@@ -207,7 +209,7 @@ Nine of them run the built binary itself: `serve` on a port the system picks or 
 - Only the Admin page and its API are protected by a key. The rest of the dashboard has no sign-in and anyone who can reach it can read the runs, so bind it to localhost or put it behind a proxy that asks who is there.
 - There is one admin key and no user accounts, so the audit trail says what changed and when, not who changed it.
 - Alerts are sent over plain HTTP, since the binary carries no TLS. To reach an https webhook, point Vigil at something nearby that passes the message on. An alert still waiting when the server stops is not sent after the restart.
-- Pruning rewrites the whole log, and ingest waits while it does.
+- Pruning needs free disk space for the part of the log that stays, until the old segments are replaced.
 - The built-in price table covers current Claude models; add others on the Admin page.
 
 ## License

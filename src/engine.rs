@@ -969,16 +969,31 @@ impl Engine {
 
     /// Model names seen in the runs held that the price table has no price for, with how much they were used.
     pub fn unpriced(&self) -> BTreeMap<String, (u64, u64, u64)> {
-        let inner = self.inner.read().unwrap();
-        let tuning = self.tuning.read().unwrap();
-        let mut out: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
-        for call in inner.traces.values().flat_map(|trace| &trace.summary.calls) {
-            if tuning.prices.cost(&call.model, 1, 1, 0, 0).is_none() {
-                let entry = out.entry(call.model.clone()).or_default();
-                *entry = (entry.0 + 1, entry.1 + call.input_tokens, entry.2 + call.output_tokens);
+        let prices = self.prices();
+        // Each model with its use, or `None` when it has a price.
+        let mut models: BTreeMap<String, Option<(u64, u64, u64)>> = BTreeMap::new();
+        let mut from = (0, String::new());
+        // In turns: this looks at every call held, and ingest would wait for all of it.
+        loop {
+            let inner = self.inner.read().unwrap();
+            let mut last = None;
+            for key in inner.order.range(from..).take(TURN * 10) {
+                last = Some(key);
+                for call in inner.traces.get(&key.1).into_iter().flat_map(|trace| &trace.summary.calls) {
+                    if !models.contains_key(&call.model) {
+                        models.insert(call.model.clone(), prices.cost(&call.model, 1, 1, 0, 0).is_none().then_some((0, 0, 0)));
+                    }
+                    if let Some(Some(used)) = models.get_mut(&call.model) {
+                        *used = (used.0 + 1, used.1 + call.input_tokens, used.2 + call.output_tokens);
+                    }
+                }
             }
+            let Some(last) = last else { break };
+            from = after(last);
+            drop(inner);
+            step_aside();
         }
-        out
+        models.into_iter().filter_map(|(model, used)| Some((model, used?))).collect()
     }
 
     /// Fills in the limits a request left out with those in force, and checks the result.
