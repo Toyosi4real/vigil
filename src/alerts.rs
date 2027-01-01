@@ -2,12 +2,13 @@
 //! Off until that address is set.
 //!
 //! A run arrives in pieces, and a tool call that failed looks swallowed until its retry or the end of the run comes in.
-//! So an issue is held back for a moment, looked at again, and only announced if it still stands.
+//! So an issue is held back for a moment, looked at again, and only announced if it still stands. What waits is kept in
+//! a file too, so that it is announced after a restart if it was not before.
 
 use crate::engine::Inner;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::time::Duration;
 
 const SECOND: u64 = 1_000_000_000;
@@ -22,15 +23,11 @@ const LONGEST_RETRY_NS: u64 = 600 * SECOND;
 const MOST_LISTED: usize = 20;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Checks an address before it is saved. Only plain HTTP can be sent, so an https address is refused here, where someone
-/// can do something about it, and not at the first alert.
+/// Checks an address before it is saved, where someone can do something about it, and not at the first alert.
 pub fn address(url: &str) -> Result<(), String> {
-    if url.starts_with("https://") {
-        return Err("Vigil sends plain HTTP only. Give the http:// address of something on this machine or network that passes it on over HTTPS, such as a reverse proxy".into());
-    }
-    let Some(rest) = url.strip_prefix("http://") else { return Err("the address must start with http://".into()) };
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return Err("the address must start with https:// or http://".into()) };
     if host(url).is_empty() || rest.starts_with(':') || url.len() > 2_000 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("that is not an address a message can be sent to; expected something like http://127.0.0.1:9000/alerts".into());
+        return Err("that is not an address a message can be sent to; expected something like https://hooks.example.com/alerts".into());
     }
     Ok(())
 }
@@ -51,6 +48,7 @@ pub struct Delivery {
     pub error: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Candidate {
     since_ns: u64,
     reopened: bool,
@@ -63,11 +61,26 @@ pub struct Outbox {
     failures: u32,
     retry_at_ns: u64,
     pub last: Option<Delivery>,
+    /// Goes up with every change to what is waiting, so that it is written down again only when there was one.
+    pub changes: u64,
 }
 
 impl Outbox {
     pub fn add(&mut self, fingerprint: String, reopened: bool, now_ns: u64) {
-        self.waiting.entry(fingerprint).or_insert(Candidate { since_ns: now_ns, reopened });
+        if let Entry::Vacant(place) = self.waiting.entry(fingerprint) {
+            place.insert(Candidate { since_ns: now_ns, reopened });
+            self.changes += 1;
+        }
+    }
+
+    /// What is waiting, as it is kept on disk.
+    pub fn to_text(&self) -> String {
+        serde_json::to_string(&self.waiting).unwrap_or_default()
+    }
+
+    /// Takes up what was waiting when the server stopped. It is tried at the first opportunity, whenever the next try was due then.
+    pub fn from_text(text: &str) -> Result<Self, serde_json::Error> {
+        Ok(Self { waiting: serde_json::from_str(text)?, ..Self::default() })
     }
 
     pub fn waiting(&self) -> usize {
@@ -76,7 +89,7 @@ impl Outbox {
 
     /// Forgets what is waiting and how earlier messages went, because the address changed or alerts were turned off.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self { changes: self.changes + 1, ..Self::default() };
     }
 
     /// The issues to announce now, oldest first, as they stand now. One that is no longer there, no longer critical, or
@@ -85,6 +98,7 @@ impl Outbox {
         if now_ns < self.retry_at_ns {
             return Vec::new();
         }
+        let held = self.waiting.len();
         let mut out: Vec<(u64, String, Value)> = Vec::new();
         self.waiting.retain(|print, candidate| {
             let waited = now_ns.saturating_sub(candidate.since_ns);
@@ -102,6 +116,7 @@ impl Outbox {
             }
             true
         });
+        self.changes += (self.waiting.len() != held) as u64;
         out.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         out.into_iter().map(|(_, print, value)| (print, value)).collect()
     }
@@ -113,6 +128,7 @@ impl Outbox {
                 for print in prints {
                     self.waiting.remove(print);
                 }
+                self.changes += 1;
                 (self.failures, self.retry_at_ns) = (0, 0);
             }
             Err(_) => {
@@ -146,7 +162,11 @@ pub fn test_message() -> Value {
 
 /// Sends one message. Redirects are not followed: the message goes where the admin said or nowhere.
 pub fn post(url: &str, message: &Value) -> Result<(), String> {
-    match crate::web::agent(Some(TIMEOUT)).post(url).header("content-type", "application/json").send(message.to_string()) {
+    deliver(&crate::web::agent_for(url, Some(TIMEOUT))?, url, message)
+}
+
+fn deliver(agent: &ureq::Agent, url: &str, message: &Value) -> Result<(), String> {
+    match agent.post(url).header("content-type", "application/json").send(message.to_string()) {
         Ok(response) if response.status().is_success() => Ok(()),
         Ok(response) if response.status().is_redirection() => Err(format!("{} answered {}, and redirects are not followed", host(url), response.status().as_u16())),
         Ok(response) => Err(format!("{} answered {}", host(url), response.status().as_u16())),
@@ -304,12 +324,99 @@ mod tests {
     }
 
     #[test]
+    fn an_alert_that_waited_when_the_server_stopped_is_sent_once_after_it_starts_again() {
+        let dir = scratch("alert-waiting");
+        let (url, heard) = listener(&["503 Not now"]);
+        let now = now_ns();
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            engine.set_alerts(Some(&url), None).unwrap();
+            engine.ingest(vec![end("t1", now), failed("t1", "lookup", now)]).unwrap();
+            // One message was turned down already; the next try would be a while off.
+            engine.deliver_alerts(now_ns() + 2 * SETTLE_NS);
+            assert_eq!(heard.recv_timeout(Duration::from_secs(5)).unwrap()["total"], 1);
+            // This one has not stood long enough to be sent at all.
+            engine.ingest(vec![end("t2", now), failed("t2", "crawl", now)]).unwrap();
+        }
+        {
+            let engine = Engine::open(config(&dir)).unwrap();
+            assert_eq!(engine.alerts().1, 2);
+            engine.deliver_alerts(now_ns() + 2 * SETTLE_NS);
+            let told = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+            let titles: Vec<&str> = told["issues"].as_array().unwrap().iter().map(|issue| issue["title"].as_str().unwrap()).collect();
+            assert_eq!(titles, ["lookup failed but the run reported success", "crawl failed but the run reported success"]);
+        }
+        // What was sent is not sent again, and a file nobody can read does not keep the server from starting.
+        let engine = Engine::open(config(&dir)).unwrap();
+        assert_eq!(engine.alerts().1, 0);
+        engine.ingest(vec![end("t3", now), failed("t3", "fetch", now)]).unwrap();
+        // Turned off, there is nothing left to send after the next start either.
+        engine.set_alerts(None, None).unwrap();
+        drop(engine);
+        assert_eq!(std::fs::read_to_string(dir.join("alerts-waiting.json")).unwrap(), "{}");
+        std::fs::write(dir.join("alerts-waiting.json"), "{half").unwrap();
+        Engine::open(config(&dir)).unwrap().set_alerts(Some(&url), None).unwrap();
+        std::fs::write(dir.join("alerts-waiting.json"), "{half").unwrap();
+        let engine = Engine::open(config(&dir)).unwrap();
+        engine.deliver_alerts(now_ns() + 2 * UNFINISHED_NS);
+        assert_eq!((heard.try_recv(), engine.alerts().1), (Err(TryRecvError::Empty), 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A webhook on this machine that speaks HTTPS, with a certificate of the authority in `tests/tls`.
+    fn secure_listener() -> (String, Receiver<String>) {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        let certificate = CertificateDer::from_pem_slice(include_bytes!("../tests/tls/webhook.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!("../tests/tls/webhook.key")).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![certificate], key).unwrap();
+        let config = std::sync::Arc::new(config);
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/hook/s3cret", socket.local_addr().unwrap());
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || for stream in socket.incoming() {
+            let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), stream.unwrap());
+            let mut heard = Vec::new();
+            let mut piece = [0; 4096];
+            // Until the JSON that ends the request is whole. A client that hangs up during the handshake ends it too.
+            while let Ok(read @ 1..) = stream.read(&mut piece) {
+                heard.extend_from_slice(&piece[..read]);
+                let text = String::from_utf8_lossy(&heard);
+                if text.split_once("\r\n\r\n").is_some_and(|(_, body)| serde_json::from_str::<Value>(body).is_ok()) {
+                    let _ = write!(stream, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").and_then(|()| stream.flush());
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
+                    let _ = sender.send(text.into_owned());
+                    break;
+                }
+            }
+        });
+        (url, receiver)
+    }
+
+    #[test]
+    fn an_https_address_is_sent_to_only_when_its_certificate_is_trusted() {
+        use ureq::tls::{Certificate, RootCerts};
+        let (url, heard) = secure_listener();
+        // This machine does not know the authority the webhook's certificate is from, so nothing is said to it.
+        let error = post(&url, &test_message()).unwrap_err();
+        assert!(error.contains("certificate") && error.contains("127.0.0.1:") && !error.contains("s3cret"), "{error}");
+        assert_eq!(heard.try_recv(), Err(TryRecvError::Empty));
+        let authority = Certificate::from_pem(include_bytes!("../tests/tls/authority.pem")).unwrap();
+        let agent = crate::web::agent(Some(TIMEOUT), RootCerts::from([authority].into_iter()));
+        deliver(&agent, &url, &test_message()).unwrap();
+        let told = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(told.starts_with("POST /hook/s3cret HTTP/1.1\r\n") && told.contains("This is a test from Vigil"), "{told}");
+        // The certificate is for 127.0.0.1 and not for another name of the same machine.
+        let error = deliver(&agent, &url.replace("127.0.0.1", "localhost"), &test_message()).unwrap_err();
+        assert!(error.contains("certificate"), "{error}");
+    }
+
+    #[test]
     fn only_an_address_vigil_can_send_to_is_accepted() {
-        for good in ["http://127.0.0.1:9000/alerts", "http://relay.internal", "http://[::1]:80/x?token=a"] {
+        for good in ["http://127.0.0.1:9000/alerts", "http://relay.internal", "http://[::1]:80/x?token=a", "https://hooks.example/x"] {
             assert_eq!(address(good), Ok(()), "{good}");
         }
-        assert!(address("https://hooks.example/x").unwrap_err().contains("plain HTTP only"));
-        for bad in ["", "relay.internal/x", "ftp://a/b", "http://", "http:///x", "http://:80/", "http://a b/", "http://a/\n"] {
+        for bad in ["", "https://", "https://:443/", "relay.internal/x", "ftp://a/b", "http://", "http:///x", "http://:80/", "http://a b/", "http://a/\n"] {
             assert!(address(bad).is_err(), "{bad:?}");
         }
         assert_eq!((host("http://user:pw@relay:80/secret"), host("http://a?x=1")), ("relay:80", "a"));

@@ -1,7 +1,7 @@
 //! The binary itself, started the way a person or a service manager starts it.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 
 fn scratch(label: &str) -> std::path::PathBuf {
@@ -12,13 +12,21 @@ fn scratch(label: &str) -> std::path::PathBuf {
 
 /// Starts `vigil serve` on a port the system picks. Returns the process, the rest of its output, and its address.
 fn serve(dir: &std::path::Path, more: &[&str]) -> (std::process::Child, BufReader<std::process::ChildStdout>, String) {
+    serve_with(dir, more, &[])
+}
+
+fn serve_with(dir: &std::path::Path, more: &[&str], variables: &[(&str, &str)]) -> (std::process::Child, BufReader<std::process::ChildStdout>, String) {
     let mut server = Command::new(env!("CARGO_BIN_EXE_vigil"))
         .args(["serve", "--port", "0", "--data"]).arg(dir).args(more)
-        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").envs(variables.iter().copied()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut out = BufReader::new(server.stdout.take().unwrap());
+    // With --port 0 the system chooses the port, so the line must name the one it chose. A store that held something
+    // says first what it loaded.
     let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    // With --port 0 the system chooses the port, so the line must name the one it chose.
+    while !line.contains("http://") {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the server ended without naming its address");
+    }
     let base = line.split_whitespace().find(|word| word.starts_with("http://")).unwrap_or_else(|| panic!("no address in {line:?}")).to_string();
     assert!(!base.ends_with(":0"), "{line}");
     (server, out, base)
@@ -240,6 +248,58 @@ fn a_server_whose_admins_have_keys_of_their_own_may_listen_on_the_network_withou
     // The last key stays, or anyone on the network could change the settings.
     let id = now["access"]["people"][0]["id"].as_str().unwrap();
     assert_eq!(ask("DELETE", &format!("{base}/api/admin/people/{id}"), &[("x-vigil-admin-key", &key)], "").0, 409);
+    stop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_alert_queued_when_the_server_was_killed_reaches_its_https_address_after_the_next_start() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let dir = scratch("alert-https");
+    // The webhook: one request over TLS, with a certificate only an authority named in SSL_CERT_FILE vouches for.
+    let config = rustls::ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into()).with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from_pem_file("tests/tls/webhook.pem").unwrap()], PrivateKeyDer::from_pem_file("tests/tls/webhook.key").unwrap()).unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let webhook = format!("https://{}/hook", socket.local_addr().unwrap());
+    let (sender, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(config.into()).unwrap(), socket.accept().unwrap().0);
+        let (mut told, mut piece) = (Vec::new(), [0; 4096]);
+        let body = loop {
+            let read = stream.read(&mut piece).unwrap();
+            assert!(read > 0, "the request ended early");
+            told.extend_from_slice(&piece[..read]);
+            let text = String::from_utf8_lossy(&told);
+            if let Some(body) = text.split_once("\r\n\r\n").and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok()) { break body; }
+        };
+        stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        sender.send(body).unwrap();
+    });
+
+    let trust = [("SSL_CERT_FILE", "tests/tls/authority.pem")];
+    let (mut server, _out, base) = serve_with(&dir, &[], &trust);
+    assert_eq!(ask("PUT", &format!("{base}/api/admin/alerts"), &[], &serde_json::json!({ "url": webhook }).to_string()).0, 200);
+    // A run that says it went well although its tool failed.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let span = |id: &str, parent: &str, operation: &str, status: u8| serde_json::json!({
+        "traceId": "0af7651916cd43dd8448eb211c80319c", "spanId": id, "parentSpanId": parent, "name": operation, "startTimeUnixNano": now.to_string(), "endTimeUnixNano": now.to_string(),
+        "status": { "code": status }, "attributes": [{ "key": "gen_ai.operation.name", "value": { "stringValue": operation } }, { "key": "gen_ai.tool.name", "value": { "stringValue": "lookup" } }],
+    });
+    let run = serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [span("b7ad6b7169203331", "", "invoke_agent", 1), span("b7ad6b7169203332", "b7ad6b7169203331", "execute_tool", 2)] }] }] });
+    assert_eq!(ask("POST", &format!("{base}/v1/traces"), &[], &run.to_string()).0, 200);
+    // Killed outright, before the alert had stood long enough to be sent.
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(heard.try_recv().is_err());
+    let (server, _out, base) = serve_with(&dir, &[], &trust);
+    let told = heard.recv_timeout(std::time::Duration::from_secs(40)).expect("the alert arrives after the restart");
+    assert_eq!((told["total"].as_u64(), told["issues"][0]["latest_run"].as_str()), (Some(1), Some("0af7651916cd43dd8448eb211c80319c")), "{told}");
+    let alerts = || ask("GET", &format!("{base}/api/admin/state"), &[], "").1["alerts"].clone();
+    for _ in 0..50 {
+        if alerts()["waiting"] == 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(alerts()["waiting"] == 0 && alerts()["last"]["error"].is_null(), "{}", alerts());
     stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }

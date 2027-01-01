@@ -328,7 +328,7 @@ fn send(mut args: Args) -> Result<(), String> {
     args.done()?;
     let endpoint = format!("{}/v1/traces", url.trim_end_matches('/'));
     let mut rng = demo::Rng::new(now_ns() | 1);
-    let agent = web::agent(None);
+    let agent = web::agent_for(&endpoint, None)?;
     for sent in 0..count {
         let body = demo::trace(&mut rng, now_ns(), false).to_string();
         let mut request = agent.post(&endpoint).header("content-type", "application/json");

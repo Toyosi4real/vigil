@@ -859,7 +859,7 @@ function adminDetectors(state, apply, flash) {
 function adminAlerts(state, apply, flash) {
   const a = state.alerts;
   const out = h("div", { class: "result" }, flash && note("ok", flash));
-  const url = h("input", { type: "text", inputmode: "url", value: a.url || "", placeholder: "http://127.0.0.1:9000/alerts", spellcheck: "false", autocomplete: "off", "aria-label": "Address new critical issues are sent to" });
+  const url = h("input", { type: "text", inputmode: "url", value: a.url || "", placeholder: "https://hooks.example.com/alerts", spellcheck: "false", autocomplete: "off", "aria-label": "Address new critical issues are sent to" });
   const save = h("button", { class: "btn primary", type: "button", onclick: () => during(save, out, async () => {
     if (!url.value.trim()) throw new Error(a.url ? "Give an address, or press Turn off." : "Give the address to send to.");
     apply(await adminCall("PUT", "alerts", { url: url.value.trim() }), "alerts", "Saved. New critical issues will be sent there from now on. Send a test to see that it arrives.");

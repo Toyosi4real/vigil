@@ -834,7 +834,7 @@ pub mod tests {
         let (_, state) = call("GET", format!("{base}/api/admin/state"), &[], None).await;
         assert_eq!(state["alerts"], json!({ "url": null, "waiting": 0, "last": null }));
         assert_eq!(call("POST", test.clone(), &[], None).await.0, 409);
-        for bad in [json!({ "url": "https://hooks.example/x" }), json!({ "url": "" }), json!({}), json!({ "url": "http://a", "to": "b" })] {
+        for bad in [json!({ "url": "ftp://hooks.example/x" }), json!({ "url": "" }), json!({}), json!({ "url": "http://a", "to": "b" })] {
             let (status, answer) = call("PUT", put.clone(), &[], Some(bad.clone())).await;
             assert!(status == 400 && answer["error"].is_string(), "{bad}: {status} {answer}");
         }

@@ -128,6 +128,9 @@ impl Tuning {
     }
 }
 
+/// The file that holds the alerts not sent yet.
+const WAITING: &str = "alerts-waiting.json";
+
 const HOUR_NS: u64 = 3_600 * 1_000_000_000;
 
 /// Spans and batches taken in during each of the last sixty seconds, and since the start.
@@ -285,6 +288,8 @@ pub struct Engine {
     used: Mutex<HashMap<String, u64>>,
     /// New critical issues that have not been announced yet.
     outbox: Mutex<Outbox>,
+    /// Which of the outbox's changes is on disk, and why the last one could not be written, if it could not.
+    outbox_saved: Mutex<(u64, Option<String>)>,
     pub config: Config,
     pub events: broadcast::Sender<String>,
     pub replay: Replay,
@@ -519,10 +524,19 @@ impl Engine {
                 Default::default()
             });
         }
+        let waiting = config.dir.join(WAITING);
+        // Without an address there is nobody to tell, and what comes up before there is one is not news.
+        let outbox = match std::fs::read_to_string(&waiting) {
+            Ok(text) if settings.alerts.is_some() => Outbox::from_text(&text).unwrap_or_else(|error| {
+                eprintln!("vigil: could not read {}, so alerts that were waiting in it are not sent: {error}", waiting.display());
+                Outbox::default()
+            }),
+            _ => Outbox::default(),
+        };
         let (events, _) = broadcast::channel(256);
         let engine = Self {
             inner: RwLock::new(inner), wal: Mutex::new(wal), sweeping: Mutex::new(()), late: Mutex::new(None), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
-            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), trouble: Mutex::new(None), used: Mutex::new(HashMap::new()), outbox: Mutex::new(Outbox::default()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
+            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), trouble: Mutex::new(None), used: Mutex::new(HashMap::new()), outbox: Mutex::new(outbox), outbox_saved: Mutex::new((0, None)), config, events, replay, started: std::time::Instant::now(), _lock: lock,
         };
         engine.load(loaded);
         Ok(engine)
@@ -574,6 +588,8 @@ impl Engine {
         self.note_late(&spans);
         let added = self.apply(spans);
         drop(wal);
+        // Before the sender hears that its spans are safe, so that a server killed right after still announces them.
+        self.save_outbox();
         self.rate.lock().unwrap().record(now_ns() / 1_000_000_000, count);
         Ok(added)
     }
@@ -780,7 +796,7 @@ impl Engine {
             due
         };
         if due.is_empty() {
-            return;
+            return self.save_outbox();
         }
         let (prints, issues): (Vec<String>, Vec<serde_json::Value>) = due.into_iter().unzip();
         let result = alerts::post(&url, &alerts::message(&issues));
@@ -790,6 +806,31 @@ impl Engine {
         // The address may have been changed while the old one was being tried; how that went no longer matters.
         if self.tuning.read().unwrap().alerts.as_ref() == Some(&url) {
             self.outbox.lock().unwrap().settle(&prints, result, now_ns);
+        }
+        self.save_outbox();
+    }
+
+    /// Writes down which issues wait to be announced, if that changed since the last time. One that cannot be written is
+    /// still announced, unless the server stops first; it is tried again each second.
+    fn save_outbox(&self) {
+        let mut saved = self.outbox_saved.lock().unwrap();
+        let (changes, text) = {
+            let outbox = self.outbox.lock().unwrap();
+            if outbox.changes == saved.0 {
+                return;
+            }
+            (outbox.changes, outbox.to_text())
+        };
+        let path = self.config.dir.join(WAITING);
+        match write_atomically(&path, &text) {
+            Ok(()) => *saved = (changes, None),
+            Err(error) => {
+                let error = error.to_string();
+                if saved.1.as_ref() != Some(&error) {
+                    eprintln!("vigil: could not save the alerts that wait to be sent to {}: {error}", path.display());
+                }
+                saved.1 = Some(error);
+            }
         }
     }
 
@@ -812,6 +853,7 @@ impl Engine {
         self.tuning.write().unwrap().alerts = url.map(str::to_string);
         self.outbox.lock().unwrap().clear();
         drop(settings);
+        self.save_outbox();
         // The path of a webhook is often its secret, so the trail names only the host.
         self.record("alerts.update", url.map(|url| format!("new critical issues are announced to {}", alerts::host(url))).unwrap_or_else(|| "turned off".into()), by);
         Ok(())

@@ -6,7 +6,7 @@ An agent can call the same tool seven times in a row, get an error back from a t
 
 ![Overview](docs/overview.png)
 
-It is written in Rust, stores data in its own append-only log, and serves its dashboard from the same 4 MB executable. There is no database to run and no front-end build.
+It is written in Rust, stores data in its own append-only log, and serves its dashboard from the same 8 MB executable. There is no database to run and no front-end build.
 
 ## Try it
 
@@ -14,7 +14,7 @@ It is written in Rust, stores data in its own append-only log, and serves its da
 cargo run --release -- serve --demo
 ```
 
-Open http://127.0.0.1:4319. `--demo` fills the store with a day of simulated agents and keeps new runs arriving; the dashboard labels this as simulated traffic. Leave the flag off to start empty.
+Building it takes Rust and a C compiler. Open http://127.0.0.1:4319. `--demo` fills the store with a day of simulated agents and keeps new runs arriving; the dashboard labels this as simulated traffic. Leave the flag off to start empty.
 
 ## Send it your own agent's traces
 
@@ -110,7 +110,7 @@ Vigil speaks plain HTTP, so on a network put it behind a proxy that adds TLS, or
 
 ### Alerts
 
-Give an `http://` address on the Admin page and Vigil posts to it when a critical issue (a loop, a swallowed tool error, a runaway or expensive run) appears that was not open before, or comes back after it was resolved. "Send a test" checks the address. Several issues at once make one message:
+Give an `https://` or `http://` address on the Admin page and Vigil posts to it when a critical issue (a loop, a swallowed tool error, a runaway or expensive run) appears that was not open before, or comes back after it was resolved. "Send a test" checks the address. Several issues at once make one message:
 
 ```json
 {
@@ -126,9 +126,11 @@ Give an `http://` address on the Admin page and Vigil posts to it when a critica
 }
 ```
 
-`text` is the field chat tools show, and `path` leads to the issue's runs when added to the dashboard's address. An issue is held back for ten seconds and looked at again, so a failure whose retry arrives in the next batch is not announced; while its run is unfinished it is held for up to two minutes. A message that is refused or finds nobody there is tried again, after 15 seconds at first and at most every 10 minutes, for as long as the issue is open. Redirects are not followed, and the audit trail names only the host, since a webhook's path is often its secret.
+`text` is the field chat tools show, and `path` leads to the issue's runs when added to the dashboard's address. An issue is held back for ten seconds and looked at again, so a failure whose retry arrives in the next batch is not announced; while its run is unfinished it is held for up to two minutes. A message that is refused or finds nobody there is tried again, after 15 seconds at first and at most every 10 minutes, for as long as the issue is open. What is waiting is kept in `alerts-waiting.json` in the data folder, so an alert that had not got through when the server stopped, or was killed, is sent after the next start. One that was being sent at that very moment may arrive twice. Redirects are not followed, and the audit trail names only the host, since a webhook's path is often its secret.
 
-The settings live beside the log: `settings.json` (retention, detectors, the alert address, names and hashes of keys), `prices.json` and `audit.jsonl`. Each is written to a temporary file and renamed into place, so a crash leaves the old file or the new one, never half of each. A settings file that does not pass the checks stops Vigil from starting, with a message naming the file, instead of running on guessed values. Limits saved here take precedence over `--max-traces` and `--max-disk-mb`.
+An https address must show a certificate from an authority the machine trusts, or nothing is sent and the Admin page says why. An authority of your own counts once the system trusts it, or when `SSL_CERT_FILE` names a PEM file with it; that file then stands in for the system's list. Where the system has no list, as in a bare container, Vigil uses the one it carries.
+
+The settings live beside the log: `settings.json` (retention, detectors, the alert address, names and hashes of keys), `prices.json`, `alerts-waiting.json` and `audit.jsonl`. Each is written to a temporary file and renamed into place, so a crash leaves the old file or the new one, never half of each. A settings file that does not pass the checks stops Vigil from starting, with a message naming the file, instead of running on guessed values. Limits saved here take precedence over `--max-traces` and `--max-disk-mb`.
 
 ## How it works
 
@@ -148,7 +150,7 @@ OTLP over HTTP ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 - **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix, with input read from or written to the prompt cache at its own price. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
 - **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
 - **Detectors** (`src/detect.rs`). Each is a pure function over one run's spans and returns a finding with a fingerprint; the engine groups by fingerprint. Findings are never stored, so new limits apply to old runs as well.
-- **Alerts** (`src/alerts.rs`). Ingest notes the critical issues a batch opens; a thread of its own looks at them again once they have stood for a moment and sends one message, so a slow address holds up neither ingest nor a shutdown.
+- **Alerts** (`src/alerts.rs`). Ingest notes the critical issues a batch opens; a thread of its own looks at them again once they have stood for a moment and sends one message, so a slow address holds up neither ingest nor a shutdown. What waits is written down before the batch that raised it is acknowledged. HTTPS is rustls with the system's certificate authorities.
 - **Settings** (`src/settings.rs`, `src/admin.rs`, `src/keys.rs`). The saved settings, the audit trail, the admin API and its access rule, and key hashing. SHA-256 is implemented in the binary and tested against the published vectors, so keys add no dependency.
 - **Sign-in** (`src/signin.rs`). One check stands before every route and lets through only what is named as open, so a new route is protected without anyone remembering to. The cookie holds when it runs out and an HMAC-SHA-256 made with the key's digest; nothing is stored on the server.
 - **Dashboard** (`ui/`). Plain HTML, CSS and JavaScript compiled into the binary. Charts are drawn as SVG by hand. Text from traces is always inserted as text, never as HTML. Behind that, every response carries a Content-Security-Policy that lets the page load Vigil's own files and nothing else, and forbids showing it inside another site's frame.
@@ -164,7 +166,7 @@ On an Apple-silicon laptop, release build, one client sending one run per reques
 | Recovery | After `kill -9` and a log cut mid-record: 24,398 of 24,410 spans loaded, the one torn record dropped |
 | Start | 100,000 runs (700,000 spans, a 222 MB log) loaded and judged in 0.7 s |
 | Prune | 100,000 of 200,000 runs taken out of a 478 MB log in 1.3 to 2.7 s, while a client went on sending: its slowest request took 7, 12 and 19 ms in three tries, and the median one under 1 ms |
-| Binary | 4.4 MB |
+| Binary | 7.6 MB |
 
 These are single runs on one machine, not a benchmark suite.
 
@@ -230,15 +232,15 @@ The admin API. With `VIGIL_ADMIN_KEY` set, or once someone has an admin key, sen
 cargo test
 ```
 
-172 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+175 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, a prune that leaves the log holding only what remains, and the longest a batch waits while a large log is pruned; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 and HMAC against their published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
 
 The read key is tested on every route found in the source: each is refused without the key. So are the cookie (run out, altered, or made with a key since taken away), signing in and out, and the live stream. Admin keys are tested with two people who change settings with keys of their own and are each named in the trail, before and after a restart, and with one who signs in, changes something from the page, and is shut out once the key is revoked.
 
-Alerts are tested against a listener on the same machine: a new critical issue announced once, a failure whose retry arrives held back, a message refused or redirected and tried again, nothing sent while alerts are off or for issues from before a restart, and no webhook path in the audit trail or an error.
+Alerts are tested against a listener on the same machine: a new critical issue announced once, a failure whose retry arrives held back, a message refused or redirected and tried again, nothing sent while alerts are off or for issues that were open before they were turned on, what waited at a stop sent once after the next start, an https address sent to only when its certificate is trusted and is for that address, and no webhook path in the audit trail or an error.
 
-Eleven of them run the built binary itself: `serve` on a port the system picks or on an IPv6 address, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, even one sent the moment it is up, with or without anyone reading its output and with a client stalled halfway through a request; help and the version; each mistake on the command line named with a non-zero exit; a read key from the environment asked for, and refused when it is too short; a server on a network address that only people's own admin keys open; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
+Twelve of them run the built binary itself: `serve` on a port the system picks or on an IPv6 address, saying where it listens, answering there, turning away a second server on the same data folder and stopping on SIGTERM, even one sent the moment it is up, with or without anyone reading its output and with a client stalled halfway through a request; help and the version; each mistake on the command line named with a non-zero exit; a read key from the environment asked for, and refused when it is too short; a server on a network address that only people's own admin keys open; an alert queued when the server is killed reaching an https address after the next start; and `send` delivering runs, or saying what to do when the server wants a key, refuses one, is not Vigil or is not there.
 
 ## Limits
 
@@ -246,7 +248,7 @@ Eleven of them run the built binary itself: `serve` on a port the system picks o
 - Ingest is OTLP over HTTP only; gRPC is not implemented.
 - The dashboard is open to anyone who can reach it until `VIGIL_READ_KEY` is set. A read key shows the runs of every agent; there is no narrower one. Signing out clears the browser's cookie; to end a sign-in from the server's side, take its key away.
 - Admin keys have names but no roles: each of them may change everything. The audit trail covers the Admin page; marking an issue resolved is not in it.
-- Alerts are sent over plain HTTP, since the binary carries no TLS. To reach an https webhook, point Vigil at something nearby that passes the message on. An alert still waiting when the server stops is not sent after the restart.
+- Alerts go to one address, in one format. They are sent at least once, not exactly once.
 - Pruning needs free disk space for the part of the log that stays, until the old segments are replaced.
 - The built-in price table covers current Claude models; add others on the Admin page.
 
