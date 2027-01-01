@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const TEXT_LIMIT: usize = 32 * 1024;
+const NAME_LIMIT: usize = 400;
 /// More tokens than any call could hold. A count above this is a broken exporter's, and a few of them added together
 /// would pass the largest number there is and come out small.
 const MOST_TOKENS: f64 = 1e12;
@@ -75,9 +76,18 @@ fn number(value: Option<&Value>) -> u64 {
     }
 }
 
-fn clip(mut s: String) -> String {
-    if s.len() > TEXT_LIMIT {
-        let mut cut = TEXT_LIMIT;
+fn clip(s: String) -> String {
+    clip_to(TEXT_LIMIT, s)
+}
+
+/// Names end up in lists, titles and fingerprints, where there is no room for more than this.
+fn clip_name(s: String) -> String {
+    clip_to(NAME_LIMIT, s)
+}
+
+fn clip_to(limit: usize, mut s: String) -> String {
+    if s.len() > limit {
+        let mut cut = limit;
         while !s.is_char_boundary(cut) {
             cut -= 1;
         }
@@ -118,7 +128,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
     let (mut spans, mut skipped) = (Vec::new(), 0);
     for resource in resources {
         let resource_attrs = attributes(resource.get("resource").and_then(|r| r.get("attributes")));
-        let service = resource_attrs.get("service.name").cloned().unwrap_or_else(|| "unknown".into());
+        let service = resource_attrs.get("service.name").filter(|name| !name.trim().is_empty()).cloned().map(clip_name).unwrap_or_else(|| "unknown".into());
         for scope in resource.get("scopeSpans").and_then(Value::as_array).into_iter().flatten() {
             for raw in scope.get("spans").and_then(Value::as_array).into_iter().flatten() {
                 let start_ns = number(raw.get("startTimeUnixNano"));
@@ -127,7 +137,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     continue;
                 };
                 let mut attrs = attributes(raw.get("attributes"));
-                let name = raw.get("name").and_then(Value::as_str).unwrap_or("span").to_string();
+                let name = raw.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).unwrap_or("span").to_string();
                 let operation = take(&mut attrs, &["gen_ai.operation.name"]);
                 // OpenInference says what a span is in one attribute of its own, in capitals.
                 let inference = take(&mut attrs, &["openinference.span.kind"]).map(|kind| kind.to_ascii_uppercase());
@@ -175,20 +185,20 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     trace_id,
                     span_id,
                     parent_id,
-                    name,
+                    name: clip_name(name),
                     kind,
                     service: service.clone(),
                     start_ns,
                     end_ns,
                     error,
-                    model,
+                    model: model.map(clip_name),
                     input_tokens,
                     output_tokens,
                     cached_tokens,
                     cache_write_tokens,
-                    tool,
+                    tool: tool.map(clip_name),
                     tool_args: tool_args.map(clip),
-                    finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]),
+                    finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]).map(clip_name),
                     input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value"]).map(clip),
                     output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value"]).map(clip),
                     // Attributes Vigil has no field for can be as long as a prompt, and are held in memory like one.
@@ -362,6 +372,21 @@ mod tests {
     fn an_end_before_the_start_does_not_produce_a_negative_duration() {
         let span = &parse(&request(json!({ "traceId": "a", "spanId": "b", "startTimeUnixNano": "50", "endTimeUnixNano": "10" }))).unwrap().0[0];
         assert_eq!(span.duration_us(), 0);
+    }
+
+    #[test]
+    fn names_are_cut_to_a_length_a_list_can_show_and_blank_ones_are_replaced() {
+        let long = "n".repeat(100_000);
+        let text = |key: &str| json!({ "key": key, "value": { "stringValue": long } });
+        let body = json!({ "resourceSpans": [{ "resource": { "attributes": [text("service.name")] }, "scopeSpans": [{ "spans": [
+            { "traceId": "ab", "spanId": "01", "name": long, "startTimeUnixNano": 5, "attributes": [text("gen_ai.tool.name"), text("gen_ai.request.model"), text("gen_ai.response.finish_reason")] }] }] }] });
+        let span = parse(&body).unwrap().0.remove(0);
+        for name in [&span.name, &span.service, span.tool.as_ref().unwrap(), span.model.as_ref().unwrap(), span.finish.as_ref().unwrap()] {
+            assert!(name.len() < 450 && name.ends_with("[truncated]"), "{}", name.len());
+        }
+        let blank = json!({ "resourceSpans": [{ "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": " " } }] }, "scopeSpans": [{ "spans": [{ "traceId": "ab", "spanId": "01", "name": "", "startTimeUnixNano": 5 }] }] }] });
+        let span = parse(&blank).unwrap().0.remove(0);
+        assert_eq!((span.service.as_str(), span.name.as_str()), ("unknown", "span"), "a row nobody can read or press helps no one");
     }
 
     #[test]
