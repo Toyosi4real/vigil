@@ -395,7 +395,12 @@ fn refresh_issues<'a>(inner: &mut Inner, prints: impl Iterator<Item = &'a str>) 
 fn claim(dir: &std::path::Path) -> Result<std::fs::File, String> {
     let path = dir.join("lock");
     let open = || {
-        std::fs::create_dir_all(dir)?;
+        // What agents were asked and what they answered is nobody else's business on a shared machine. A folder that
+        // exists already keeps the permissions its owner gave it.
+        let mut folder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.recursive(true).create(dir)?;
         std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
     };
     let file = open().map_err(|e| format!("could not use the data folder {}: {e}", dir.display()))?;
@@ -1496,6 +1501,20 @@ pub mod tests {
         });
         let saved: HashMap<String, u64> = serde_json::from_str(&std::fs::read_to_string(dir.join("resolved.json")).unwrap()).unwrap();
         assert_eq!(saved.len(), prints.len());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_data_folder_is_closed_to_other_users_and_an_existing_one_is_left_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        let dir = scratch("private");
+        drop(Engine::open(config(&dir)).unwrap());
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        drop(Engine::open(config(&dir)).unwrap());
+        assert_eq!(mode(&dir), 0o750);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
