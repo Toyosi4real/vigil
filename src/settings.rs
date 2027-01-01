@@ -139,7 +139,11 @@ pub fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(temporary, path)
+    std::fs::rename(temporary, path)?;
+    if let Some(dir) = path.parent() {
+        crate::wal::sync_folder(dir);
+    }
+    Ok(())
 }
 
 /// One change made through the admin API.

@@ -73,6 +73,16 @@ fn segments(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(numbers)
 }
 
+/// Makes the names in a folder durable: on most Unix file systems a file that was just created or renamed can be gone
+/// after a power cut, however well its contents were synced, until its folder is synced too. A file system that cannot
+/// do that is no reason to fail.
+pub fn sync_folder(dir: &Path) {
+    #[cfg(unix)]
+    let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 /// Adds `payload` to `out` as one record: its length, its checksum, and itself.
 fn frame(payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -146,6 +156,7 @@ impl Wal {
         }
         let number = numbers.last().copied().unwrap_or(1);
         let file = OpenOptions::new().create(true).append(true).open(dir.join(name(number)))?;
+        sync_folder(dir);
         Ok((Self { dir: dir.to_path_buf(), file: Box::new(file), number, size: tail, dirty: false, torn: false, segment_bytes }, replay))
     }
 
@@ -196,6 +207,7 @@ impl Wal {
         self.sync()?;
         // The number moves on only once the file is there: it is what keeps a prune off the segment being written.
         self.file = Box::new(OpenOptions::new().create(true).append(true).open(self.dir.join(name(self.number + 1)))?);
+        sync_folder(&self.dir);
         self.number += 1;
         self.size = 0;
         self.torn = false;
