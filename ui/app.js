@@ -246,12 +246,25 @@ const foundWord = { loop: "Loop", tool_swallowed: "Hidden tool failure", tool_re
 const severityWord = ["", "Note", "Warning", "Critical"];
 function statusDot(row) { return h("i", { class: `dot ${row.error ? "err" : row.severity >= 2 ? "s" + row.severity : ""}`, title: row.error ? "The run failed" : row.severity >= 2 ? "Finished, with a problem found" : "Healthy" }); }
 
+// What an empty Vigil shows: how to send it the first run.
+function firstRun() {
+  const lines = `export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\nexport OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${location.origin}/v1/traces`;
+  return h("div", { class: "card verdict quiet first" },
+    h("div", { class: "eyebrow" }, "Waiting for the first run"),
+    h("h2", null, "Point your agent's OpenTelemetry exporter here, and its runs appear on this page by themselves."),
+    recorded("In the agent's environment", lines),
+    h("p", null, "Once an ingest key exists, each request must carry it as ", h("code", null, "Authorization: Bearer <key>"), ". Keys are made on the ", h("a", { href: "#/admin" }, "Admin page"), ". To look around first, start Vigil with ", h("code", null, "--demo"), " for simulated agents."));
+}
+
 // ---------- pages ----------
 async function overview() {
   const data = await api("overview", { range: state.range, service: state.service });
   const k = data.kpis, p = k.previous, series = data.series;
   for (const point of series) { point.ok = point.traces - point.errors - Math.max(0, point.flagged - point.errors); point.warned = Math.max(0, point.flagged - point.errors); }
-  if (!k.traces) return [empty("No runs in this period", "Send traces to /v1/traces, or start Vigil with --demo to see simulated agents.")];
+  if (!k.traces) {
+    state.meta ??= await api("meta");
+    return state.meta.traces ? [empty("No runs in this period", state.service ? `${state.service} has not run in it. Try a wider time range, or all agents.` : "Try a wider time range.")] : [firstRun()];
+  }
   const good = css("--good"), warn = css("--warn"), bad = css("--bad"), accent = css("--accent"), ink3 = css("--ink-3");
   const kpi = (label, value, unit, change, sparkValues, colour) => h("div", { class: "card kpi" }, h("label", null, label), h("strong", null, value, unit && h("small", null, unit)), change, sparkValues && spark(sparkValues, colour));
   const enough = p.traces >= Math.max(20, k.traces * 0.1);
