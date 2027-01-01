@@ -8,6 +8,7 @@ mod demo;
 mod detect;
 mod engine;
 mod hist;
+mod inflate;
 mod keys;
 mod model;
 mod otlp;

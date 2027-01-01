@@ -25,7 +25,7 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # http/json works too
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ```
 
-Compressed requests are refused with a 415 and a message saying which setting to change. Ingest is open until a key exists. Create keys on the Admin page, or start with `--key <secret>` (or `VIGIL_INGEST_KEY` in the environment, which keeps the key out of the process list), and from then on a request must carry one as `Authorization: Bearer <key>`; an `x-vigil-key: <key>` header is accepted as well, for exporters that cannot set `Authorization`.
+Requests may be compressed with gzip, as an OpenTelemetry Collector does unless told otherwise, or deflate. Ingest is open until a key exists. Create keys on the Admin page, or start with `--key <secret>` (or `VIGIL_INGEST_KEY` in the environment, which keeps the key out of the process list), and from then on a request must carry one as `Authorization: Bearer <key>`; an `x-vigil-key: <key>` header is accepted as well, for exporters that cannot set `Authorization`.
 
 ## What it finds
 
@@ -116,7 +116,7 @@ OTLP over HTTP ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 
 - **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is replayed into memory. A record cut short by a crash is detected and trimmed, and the rest of the data is kept. Old segments are deleted once the log passes its size limit, or once everything in them is older than the age limit.
 - **Durability.** A batch is written before the request is answered and flushed to disk within 200 ms, so a power cut can lose at most that window. A killed process loses nothing that was acknowledged. The data folder is locked while a server has it open, and a second server pointed at the same folder refuses to start.
-- **Protobuf** (`src/protobuf.rs`). The few OTLP messages that carry traces are decoded by hand into the JSON form of the same request, so there is one reading of spans however they arrived.
+- **Protobuf** (`src/protobuf.rs`). The few OTLP messages that carry traces are decoded by hand into the JSON form of the same request, so there is one reading of spans however they arrived. Compressed requests are unpacked by `src/inflate.rs`, to 64 MB at most.
 - **Percentiles** (`src/hist.rs`). Latency goes into a log-linear histogram with 16 buckets per doubling, which keeps the median and 95th percentile within about 6% using 1,024 counters, and merges exactly across time buckets.
 - **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix, with input read from or written to the prompt cache at its own price. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
 - **Comparison** (`src/compare.rs`). Baseline choice and step alignment are pure functions over the runs in memory; nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.

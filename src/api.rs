@@ -3,6 +3,7 @@
 use crate::compare;
 use crate::engine::{now_ns, Engine, Issue, Trace};
 use crate::hist::Histogram;
+use crate::inflate::{self, Trouble};
 use crate::model::Summary;
 use crate::otlp;
 use crate::protobuf;
@@ -14,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -99,16 +101,25 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim_start_matches(' '))
 }
 
+/// The most bytes a compressed request may unpack to.
+const MOST_UNPACKED: usize = 64 * 1024 * 1024;
+
 async fn ingest(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
     // A key is wanted once one exists: given with --key, or made on the Admin page. Until then ingest is open.
     let given = bearer(&headers).or_else(|| headers.get("x-vigil-key").and_then(|v| v.to_str().ok()));
     if !app.engine.admits(given, app.key.as_deref()) {
         return problem(StatusCode::UNAUTHORIZED, "missing or wrong ingest key");
     }
-    let encoding = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("identity");
-    if !encoding.eq_ignore_ascii_case("identity") {
-        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("Vigil does not read {encoding}-compressed requests. Set OTEL_EXPORTER_OTLP_COMPRESSION=none on the exporter."));
-    }
+    let encoding = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("identity").trim().to_ascii_lowercase();
+    let body: Cow<[u8]> = match encoding.as_str() {
+        "identity" | "" => Cow::Borrowed(&body),
+        "gzip" | "x-gzip" | "deflate" => match tokio::task::block_in_place(|| if encoding == "deflate" { inflate::zlib(&body, MOST_UNPACKED) } else { inflate::gzip(&body, MOST_UNPACKED) }) {
+            Ok(unpacked) => Cow::Owned(unpacked),
+            Err(Trouble::TooLarge) => return problem(StatusCode::PAYLOAD_TOO_LARGE, format!("the body unpacks to more than {} MB. Send smaller batches.", MOST_UNPACKED >> 20)),
+            Err(Trouble::Damaged(why)) => return problem(StatusCode::BAD_REQUEST, format!("the {encoding} body could not be unpacked: {why}")),
+        },
+        _ => return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("Vigil reads gzip, deflate and uncompressed requests, not {encoding}. Set OTEL_EXPORTER_OTLP_COMPRESSION=gzip on the exporter.")),
+    };
     let protobuf = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|kind| kind.contains("protobuf"));
     let value = if protobuf {
         protobuf::request(&body).map_err(|error| format!("the body is not an OTLP trace export in protobuf: {error}"))
@@ -746,14 +757,17 @@ mod tests {
             };
             let no_key = code(ureq::post(&url).set("content-type", "application/json").send_string(&sent));
             let protobuf = code(ureq::post(&url).set("content-type", "application/x-protobuf").set("authorization", "Bearer secret").send_string("x"));
-            let gzipped = code(ureq::post(&url).set("content-type", "application/json").set("content-encoding", "gzip").set("authorization", "Bearer secret").send_bytes(&[0x1f, 0x8b, 8, 0]));
+            let packed = |encoding: &str, body: &[u8]| code(ureq::post(&url).set("content-type", "application/json").set("content-encoding", encoding).set("authorization", "Bearer secret").send_bytes(body));
+            // `{"resourceSpans":[]}` packed by gzip, the same cut short, and an encoding Vigil does not read.
+            let whole = inflate::tests::unhex("1f8b08000000000002ffab562a4a2dce2f2d4a4e0d2e48cc2b56b28a8ead050095e3b04c14000000");
+            let packed = [packed("gzip", &whole), packed("gzip", &whole[..12]), packed("br", &whole)];
             let garbage = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string("{not json"));
             let good = code(ureq::post(&url).set("content-type", "application/json").set("authorization", "Bearer secret").send_string(&sent));
-            (no_key, protobuf, gzipped, garbage, good)
+            (no_key, protobuf, packed, garbage, good)
         })
         .await
         .unwrap();
-        assert_eq!(statuses, (401, 400, 415, 400, 200));
+        assert_eq!(statuses, (401, 400, [200, 400, 415], 400, 200));
 
         // The other way to send the key, and a batch in which one span has no ids and one no start time: accepted, with the skipped spans reported.
         let url = format!("{base}/v1/traces");
