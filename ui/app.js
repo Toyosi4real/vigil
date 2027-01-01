@@ -1005,7 +1005,7 @@ async function render(quiet) {
   const comparing = state.page === "compare" && state.arg;
   if (!detail && !comparing && !state.arg.startsWith("issue=")) document.getElementById("title").textContent = title;
   document.body.dataset.page = detail ? "run" : comparing ? "compare" : state.arg.startsWith("issue=") ? "issue" : pages[state.page] ? state.page : "overview";
-  for (const link of document.querySelectorAll("#nav a")) { const on = link.dataset.page === (comparing ? "traces" : pages[state.page] ? state.page : "overview"); link.classList.toggle("on", on); on ? (link.setAttribute("aria-current", "page"), follow(link)) : link.removeAttribute("aria-current"); }
+  for (const link of document.querySelectorAll("#nav a")) { const on = link.dataset.page === (comparing ? "traces" : state.arg.startsWith("issue=") ? "issues" : pages[state.page] ? state.page : "overview"); link.classList.toggle("on", on); on ? (link.setAttribute("aria-current", "page"), follow(link)) : link.removeAttribute("aria-current"); }
   try {
     const nodes = detail ? await traceDetail(state.arg) : comparing ? await comparison(state.arg) : await page();
     if (ticket !== drawing) return;
