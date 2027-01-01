@@ -2,7 +2,8 @@
 //!
 //! It understands the GenAI semantic conventions (`gen_ai.*`), which is what the common agent
 //! frameworks and SDK instrumentations emit, and the OpenInference names (`openinference.span.kind`, `llm.*`,
-//! `tool.name`) that other instrumentations use for the same things. Anything else is kept as plain attributes.
+//! `tool.name`) and OpenLLMetry ones (`traceloop.*`, `llm.request.type`) that other instrumentations use for the same
+//! things. Anything else is kept as plain attributes.
 
 use crate::model::{Kind, Span};
 use serde_json::Value;
@@ -141,7 +142,10 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let operation = take(&mut attrs, &["gen_ai.operation.name"]);
                 // OpenInference says what a span is in one attribute of its own, in capitals.
                 let inference = take(&mut attrs, &["openinference.span.kind"]).map(|kind| kind.to_ascii_uppercase());
-                let tool = take(&mut attrs, &["gen_ai.tool.name", "tool.name"]);
+                // OpenLLMetry marks its own spans with one attribute and its model calls with another, in small letters.
+                let traceloop = take(&mut attrs, &["traceloop.span.kind"]);
+                let request = take(&mut attrs, &["llm.request.type"]);
+                let tool = take(&mut attrs, &["gen_ai.tool.name", "tool.name"]).or_else(|| if traceloop.as_deref() == Some("tool") { take(&mut attrs, &["traceloop.entity.name"]) } else { None });
                 let model = take(&mut attrs, &["gen_ai.response.model"]).or_else(|| attrs.get("gen_ai.request.model").cloned()).or_else(|| take(&mut attrs, &["llm.model_name"]));
                 attrs.remove("gen_ai.request.model");
                 let kind = match (operation.as_deref(), inference.as_deref()) {
@@ -155,6 +159,8 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     (_, Some("RETRIEVER" | "EMBEDDING" | "RERANKER")) => Kind::Retrieval,
                     // A chain or a guardrail that names a model is still not a model call.
                     (_, Some(_)) => Kind::Other,
+                    _ if traceloop.is_some() => match traceloop.as_deref() { Some("tool") => Kind::Tool, Some("agent" | "workflow") => Kind::Agent, _ => Kind::Other },
+                    _ if matches!(request.as_deref(), Some("embedding" | "rerank")) => Kind::Retrieval,
                     _ if tool.is_some() => Kind::Tool,
                     _ if model.is_some() => Kind::Llm,
                     _ => Kind::Other,
@@ -180,7 +186,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                 let cache_write_tokens = amount(&mut attrs, &["gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens", "llm.token_count.prompt_details.cache_write"]);
                 // OpenInference has no attribute for a tool call's arguments: they are the tool span's input.
                 let tool_args = take(&mut attrs, &["gen_ai.tool.call.arguments", "gen_ai.tool.arguments"])
-                    .or_else(|| if kind == Kind::Tool && inference.is_some() { take(&mut attrs, &["input.value"]) } else { None });
+                    .or_else(|| if kind == Kind::Tool { take(&mut attrs, &["input.value", "traceloop.entity.input"]) } else { None });
                 spans.push(Span {
                     trace_id,
                     span_id,
@@ -199,8 +205,8 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     tool: tool.map(clip_name),
                     tool_args: tool_args.map(clip),
                     finish: take(&mut attrs, &["gen_ai.response.finish_reasons", "gen_ai.response.finish_reason"]).map(clip_name),
-                    input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value"]).map(clip),
-                    output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value"]).map(clip),
+                    input: take(&mut attrs, &["gen_ai.input.messages", "gen_ai.prompt", "input.value", "traceloop.entity.input"]).map(clip),
+                    output: take(&mut attrs, &["gen_ai.output.messages", "gen_ai.completion", "gen_ai.tool.call.result", "output.value", "traceloop.entity.output"]).map(clip),
                     // Attributes Vigil has no field for can be as long as a prompt, and are held in memory like one.
                     attrs: attrs.into_iter().map(|(key, value)| (key, clip(value))).collect(),
                     cost: None,
@@ -320,6 +326,23 @@ mod tests {
         // Where a span carries both conventions, the GenAI operation decides.
         let both = span(json!([attr("openinference.span.kind", json!({ "stringValue": "CHAIN" })), attr("gen_ai.operation.name", json!({ "stringValue": "chat" }))]));
         assert_eq!(both.kind, Kind::Llm);
+    }
+
+    #[test]
+    fn openllmetry_spans_are_read_as_what_they_say_they_are() {
+        let span = |attributes: &[(&str, &str)]| {
+            let attributes: Vec<Value> = attributes.iter().map(|(key, value)| json!({ "key": key, "value": { "stringValue": value } })).collect();
+            parse(&request(json!({ "traceId": "aa", "spanId": "bb", "name": "step", "startTimeUnixNano": 10, "attributes": attributes }))).unwrap().0.remove(0)
+        };
+        let tool = span(&[("traceloop.span.kind", "tool"), ("traceloop.entity.name", "lookup_order"), ("traceloop.entity.input", "{\"id\":7}"), ("traceloop.entity.output", "shipped")]);
+        assert_eq!((tool.kind, tool.tool.as_deref(), tool.tool_args.as_deref(), tool.input, tool.output.as_deref()), (Kind::Tool, Some("lookup_order"), Some("{\"id\":7}"), None, Some("shipped")));
+        assert!(tool.attrs.is_empty(), "{:?}", tool.attrs);
+        let agent = span(&[("traceloop.span.kind", "workflow"), ("traceloop.entity.name", "support"), ("traceloop.entity.input", "hello")]);
+        assert_eq!((agent.kind, agent.tool, agent.input.as_deref()), (Kind::Agent, None, Some("hello")));
+        assert_eq!(span(&[("traceloop.span.kind", "task"), ("gen_ai.request.model", "claude-sonnet-5-6")]).kind, Kind::Other);
+        for (request, kind) in [("chat", Kind::Llm), ("completion", Kind::Llm), ("embedding", Kind::Retrieval), ("rerank", Kind::Retrieval)] {
+            assert_eq!(span(&[("llm.request.type", request), ("gen_ai.request.model", "some-model")]).kind, kind, "{request}");
+        }
     }
 
     #[test]
