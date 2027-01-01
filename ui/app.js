@@ -325,13 +325,13 @@ async function traces() {
   const slow = h("select", { "aria-label": "Minimum duration", onchange: (e) => { f.min_ms = e.target.value; rerun(); } }, durations.map(([v, label]) => h("option", { value: v, selected: v === f.min_ms }, label)));
   // A heading that puts the largest first when pressed. Started, the newest first, is how the list comes.
   const sorting = (key, cls) => h("th", { class: cls, "aria-sort": f.sort === key ? "descending" : null }, h("button", { class: "sort", type: "button", title: key ? "Largest first" : "Newest first", onclick: () => { f.sort = key; rerun(); } }, sorts[key]));
-  const body = data.traces.length ? h("table", null,
+  const body = data.traces.length ? h("table", { class: "runs" },
     h("thead", null, h("tr", null, h("th", null, "Run"), sorting(""), sorting("duration"), h("th", { class: "r", title: "Model calls · tool calls" }, "Steps"), sorting("tokens", "r"), sorting("cost", "r"), h("th", null, "Found"))),
     h("tbody", null, data.traces.map((t) => h("tr", { class: "link" + (state.fresh.has(t.trace_id) ? " fresh" : ""), onclick: (event) => { if (!event.target.closest("a")) go("traces", t.trace_id); } },
       h("td", { class: "name" }, statusDot(t), h("a", { href: `#/traces/${t.trace_id}` }, shortName(t.name)), h("span", { class: "sub", style: "margin-left:18px" }, t.error_message || t.models.join(", ") || t.service)),
       h("td", { title: fmt.clock(t.start_ms, true) }, fmt.ago(t.start_ms)),
       h("td", null, h("i", { class: "bar", style: `width:${Math.max(2, (t.duration_ms / longest) * 70)}px;background:${t.error ? "var(--bad)" : "var(--accent)"}` }), h("span", { class: "num" }, fmt.ms(t.duration_ms))),
-      h("td", { class: "r num", title: `${several(t.llm_calls, "model call", "model calls")}, ${several(t.tool_calls, "tool call", "tool calls")}` }, `${t.llm_calls} · ${t.tool_calls}`),
+      h("td", { class: "r num steps", title: `${several(t.llm_calls, "model call", "model calls")}, ${several(t.tool_calls, "tool call", "tool calls")}` }, `${t.llm_calls} · ${t.tool_calls}`),
       h("td", { class: "r num" }, fmt.count(t.input_tokens + t.output_tokens)),
       h("td", { class: "r num" }, spent(t)),
       h("td", null, t.findings ? [h("span", { class: `tag s${t.severity}` }, foundWord[t.worst] || "Problem"), t.findings > 1 && h("span", { class: "also", title: several(t.findings, "finding", "findings") }, `+${t.findings - 1}`)] : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")

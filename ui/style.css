@@ -334,6 +334,11 @@ tr.fresh td { animation: fresh 1.6s ease; }
   main { padding: 0 14px 40px; } .top { flex-wrap: wrap; position: static; } .controls { flex-wrap: wrap; width: 100%; } .controls select { flex: 1; min-width: 150px; } .seg button { padding: 5px 8px; }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .issue { grid-template-columns: minmax(0, 1fr); } .issue h3 { align-items: baseline; } .issue h3 span { white-space: normal; overflow-wrap: anywhere; } .trend { display: none; }
+  /* Seven columns do not fit: each run becomes two lines, its name and when it started above its figures. */
+  table.runs, table.runs tbody { display: block; } table.runs thead { display: none; }
+  table.runs tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 11px 14px; border-bottom: 1px solid var(--line); } table.runs tr:last-child { border-bottom: 0; }
+  table.runs td { padding: 0; border: 0; } table.runs td.name { flex: 1 1 calc(100% - 110px); width: 0; max-width: none; } table.runs td:nth-child(2) { color: var(--ink-3); font-size: 12.5px; }
+  table.runs td:nth-child(3) { margin-left: 18px; } table.runs .bar, table.runs td.steps { display: none; } table.runs td:nth-child(5)::after { content: " tokens"; color: var(--ink-3); } table.runs td:last-child { margin-left: auto; }
   .row, .fall .axis { grid-template-columns: 150px 1fr; } .row .label { padding-left: calc(var(--depth, 0) * 6px); } th { position: static; }
   .card { overflow-x: auto; }
   .crumbs { flex-wrap: wrap; } .verdict { padding: 14px 14px 14px 17px; } .verdict h2 { font-size: 16.5px; }
