@@ -326,7 +326,7 @@ async fn traces(State(app): Shared, Query(params): Params) -> Response {
         None => None,
     };
     let before = params.get("before").and_then(|v| v.parse::<u64>().ok()).map(|ms| ms.saturating_mul(1_000_000)).unwrap_or(u64::MAX);
-    let needle = params.get("q").map(|q| q.to_lowercase()).filter(|q| !q.is_empty());
+    let needle = params.get("q").map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
     let model = params.get("model").filter(|m| !m.is_empty());
     let status = params.get("status").map(String::as_str).unwrap_or("all");
     let min_ms = params.get("min_ms").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
@@ -829,6 +829,8 @@ mod tests {
         let list = get(format!("{base}/api/traces?range=1h&status=flagged")).await;
         assert_eq!(list["matched"], 1);
         assert_eq!(list["traces"][0]["trace_id"], trace_id.as_str());
+        // An id pasted with the space that was copied along with it is still found.
+        assert_eq!(get(format!("{base}/api/traces?range=1h&q=%20{}%0A", trace_id.to_uppercase())).await["matched"], 1);
         // Paging back: only runs that started before the given millisecond, however large the number sent.
         let started = list["traces"][0]["start_ms"].as_u64().unwrap();
         assert_eq!(get(format!("{base}/api/traces?range=1h&before={started}")).await["matched"], 0);
