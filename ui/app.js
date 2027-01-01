@@ -96,15 +96,15 @@ function chart(series, { bars = [], lines = [], height = 190, value = fmt.count,
   const width = chartRoom(), ticks = width < 460 ? 2 : 5, pad = { l: 44, r: 8, t: 8, b: 22 };
   const inner = { w: width - pad.l - pad.r, h: height - pad.t - pad.b };
   const top = Math.max(1e-9, ...series.map((p) => Math.max(bars.reduce((sum, b) => sum + p[b.key], 0), ...lines.map((l) => p[l.key]), 0)));
-  const nice = niceMax(top);
+  const step = tickStep(top, value), rungs = Math.ceil(top / step - 1e-9), nice = step * rungs;
   const x = (i) => pad.l + (i / series.length) * inner.w;
   const y = (v) => pad.t + inner.h - (v / nice) * inner.h;
   // A screen reader gets what the picture shows in words: what is drawn, over what time, and how high each measure went.
   const peaks = [...bars, ...lines].map((m) => `${m.label}: at most ${value(Math.max(0, ...series.map((p) => p[m.key])))}`).join("; ");
   const svg = s("svg", { class: "chart", viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `${label}, ${fmt.clock(series[0].t, true)} to ${fmt.clock(series[series.length - 1].t, true)}, in ${series.length} intervals. ${peaks}.` });
-  for (let g = 0; g <= 3; g++) {
-    const v = (nice / 3) * g;
-    svg.append(s("line", { class: "gridline", x1: pad.l, x2: width - pad.r, y1: y(v), y2: y(v) }), s("text", { x: pad.l - 8, y: y(v) + 3.5, "text-anchor": "end" }, value(v)));
+  for (let g = 0; g <= rungs; g++) {
+    const v = step * g;
+    svg.append(s("line", { class: "gridline", x1: pad.l, x2: width - pad.r, y1: y(v), y2: y(v) }), s("text", { x: pad.l - 8, y: y(v) + 3.5, "text-anchor": "end" }, value === fmt.ms ? roundTime(v) : value(v)));
   }
   const spanMs = series.length > 1 ? series[series.length - 1].t - series[0].t : 0;
   for (let g = 0; g <= ticks; g++) {
@@ -145,11 +145,19 @@ function chart(series, { bars = [], lines = [], height = 190, value = fmt.count,
 }
 // How wide a chart is on the overview: inside a card that takes the page's width, or its left column on a wide screen (see `.two`).
 function chartRoom() { return Math.round(Math.min(760, Math.max(240, (innerWidth <= 1180 ? view.clientWidth : (view.clientWidth - 14) * (1.75 / 2.75)) - 34))); }
-function niceMax(v) {
-  const power = Math.pow(10, Math.floor(Math.log10(v)));
-  for (const step of [1, 1.5, 2, 3, 5, 7.5, 10]) if (v <= step * power) return step * power;
-  return 10 * power;
+// The distance between two lines of a chart whose highest value is `top`: a round number that takes at most four to get
+// there. Whole for counts, and for times round in the unit it is shown in, since a third of a minute is no one's idea of round.
+function tickStep(top, value) {
+  const least = top / 4;
+  if (value === fmt.ms && least > 500) {
+    const time = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400].find((sec) => sec * 1000 >= least);
+    if (time) return time * 1000;
+  }
+  const power = 10 ** Math.floor(Math.log10(least));
+  const step = [1, 2, 2.5, 5, 10].map((n) => n * power).find((n) => n >= least * (1 - 1e-9) && (value !== fmt.count || n >= 10 || Number.isInteger(n)));
+  return value === fmt.count ? Math.max(1, step) : step;
 }
+const roundTime = (ms) => ms === 0 ? "0" : ms < 1 ? "<1 ms" : ms < 1000 ? `${+ms.toFixed(1)} ms` : ms < 60e3 ? `${+(ms / 1000).toFixed(1)} s` : ms < 3600e3 ? `${+(ms / 60e3).toFixed(1)} min` : `${+(ms / 3600e3).toFixed(1)} h`;
 function spark(values, colour) {
   const max = Math.max(...values, 1e-9), w = 120, hgt = 38;
   const points = values.map((v, i) => [(i / (values.length - 1)) * w, hgt - 3 - (v / max) * (hgt - 8)]);
