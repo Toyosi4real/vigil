@@ -26,9 +26,13 @@ function s(tag, props, ...kids) {
   return el;
 }
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+// A browser words a request that got no answer in its own way ("Failed to fetch", "Load failed"). Here it reads the same everywhere.
+async function reach(path, options) {
+  try { return await fetch(path, options); } catch { throw Object.assign(new Error("The server could not be reached"), { away: true }); }
+}
 async function api(path, params) {
   const query = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== "" && v != null));
-  const response = await fetch(`/api/${path}${query.size ? "?" + query : ""}`);
+  const response = await reach(`/api/${path}${query.size ? "?" + query : ""}`);
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `${response.status} from the server`);
   return response.json();
 }
@@ -504,13 +508,13 @@ async function issues() {
     if (button.getAttribute("aria-disabled")) return;
     button.setAttribute("aria-disabled", "true");
     try {
-      const response = await fetch("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) });
+      const response = await reach("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) });
       if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `${response.status} from the server`);
       render();
       refreshMeta(); // the sidebar counts the open issues of every agent
     } catch (error) {
       button.removeAttribute("aria-disabled");
-      failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message === "Failed to fetch" ? "The server could not be reached" : error.message}. Nothing was changed.`));
+      failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message}. Nothing was changed.`));
     }
   };
   return [failed, h("div", { class: "card" },
@@ -552,7 +556,7 @@ async function adminCall(method, path, body) {
   const headers = {};
   if (adminUi.key) headers.authorization = `Bearer ${adminUi.key}`;
   if (body !== undefined) headers["content-type"] = "application/json";
-  const response = await fetch(`/api/admin/${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const response = await reach(`/api/admin/${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(data.error || `${response.status} from the server`), { status: response.status });
   return data;
@@ -861,7 +865,7 @@ async function admin() {
 
 // ---------- shell ----------
 const pages = { overview: ["Overview", overview], traces: ["Runs", traces], issues: ["Issues", issues], models: ["Models", models], admin: ["Admin", admin] };
-let drawing = 0;
+let drawing = 0, drawn = false;
 // A redraw replaces everything on the page. Whoever is on it with the keyboard is put back on the same control, and what
 // they have typed but not yet searched for stays in the box.
 function keepFocus(was, quiet) {
@@ -896,8 +900,12 @@ async function render(quiet) {
     scrollTo(0, quiet ? top : scrollY);
     // The tab and the history entry are named after the page, so several Vigil tabs can be told apart.
     document.title = `${document.getElementById("title").textContent} · Vigil`;
+    drawn = true;
   } catch (error) {
-    if (ticket === drawing) view.replaceChildren(empty("Could not load this page", error.message));
+    // A live redraw that fails leaves the page as it was: figures a few seconds old are worth more than an error.
+    if (ticket !== drawing || (quiet && drawn)) return;
+    drawn = false;
+    view.replaceChildren(h("div", { role: "alert" }, empty("Could not load this page", `${error.message}.${error.away ? " The page comes back by itself once the server answers." : ""}`), h("div", { style: "text-align:center" }, h("button", { class: "btn", type: "button", onclick: () => render() }, "Try again"))));
   }
 }
 function go(page, arg = "") { location.hash = `#/${page}${arg ? "/" + arg : ""}`; }
