@@ -126,6 +126,12 @@ function recorded(title, text, body) {
   return [h("h4", null, title, button), body || h("pre", { tabindex: 0, "aria-label": title }, pretty(text))];
 }
 
+function download(name, data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+  h("a", { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 // ---------- charts ----------
 // One shared time axis and one value axis per chart. `bars` stack; `lines` overlay.
 function chart(series, { bars = [], lines = [], height = 190, value = fmt.count, label = "Chart" }) {
@@ -422,7 +428,8 @@ async function traceDetail(id) {
   queueMicrotask(() => select(state.selected));
   return [
     h("div", { class: "crumbs" }, h("a", { href: runsHref() }, "Runs"), h("span", null, "›"), copyId(t.trace_id), h("span", null, "·"), h("span", null, t.service), h("span", null, "·"), h("span", null, fmt.clock(t.start_ms, true)),
-      h("a", { class: "btn act", href: `#/compare/${t.trace_id}` }, t.error || t.severity >= 2 ? "Where did it go wrong?" : "Compare with a healthy run")),
+      h("button", { class: "btn act", type: "button", title: "Save everything recorded about this run as a JSON file", onclick: () => download(`run-${t.trace_id}.json`, data) }, "Download"),
+      h("a", { class: "btn", href: `#/compare/${t.trace_id}` }, t.error || t.severity >= 2 ? "Where did it go wrong?" : "Compare with a healthy run")),
     h("div", { class: "facts" },
       h("div", null, h("label", null, "Outcome"), h("span", { style: `color:var(${t.error ? "--bad" : t.severity >= 2 ? "--warn" : "--good"});font-family:var(--sans)` }, t.error ? "Failed" : t.severity >= 2 ? "Problem found" : "Healthy")),
       h("div", null, h("label", null, "Duration"), h("span", null, fmt.ms(t.duration_ms))),
