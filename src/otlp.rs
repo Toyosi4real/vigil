@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const TEXT_LIMIT: usize = 32 * 1024;
+/// OTLP's ids are 32 and 16 characters. Anything much longer is not an id.
+const LONGEST_ID: usize = 128;
 
 fn text(value: &Value) -> Option<String> {
     // An OTLP attribute value is an object with exactly one typed field.
@@ -100,6 +102,12 @@ fn exception(events: Option<&Value>) -> Option<String> {
     })
 }
 
+/// An id as OTLP sends one, in lower case so that ids compare equal. An id of nothing but zeros is the standard's way
+/// of saying there is none: taken as one, every such span would pile up in a single run.
+fn id(raw: &Value, name: &str) -> Option<String> {
+    raw.get(name).and_then(Value::as_str).filter(|id| id.bytes().any(|b| b != b'0') && id.len() <= LONGEST_ID).map(str::to_lowercase)
+}
+
 /// Turns an `ExportTraceServiceRequest` into spans. Spans without a trace id, a span id or a start time are skipped
 /// and counted: a span dated to 1970 would sit outside every time range, held and never shown.
 pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
@@ -110,13 +118,11 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
         let service = resource_attrs.get("service.name").cloned().unwrap_or_else(|| "unknown".into());
         for scope in resource.get("scopeSpans").and_then(Value::as_array).into_iter().flatten() {
             for raw in scope.get("spans").and_then(Value::as_array).into_iter().flatten() {
-                let trace_id = raw.get("traceId").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                let span_id = raw.get("spanId").and_then(Value::as_str).unwrap_or("").to_lowercase();
                 let start_ns = number(raw.get("startTimeUnixNano"));
-                if trace_id.is_empty() || span_id.is_empty() || start_ns == 0 {
+                let (Some(trace_id), Some(span_id), true) = (id(raw, "traceId"), id(raw, "spanId"), start_ns > 0) else {
                     skipped += 1;
                     continue;
-                }
+                };
                 let mut attrs = attributes(raw.get("attributes"));
                 let name = raw.get("name").and_then(Value::as_str).unwrap_or("span").to_string();
                 let operation = take(&mut attrs, &["gen_ai.operation.name"]);
@@ -153,7 +159,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                         .unwrap_or_else(|| "error".into())
                 }).map(clip);
                 let end_ns = number(raw.get("endTimeUnixNano")).max(start_ns);
-                let parent_id = raw.get("parentSpanId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_lowercase);
+                let parent_id = id(raw, "parentSpanId");
                 let amount = |attrs: &mut BTreeMap<String, String>, keys: &[&str]| take(attrs, keys).and_then(|v| v.parse::<f64>().ok()).map(|v| v.max(0.0) as u64).unwrap_or(0);
                 let input_tokens = amount(&mut attrs, &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt"]);
                 let output_tokens = amount(&mut attrs, &["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"]);
@@ -315,6 +321,15 @@ mod tests {
         let (spans, skipped) = parse(&request(json!({ "name": "orphan" }))).unwrap();
         assert!(spans.is_empty());
         assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn ids_of_nothing_but_zeros_count_as_missing() {
+        let read = |trace: &str, span: &str, parent: &str| parse(&request(json!({ "traceId": trace, "spanId": span, "parentSpanId": parent, "startTimeUnixNano": 5 }))).unwrap();
+        let zeros = "0".repeat(32);
+        assert_eq!((read(&zeros, "01", "").1, read("ab", &zeros[..16], "").1, read(&"a".repeat(129), "01", "").1), (1, 1, 1));
+        let (spans, skipped) = read("ab00", "01", &zeros[..16]);
+        assert_eq!((spans[0].parent_id.as_deref(), skipped), (None, 0), "a span whose parent is all zeros is the top of its run");
     }
 
     #[test]
