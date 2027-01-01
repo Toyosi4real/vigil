@@ -352,10 +352,13 @@ async function traces() {
     : empty("No runs in this period", state.service ? `${state.service} has not run in it. Try a wider time range, or all agents.` : "Try a wider time range.");
   if (issue) document.getElementById("title").textContent = data.issue ? data.issue.title : "Runs with this issue";
   state.fresh.clear();
+  const failed = h("div");
   return [
+    failed,
     issue && h("div", { class: "crumbs" }, h("a", { href: "#/issues" }, "Issues"), h("span", null, "›"),
       data.issue ? [h("span", null, h("i", { class: `dot s${data.issue.severity}` }), `${data.issue.resolved ? "Resolved" : severityWord[data.issue.severity]} · ${data.issue.service} · every run held with this issue`)] : h("span", null, "Runs with this issue"),
-      h("a", { href: "#/traces" }, "Show all runs")),
+      h("a", { href: "#/traces" }, "Show all runs"),
+      data.issue && h("button", { class: "btn act", type: "button", onclick: (event) => settle({ ...data.issue, fingerprint: issue }, event.currentTarget, failed) }, data.issue.resolved ? "Reopen" : "Mark resolved")),
     h("div", { class: "card" },
       h("div", { class: "filters" }, search, h("div", { class: "seg", role: "group", "aria-label": "Outcome" }, statuses.map(([value, label]) => h("button", { class: f.status === value ? "on" : "", "aria-pressed": String(f.status === value), onclick: () => { f.status = value; rerun(); } }, label))), model, slow,
         h("span", { class: "count num" }, data.more ? `first ${whole(data.traces.length)}${data.matched <= 2000 ? ` of ${fmt.count(data.matched)}` : data.traces.length < 2000 ? " of 2,000+" : ""}` : `${fmt.count(data.matched)} ${data.matched === 1 ? "run" : "runs"}`)),
@@ -588,25 +591,28 @@ async function comparison(arg) {
   ];
 }
 
+// Marks an issue resolved, or open again. What goes wrong is put into `failed`.
+async function settle(issue, button, failed) {
+  // Marked busy and not disabled, which would take the keyboard's focus off it.
+  if (button.getAttribute("aria-disabled")) return;
+  button.setAttribute("aria-disabled", "true");
+  try {
+    const response = await reach("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) });
+    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `${response.status} from the server`);
+    render();
+    refreshMeta(); // the sidebar counts the open issues of every agent
+  } catch (error) {
+    button.removeAttribute("aria-disabled");
+    failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message}. Nothing was changed.`));
+  }
+}
+
 async function issues() {
   const data = await api("issues", { status: state.tab, service: state.service });
   const colour = (severity) => css(severity >= 3 ? "--bad" : severity === 2 ? "--warn" : "--ink-3");
   // A change that did not go through is said so, in place: the list must not look as if it had.
   const failed = h("div");
-  const act = async (issue, button) => {
-    // Marked busy and not disabled, which would take the keyboard's focus off it.
-    if (button.getAttribute("aria-disabled")) return;
-    button.setAttribute("aria-disabled", "true");
-    try {
-      const response = await reach("/api/issues/resolve", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fingerprint: issue.fingerprint, resolved: !issue.resolved }) });
-      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `${response.status} from the server`);
-      render();
-      refreshMeta(); // the sidebar counts the open issues of every agent
-    } catch (error) {
-      button.removeAttribute("aria-disabled");
-      failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message}. Nothing was changed.`));
-    }
-  };
+  const act = (issue, button) => settle(issue, button, failed);
   // Narrows the list as it is typed, without asking the server again. What is typed stays through a live redraw.
   const rows = new Map();
   const none = h("div", { hidden: true }, empty("No issue matches", "Nothing in this list has that in its title, error or agent."));
