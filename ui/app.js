@@ -1,7 +1,7 @@
 // Vigil's dashboard. No framework and no build step: the Rust binary serves this file as it is.
 // Everything that came from a trace is written with textContent, never as HTML.
 
-const state = { range: "24h", service: "", page: "overview", arg: "", tab: "open", filters: null, limit: 100, selected: null, meta: null, fresh: new Set() };
+const state = { range: "24h", service: "", page: "overview", arg: "", tab: "open", filters: null, limit: 100, selected: null, meta: null, fresh: new Set(), seek: "" };
 const view = document.getElementById("view");
 const tip = document.getElementById("tip");
 const SVG = "http://www.w3.org/2000/svg";
@@ -607,16 +607,27 @@ async function issues() {
       failed.replaceChildren(h("div", { class: "note err", role: "alert", style: "margin-bottom:12px" }, h("b", null, `Could not ${issue.resolved ? "reopen" : "mark as resolved"}: ${issue.title}`), `${error.message}. Nothing was changed.`));
     }
   };
+  // Narrows the list as it is typed, without asking the server again. What is typed stays through a live redraw.
+  const rows = new Map();
+  const none = h("div", { hidden: true }, empty("No issue matches", "Nothing in this list has that in its title, error or agent."));
+  const narrow = () => {
+    const words = state.seek.trim().toLowerCase();
+    for (const [issue, row] of rows) row.hidden = !`${issue.title} ${issue.detail} ${issue.service} ${severityWord[issue.severity]}`.toLowerCase().includes(words);
+    none.hidden = !rows.size || [...rows.values()].some((row) => !row.hidden);
+  };
+  const seek = h("input", { type: "search", placeholder: "Filter by title, error or agent", "aria-label": "Filter issues", value: state.seek });
+  seek.addEventListener("input", () => { state.seek = seek.value; narrow(); });
+  queueMicrotask(narrow);
   return [failed, h("div", { class: "card" },
-    h("div", { class: "tabs" }, [["open", "Open", data.open], ["resolved", "Resolved", data.resolved]].map(([key, label, count]) => h("button", { class: state.tab === key ? "on" : "", "aria-pressed": String(state.tab === key), onclick: () => { state.tab = key; render(); } }, label, h("span", null, count)))),
-    data.issues.length ? data.issues.map((issue) => h("div", { class: "issue" },
+    h("div", { class: "tabs" }, [["open", "Open", data.open], ["resolved", "Resolved", data.resolved]].map(([key, label, count]) => h("button", { class: state.tab === key ? "on" : "", "aria-pressed": String(state.tab === key), onclick: () => { state.tab = key; render(); } }, label, h("span", null, count))), (data.issues.length > 5 || state.seek) && seek),
+    data.issues.length ? [none, data.issues.map((issue) => { const row = h("div", { class: "issue" },
       h("div", { style: "min-width:0" },
         h("h3", null, h("i", { class: `dot s${issue.severity}` }), h("span", null, issue.title)),
         h("p", null, issue.detail),
         h("div", { class: "meta" }, h("span", { class: `tag s${issue.severity}` }, severityWord[issue.severity]), h("span", null, issue.service), h("span", { class: "num" }, `${fmt.count(issue.count)} ${issue.count === 1 ? "run" : "runs"}`), h("span", null, `first ${fmt.ago(issue.first_seen_ms)}`), h("span", null, `last ${fmt.ago(issue.last_seen_ms)}`),
           h("a", { href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}` }, "See the runs"), issue.samples[0] && h("a", { href: `#/traces/${issue.samples[0]}` }, "Open the latest"), issue.samples[0] && h("a", { href: `#/compare/${issue.samples[0]}` }, "Where did it go wrong?"))),
       trend(issue.trend, colour(issue.severity)),
-      h("button", { class: "btn", type: "button", "data-key": issue.fingerprint, onclick: (event) => act(issue, event.currentTarget) }, issue.resolved ? "Reopen" : "Mark resolved")))
+      h("button", { class: "btn", type: "button", "data-key": issue.fingerprint, onclick: (event) => act(issue, event.currentTarget) }, issue.resolved ? "Reopen" : "Mark resolved")); rows.set(issue, row); return row; })]
       : empty(state.tab === "open" ? "No open issues" : "Nothing resolved yet", state.tab === "open" ? "Vigil has not found a problem in the runs it holds." : "Issues you mark resolved are listed here, and reopen by themselves if they happen again."))];
 }
 
@@ -975,7 +986,7 @@ function keepFocus(was, quiet) {
     const next = like().filter(same)[at] || (!quiet && was.tagName === "BUTTON" && like().filter(alike).slice(0, place + 1).pop());
     if (!next) return;
     next.focus({ preventScroll: true });
-    if (was.type === "search" && state.page === "traces") { next.value = was.value; next.setSelectionRange(was.selectionStart, was.selectionEnd); }
+    if (was.type === "search" && ["traces", "issues"].includes(state.page)) { next.value = was.value; next.setSelectionRange(was.selectionStart, was.selectionEnd); }
   };
 }
 async function render(quiet) {
@@ -1073,7 +1084,7 @@ addEventListener("hashchange", route);
 // "/" goes to the search box, as on most sites with one. Not while something is being typed.
 addEventListener("keydown", (event) => {
   if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, select, textarea")) return;
-  const box = view.querySelector('.filters input[type="search"]');
+  const box = view.querySelector(':is(.filters, .tabs) input[type="search"]');
   if (box) { event.preventDefault(); box.select(); box.focus(); }
 });
 // The address after the # is the page, so the link past the sidebar moves the focus itself instead of changing it.

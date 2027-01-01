@@ -136,6 +136,7 @@ td .sub { display: block; color: var(--ink-3); font-size: 12px; font-weight: 400
 .btn:hover { border-color: var(--accent); color: var(--accent); }
 .tabs { display: flex; gap: 4px; padding: 10px 12px 0; border-bottom: 1px solid var(--line); }
 .tabs button { border: 0; background: none; padding: 8px 12px 11px; color: var(--ink-3); font-weight: 600; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs input { margin: 0 2px 8px auto; width: 260px; } .issue[hidden] { display: none; }
 .tabs button.on { color: var(--ink); border-color: var(--accent); }
 .tabs button span { font: 500 11.5px var(--mono); color: var(--ink-3); margin-left: 6px; }
 
@@ -334,7 +335,7 @@ tr.fresh td { animation: fresh 1.6s ease; }
   nav { grid-auto-flow: column; } .side-foot { margin: 0 0 0 auto; padding: 0; }
   main { padding: 0 14px 40px; } .top { flex-wrap: wrap; position: static; } .controls { flex-wrap: wrap; width: 100%; } .controls select { flex: 1; min-width: 150px; } .seg button { padding: 5px 8px; }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .issue { grid-template-columns: minmax(0, 1fr); } .issue h3 { align-items: baseline; } .issue h3 span { white-space: normal; overflow-wrap: anywhere; } .trend { display: none; }
+  .tabs { flex-wrap: wrap; } .tabs input { width: 100%; margin: 4px 0 10px; } .issue { grid-template-columns: minmax(0, 1fr); } .issue h3 { align-items: baseline; } .issue h3 span { white-space: normal; overflow-wrap: anywhere; } .trend { display: none; }
   /* Seven columns do not fit: each run becomes two lines, its name and when it started above its figures. */
   table.runs, table.runs tbody { display: block; } table.runs thead { display: none; }
   table.runs tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 11px 14px; border-bottom: 1px solid var(--line); } table.runs tr:last-child { border-bottom: 0; }
