@@ -1,7 +1,7 @@
 //! The HTTP surface: OTLP ingest, the query API the dashboard reads, a live event stream, and the dashboard itself.
 
 use crate::compare;
-use crate::engine::{now_ns, Engine, Issue, Trace};
+use crate::engine::{now_ns, Engine, Inner, Issue, Trace};
 use crate::hist::Histogram;
 use crate::inflate::{self, Trouble};
 use crate::model::Summary;
@@ -319,6 +319,16 @@ async fn traces(State(app): Shared, Query(params): Params) -> Response {
     let from = now.saturating_sub(span_of(params.get("range")));
     let limit = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).clamp(1, 500);
     // Where the last page ended. A start time alone cannot say that: several runs may have started in the same millisecond.
+    let by: Option<fn(&Summary) -> f64> = match params.get("sort").map(String::as_str) {
+        Some("duration") => Some(|s| s.duration_ms),
+        Some("tokens") => Some(|s| (s.input_tokens + s.output_tokens) as f64),
+        Some("cost") => Some(|s| s.cost),
+        None | Some("" | "started") => None,
+        Some(_) => return problem(StatusCode::BAD_REQUEST, "`sort` must be started, duration, tokens or cost"),
+    };
+    if let Some(by) = by {
+        return largest(&app.engine.inner.read().unwrap(), &params, from, limit, by);
+    }
     let after: Option<(u64, String)> = match params.get("cursor").filter(|c| !c.is_empty()) {
         Some(text) => match text.split_once('-').and_then(|(start, id)| Some((start.parse().ok()?, id.to_string()))) {
             Some(key) => Some(key),
@@ -327,11 +337,7 @@ async fn traces(State(app): Shared, Query(params): Params) -> Response {
         None => None,
     };
     let before = params.get("before").and_then(|v| v.parse::<u64>().ok()).map(|ms| ms.saturating_mul(1_000_000)).unwrap_or(u64::MAX);
-    let needle = params.get("q").map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let model = params.get("model").filter(|m| !m.is_empty());
-    let status = params.get("status").map(String::as_str).unwrap_or("all");
-    let min_ms = params.get("min_ms").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-    let issue = params.get("issue").filter(|i| !i.is_empty());
+    let passes = filter(&params);
     let inner = app.engine.inner.read().unwrap();
     let mut rows = Vec::new();
     let mut matched = 0usize;
@@ -343,27 +349,58 @@ async fn traces(State(app): Shared, Query(params): Params) -> Response {
             break;
         }
         let Some(trace) = inner.traces.get(id) else { continue };
-        let s = &trace.summary;
-        let keep = matches_service(s, &params)
-            && model.map(|m| s.models.contains(m)).unwrap_or(true)
-            && s.duration_ms >= min_ms
-            && match status { "error" => s.error, "flagged" => s.severity >= 2, "ok" => !s.error && s.severity < 2, _ => true }
-            && issue.map(|print| trace.findings.iter().any(|f| &f.fingerprint == print)).unwrap_or(true)
-            && needle.as_ref().map(|q| matches_text(trace, q)).unwrap_or(true);
-        if !keep {
+        if !passes(trace) {
             continue;
         }
         matched += 1;
         if rows.len() < limit {
-            rows.push(summary_json(s));
+            rows.push(summary_json(&trace.summary));
             last = Some(key);
         } else if matched > limit + 2_000 {
             break; // enough to say "more than"
         }
     }
     let next = last.filter(|_| matched > limit).map(|(start, id)| format!("{start}-{id}"));
-    let mut answer = json!({ "traces": rows, "matched": matched, "more": matched > limit, "next": next });
-    if let Some(print) = issue {
+    page(&inner, &params, json!({ "traces": rows, "matched": matched, "more": matched > limit, "next": next }))
+}
+
+/// The filters of the list of runs, as one test.
+fn filter(params: &HashMap<String, String>) -> impl Fn(&Trace) -> bool + '_ {
+    let needle = params.get("q").map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    let model = params.get("model").filter(|m| !m.is_empty());
+    let status = params.get("status").map(String::as_str).unwrap_or("all");
+    let min_ms = params.get("min_ms").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let issue = params.get("issue").filter(|i| !i.is_empty());
+    move |trace| {
+        let s = &trace.summary;
+        matches_service(s, params)
+            && model.map(|m| s.models.contains(m)).unwrap_or(true)
+            && s.duration_ms >= min_ms
+            && match status { "error" => s.error, "flagged" => s.severity >= 2, "ok" => !s.error && s.severity < 2, _ => true }
+            && issue.map(|print| trace.findings.iter().any(|f| &f.fingerprint == print)).unwrap_or(true)
+            && needle.as_ref().map(|q| matches_text(trace, q)).unwrap_or(true)
+    }
+}
+
+/// The runs since `from` that pass the filters, largest first by one of their figures and newest first among equals.
+/// The cursor counts the runs already given.
+fn largest(inner: &Inner, params: &HashMap<String, String>, from: u64, limit: usize, by: fn(&Summary) -> f64) -> Response {
+    let skip = match params.get("cursor").filter(|c| !c.is_empty()).map(|c| c.parse::<usize>()) {
+        Some(Ok(skip)) => skip,
+        Some(Err(_)) => return problem(StatusCode::BAD_REQUEST, "`cursor` must be the `next` of an earlier answer"),
+        None => 0,
+    };
+    let passes = filter(params);
+    let mut found: Vec<&Summary> = inner.order.range((from, String::new())..).rev().filter_map(|(_, id)| inner.traces.get(id)).filter(|trace| passes(trace)).map(|trace| &trace.summary).collect();
+    found.sort_by(|a, b| by(b).total_cmp(&by(a)));
+    let rows: Vec<Value> = found.iter().skip(skip).take(limit).map(|s| summary_json(s)).collect();
+    let end = skip + rows.len();
+    let more = end < found.len();
+    page(inner, params, json!({ "traces": rows, "matched": found.len(), "more": more, "next": more.then(|| end.to_string()) }))
+}
+
+fn page(inner: &Inner, params: &HashMap<String, String>, mut answer: Value) -> Response {
+    if let Some(print) = params.get("issue").filter(|i| !i.is_empty()) {
         // Which issue the list is of, or null when no run held has it any more.
         answer["issue"] = inner.issues.get(print).map(|i| json!({ "title": i.title, "severity": i.severity, "service": i.service, "resolved": i.resolved, "count": i.count })).unwrap_or(Value::Null);
     }
@@ -903,6 +940,28 @@ mod tests {
             let (code, answer) = call(method, format!("{base}{path}"), &[], body).await;
             assert!(code == status && answer["error"].as_str().is_some_and(|error| error.contains(said)), "{method} {path}: {code} {answer}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_can_be_listed_by_their_largest_figure_a_page_at_a_time() {
+        use crate::admin::tests::{call, serve};
+        use crate::engine::tests::span;
+        use crate::model::{Kind, Span};
+        let (base, dir, engine) = serve("sorted", None, None).await;
+        let now = now_ns();
+        for (n, ms) in [30u64, 10, 50, 20, 50].into_iter().enumerate() {
+            let at = now - 1_000_000_000 + n as u64;
+            engine.ingest(vec![Span { end_ns: at + ms * 1_000_000, ..span(&format!("t{n}"), "1", None, Kind::Agent, at) }]).unwrap();
+        }
+        let ask = |query: String| { let url = format!("{base}/api/traces?range=1h{query}"); async move { call("GET", url, &[], None).await } };
+        let ids = |answer: &Value| answer["traces"].as_array().unwrap().iter().map(|t| t["trace_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (_, first) = ask("&sort=duration&limit=3".into()).await;
+        assert_eq!((ids(&first), &first["matched"], &first["more"]), (vec!["t4".into(), "t2".into(), "t0".into()], &json!(5), &json!(true)));
+        let (_, second) = ask(format!("&sort=duration&limit=3&cursor={}", first["next"].as_str().unwrap())).await;
+        assert_eq!((ids(&second), &second["next"]), (vec!["t3".into(), "t1".into()], &Value::Null));
+        assert_eq!(ids(&ask("&sort=started".into()).await.1)[0], "t4");
+        assert_eq!((ask("&sort=name".into()).await.0, ask("&sort=cost&cursor=x-y".into()).await.0), (400, 400));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -280,12 +280,14 @@ async function overview() {
 // The filters of the Runs page live in its address, so that a reload, a bookmark, a shared link and the back button keep them.
 const statuses = [["all", "All"], ["flagged", "Problem found"], ["error", "Failed"], ["ok", "Healthy"]];
 const durations = [["", "Any duration"], ["5000", "Over 5 s"], ["15000", "Over 15 s"], ["30000", "Over 30 s"], ["60000", "Over 1 min"]];
-const noFilters = { q: "", status: "all", model: "", min_ms: "" };
+const noFilters = { q: "", status: "all", model: "", min_ms: "", sort: "" };
+const sorts = { "": "Started", duration: "Duration", tokens: "Tokens", cost: "Cost" };
 function readFilters(query) {
   const given = { ...noFilters, ...Object.fromEntries([...new URLSearchParams(query)].filter(([key]) => key in noFilters)) };
   // A value no control offers would filter the list with nothing on the page to show it.
   if (!statuses.some(([value]) => value === given.status)) given.status = "all";
   if (!durations.some(([value]) => value === given.min_ms)) given.min_ms = "";
+  if (!(given.sort in sorts)) given.sort = "";
   return given;
 }
 function runsHref(arg = "") {
@@ -299,7 +301,7 @@ async function traces() {
   state.meta ??= await api("meta");
   const issue = state.arg.startsWith("issue=") ? decodeURIComponent(state.arg.slice(6)) : "";
   // The runs of an issue are all of them: one last seen on Monday would otherwise list nothing under "last 24 hours", or under another agent.
-  const query = { range: issue ? "10000d" : state.range, service: issue ? "" : state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, issue };
+  const query = { range: issue ? "10000d" : state.range, service: issue ? "" : state.service, q: f.q, status: f.status, model: f.model, min_ms: f.min_ms, sort: f.sort, issue };
   // The server gives at most 500 at a time; a longer list is read page by page, each starting where the last one ended.
   const data = await api("traces", { ...query, limit: Math.min(500, state.limit) });
   while (data.next && data.traces.length < state.limit) {
@@ -307,7 +309,7 @@ async function traces() {
     data.traces.push(...page.traces);
     Object.assign(data, { more: page.more, next: page.next });
   }
-  const filtered = Object.keys(noFilters).some((key) => f[key] !== noFilters[key]);
+  const filtered = Object.keys(noFilters).some((key) => key !== "sort" && f[key] !== noFilters[key]);
   const longest = Math.max(1, ...data.traces.map((t) => t.duration_ms));
   const rerun = () => { state.limit = 100; history.replaceState(null, "", runsHref(state.arg)); render(); };
   const search = h("input", { type: "search", placeholder: "Search by name, agent, model, id, error or finding", value: f.q, "aria-label": "Search runs" });
@@ -315,8 +317,10 @@ async function traces() {
   const models = state.meta.models.includes(f.model) || !f.model ? state.meta.models : [f.model, ...state.meta.models];
   const model = h("select", { "aria-label": "Model", onchange: (e) => { f.model = e.target.value; rerun(); } }, h("option", { value: "" }, "Any model"), models.map((m) => h("option", { value: m, selected: m === f.model }, m)));
   const slow = h("select", { "aria-label": "Minimum duration", onchange: (e) => { f.min_ms = e.target.value; rerun(); } }, durations.map(([v, label]) => h("option", { value: v, selected: v === f.min_ms }, label)));
+  // A heading that puts the largest first when pressed. Started, the newest first, is how the list comes.
+  const sorting = (key, cls) => h("th", { class: cls, "aria-sort": f.sort === key ? "descending" : null }, h("button", { class: "sort", type: "button", title: key ? "Largest first" : "Newest first", onclick: () => { f.sort = key; rerun(); } }, sorts[key]));
   const body = data.traces.length ? h("table", null,
-    h("thead", null, h("tr", null, h("th", null, "Run"), h("th", null, "Started"), h("th", null, "Duration"), h("th", { class: "r" }, "Steps"), h("th", { class: "r" }, "Tokens"), h("th", { class: "r" }, "Cost"), h("th", null, "Found"))),
+    h("thead", null, h("tr", null, h("th", null, "Run"), sorting(""), sorting("duration"), h("th", { class: "r", title: "Model calls · tool calls" }, "Steps"), sorting("tokens", "r"), sorting("cost", "r"), h("th", null, "Found"))),
     h("tbody", null, data.traces.map((t) => h("tr", { class: "link" + (state.fresh.has(t.trace_id) ? " fresh" : ""), onclick: (event) => { if (!event.target.closest("a")) go("traces", t.trace_id); } },
       h("td", { class: "name" }, statusDot(t), h("a", { href: `#/traces/${t.trace_id}` }, shortName(t.name)), h("span", { class: "sub", style: "margin-left:18px" }, t.error_message || t.models.join(", ") || t.service)),
       h("td", { title: fmt.clock(t.start_ms, true) }, fmt.ago(t.start_ms)),
@@ -325,7 +329,7 @@ async function traces() {
       h("td", { class: "r num" }, fmt.count(t.input_tokens + t.output_tokens)),
       h("td", { class: "r num" }, spent(t)),
       h("td", null, t.findings ? [h("span", { class: `tag s${t.severity}` }, foundWord[t.worst] || "Problem"), t.findings > 1 && h("span", { class: "also", title: several(t.findings, "finding", "findings") }, `+${t.findings - 1}`)] : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")
-    : filtered ? [empty("No runs match", issue ? "No run with this issue passes the filters." : "Try a wider time range or fewer filters."), h("div", { class: "after" }, h("button", { class: "btn", type: "button", onclick: () => { Object.assign(f, noFilters); rerun(); } }, "Clear the filters"))]
+    : filtered ? [empty("No runs match", issue ? "No run with this issue passes the filters." : "Try a wider time range or fewer filters."), h("div", { class: "after" }, h("button", { class: "btn", type: "button", onclick: () => { Object.assign(f, noFilters, { sort: f.sort }); rerun(); } }, "Clear the filters"))]
     : empty("No runs in this period", state.service ? `${state.service} has not run in it. Try a wider time range, or all agents.` : "Try a wider time range.");
   if (issue) document.getElementById("title").textContent = data.issue ? data.issue.title : "Runs with this issue";
   state.fresh.clear();
