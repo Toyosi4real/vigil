@@ -132,6 +132,22 @@ fn exception(events: Option<&Value>) -> Option<String> {
     })
 }
 
+/// Brings in the prompt and the answer where they were recorded on the span's events, as the GenAI conventions have had
+/// it in one version or another (`gen_ai.content.prompt`, `gen_ai.client.inference.operation.details`). What the span
+/// itself says comes first.
+fn recorded_on_events(events: Option<&Value>, attrs: &mut BTreeMap<String, String>) {
+    for event in events.and_then(Value::as_array).into_iter().flatten() {
+        if !event.get("name").and_then(Value::as_str).is_some_and(|name| name.starts_with("gen_ai.")) {
+            continue;
+        }
+        for (key, value) in attributes(event.get("attributes")) {
+            if matches!(key.as_str(), "gen_ai.prompt" | "gen_ai.completion" | "gen_ai.input.messages" | "gen_ai.output.messages") {
+                attrs.entry(key).or_insert(value);
+            }
+        }
+    }
+}
+
 /// An id as OTLP sends one, in lower case so that ids compare equal. An id of nothing but zeros is the standard's way
 /// of saying there is none: taken as one, every such span would pile up in a single run.
 fn id(raw: &Value, name: &str) -> Option<String> {
@@ -154,6 +170,7 @@ pub fn parse(body: &Value) -> Result<(Vec<Span>, usize), String> {
                     continue;
                 };
                 let mut attrs = attributes(raw.get("attributes"));
+                recorded_on_events(raw.get("events"), &mut attrs);
                 let name = raw.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).unwrap_or("span").to_string();
                 let operation = take(&mut attrs, &["gen_ai.operation.name"]);
                 // OpenInference says what a span is in one attribute of its own, in capitals.
@@ -493,5 +510,15 @@ mod tests {
         for text in [span.input.as_deref().unwrap(), &span.attrs["llm.input_messages"]] {
             assert!(text.len() < 33_000 && text.ends_with("[truncated]"));
         }
+    }
+
+    #[test]
+    fn messages_recorded_on_events_become_the_call_s_input_and_output() {
+        let event = |name: &str, key: &str, text: &str| json!({ "name": name, "attributes": [{ "key": key, "value": { "stringValue": text } }] });
+        let read = |attributes: Value, events: Value| parse(&request(json!({ "traceId": "aa", "spanId": "bb", "startTimeUnixNano": 10, "attributes": attributes, "events": events }))).unwrap().0.remove(0);
+        let span = read(json!([]), json!([event("gen_ai.content.prompt", "gen_ai.prompt", "[1]"), event("gen_ai.content.completion", "gen_ai.completion", "[2]"), event("cache.miss", "gen_ai.prompt", "no")]));
+        assert_eq!((span.input.as_deref(), span.output.as_deref()), (Some("[1]"), Some("[2]")));
+        let own = json!([{ "key": "gen_ai.input.messages", "value": { "stringValue": "mine" } }]);
+        assert_eq!(read(own, json!([event("gen_ai.client.inference.operation.details", "gen_ai.input.messages", "theirs")])).input.as_deref(), Some("mine"));
     }
 }
