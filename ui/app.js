@@ -89,6 +89,33 @@ function copyId(id) {
   return button;
 }
 
+// The messages in a recorded input or output, each as who said it and what, or null where it is not a list of messages.
+// Providers and SDKs wrap them differently: plain text, parts with a type, tool calls beside or among them.
+function conversation(text) {
+  let value;
+  try { value = JSON.parse(text); } catch { return null; }
+  if (value && Array.isArray(value.messages)) value = value.messages;
+  if (!Array.isArray(value) || !value.length || !value.every((m) => m && typeof m === "object" && !Array.isArray(m) && ("role" in m || "content" in m || "parts" in m))) return null;
+  const say = (part) => part == null ? "" : typeof part === "string" ? part : typeof part !== "object" ? String(part)
+    : Array.isArray(part) ? part.map(say).filter(Boolean).join("\n\n")
+    : typeof part.text === "string" ? part.text : part.type === "text" && typeof part.content === "string" ? part.content
+    : part.function?.name ? `${part.function.name}(${say(part.function.arguments)})`
+    : part.name && ("arguments" in part || "input" in part) ? `${part.name}(${say(part.arguments ?? part.input)})`
+    : JSON.stringify(part, null, 2);
+  return value.map((m) => [String(m.role || "assistant"), [say(m.content), say(m.parts), say(m.tool_calls)].filter(Boolean).join("\n\n") || "(nothing)"]);
+}
+// Messages as a conversation, with a way back to the text as it was recorded.
+function messages(title, text) {
+  const said = conversation(text);
+  if (!said) return recorded(title, text);
+  const talk = h("div", { class: "talk", tabindex: 0, role: "group", "aria-label": title }, said.map(([who, what]) => h("div", { class: `said ${who === "user" || who === "assistant" ? who : ""}` }, h("b", null, who), h("p", null, what))));
+  const raw = h("pre", { hidden: true, tabindex: 0, "aria-label": `${title}, as recorded` }, pretty(text));
+  const flip = h("button", { class: "linkish", type: "button", "aria-pressed": "false", onclick: () => { talk.hidden = raw.hidden; raw.hidden = !raw.hidden; flip.setAttribute("aria-pressed", String(!raw.hidden)); } }, "As recorded");
+  const [heading, body] = recorded(title, text, h("div", null, talk, raw));
+  heading.lastChild.before(flip);
+  return [heading, body];
+}
+
 // A block of recorded text with its heading, and a button that copies it as it was recorded.
 function recorded(title, text, body) {
   const button = h("button", { class: "linkish", type: "button", "aria-label": `Copy: ${title}` }, "Copy");
@@ -361,8 +388,8 @@ async function traceDetail(id) {
           fact("Started", "+" + fmt.ms(span.offset_us / 1000)), fact("Took", fmt.ms(span.duration_us / 1000)), fact("Model", span.model), fact("Tool", span.tool),
           span.kind === "llm" && [fact("Tokens in", span.input_tokens.toLocaleString("en-US") + cacheWords(span)), fact("Tokens out", span.output_tokens.toLocaleString("en-US")), fact("Cost", span.cost == null ? "no price for this model" : fmt.usd(span.cost)), fact("Stopped because", span.finish)]),
         span.tool_args && recorded("Arguments", span.tool_args),
-        span.input && recorded("Input", span.input),
-        span.output && recorded("Output", span.output),
+        span.input && messages("Input", span.input),
+        span.output && messages("Output", span.output),
         span.attrs && [h("h4", null, "Other attributes"), h("dl", null, attrs.filter(([, value]) => !long(value)).map(([key, value]) => fact(key, value))), attrs.filter(([, value]) => long(value)).map(([key, value]) => recorded(key, value))]));
     if (scroll) rows.get(spanId)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };

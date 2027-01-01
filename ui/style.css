@@ -173,6 +173,13 @@ td .sub { display: block; color: var(--ink-3); font-size: 12px; font-weight: 400
 .inspect dl:empty { display: none; }
 .inspect h4 { overflow-wrap: anywhere; display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin: 16px 0 6px; font-size: 11.5px; font-weight: 600; color: var(--ink-3); text-transform: none; }
 pre { margin: 0; padding: 10px 12px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--line); font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; color: var(--ink-2); }
+pre[hidden], .talk[hidden] { display: none; }
+.inspect h4 .linkish:first-of-type { margin-left: auto; } .linkish[aria-pressed="true"] { text-decoration: underline; }
+.talk { display: grid; gap: 8px; max-height: 380px; overflow: auto; }
+.said { padding: 9px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel-2); }
+.said.assistant { background: var(--accent-soft); border-color: transparent; }
+.said b { display: block; margin-bottom: 2px; font-size: 11.5px; font-weight: 600; color: var(--ink-3); } .said b::first-letter { text-transform: uppercase; }
+.said p { font-size: 13px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
 pre.err { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
 
 /* Run comparison */
