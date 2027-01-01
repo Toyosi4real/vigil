@@ -974,9 +974,12 @@ const live = document.getElementById("live");
 const redraw = throttle(() => { if (!(state.page === "traces" && state.arg && !state.arg.startsWith("issue=")) && state.page !== "compare" && state.page !== "admin" && !document.hidden && tip.hidden) render(true); refreshMeta(); }, 2500);
 // More steps of the run being looked at: a long run is sent in pieces, and its page follows it, on the same step.
 const grown = throttle(() => { if (state.page === "traces" && state.arg && !state.arg.startsWith("issue=") && !document.hidden && getSelection().isCollapsed) render(true); }, 1500);
+// Brings the page up to date after a time in which nothing was heard. The Admin page looks after itself, and may hold unsaved edits.
+function catchUp() { if (state.page !== "admin" || !drawn) render(true); refreshMeta(); }
+let missed = false;
 function connect() {
   const source = new EventSource("/api/stream");
-  source.onopen = () => { live.classList.add("on"); live.lastElementChild.textContent = "Live"; };
+  source.onopen = () => { live.classList.add("on"); live.lastElementChild.textContent = "Live"; if (missed) catchUp(); missed = false; };
   source.addEventListener("trace", (event) => {
     try {
       const id = JSON.parse(event.data).trace_id;
@@ -985,7 +988,11 @@ function connect() {
     } catch {}
     redraw();
   });
-  source.onerror = () => { live.classList.remove("on"); live.lastElementChild.textContent = "Reconnecting"; };
+  source.onerror = () => {
+    live.classList.remove("on"); live.lastElementChild.textContent = "Reconnecting"; missed = true;
+    // The browser tries again by itself after a dropped connection, but gives up for good on an error page, such as a proxy's while the server restarts.
+    if (source.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+  };
 }
 connect();
 setInterval(() => { if (!document.hidden && state.page !== "traces" && state.page !== "compare" && state.page !== "admin") render(true); }, 30000);
