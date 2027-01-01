@@ -971,7 +971,7 @@ async function render(quiet) {
   const comparing = state.page === "compare" && state.arg;
   if (!detail && !comparing && !state.arg.startsWith("issue=")) document.getElementById("title").textContent = title;
   document.body.dataset.page = detail ? "run" : comparing ? "compare" : state.arg.startsWith("issue=") ? "issue" : pages[state.page] ? state.page : "overview";
-  for (const link of document.querySelectorAll("#nav a")) { const on = link.dataset.page === (comparing ? "traces" : pages[state.page] ? state.page : "overview"); link.classList.toggle("on", on); on ? link.setAttribute("aria-current", "page") : link.removeAttribute("aria-current"); }
+  for (const link of document.querySelectorAll("#nav a")) { const on = link.dataset.page === (comparing ? "traces" : pages[state.page] ? state.page : "overview"); link.classList.toggle("on", on); on ? (link.setAttribute("aria-current", "page"), follow(link)) : link.removeAttribute("aria-current"); }
   try {
     const nodes = detail ? await traceDetail(state.arg) : comparing ? await comparison(state.arg) : await page();
     if (ticket !== drawing) return;
@@ -990,6 +990,11 @@ async function render(quiet) {
     drawn = false;
     view.replaceChildren(h("div", { role: "alert" }, empty("Could not load this page", `${error.message}.${error.away ? " The page comes back by itself once the server answers." : ""}`), h("div", { style: "text-align:center" }, h("button", { class: "btn", type: "button", onclick: () => render() }, "Try again"))));
   }
+}
+// On a phone the pages are a strip that is wider than the screen: the one that is open is brought into it.
+function follow(link) {
+  const side = document.querySelector(".side");
+  if (side.scrollWidth > side.clientWidth) side.scrollTo({ left: link.offsetLeft - (side.clientWidth - link.offsetWidth) / 2 });
 }
 function go(page, arg = "") { location.hash = `#/${page}${arg ? "/" + arg : ""}`; }
 function route() {
