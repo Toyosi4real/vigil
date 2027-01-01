@@ -932,7 +932,7 @@ async function refreshMeta() {
     const select = document.getElementById("service");
     // An agent remembered from an earlier visit may have no runs held any more; a filter nobody can see or clear helps no one.
     if (state.service && !meta.services.includes(state.service)) { state.service = ""; localStorage.removeItem("vigil-agent"); select.value = ""; render(true); }
-    if (select.options.length !== meta.services.length + 1) select.replaceChildren(h("option", { value: "" }, "All agents"), ...meta.services.map((name) => h("option", { value: name, selected: name === state.service }, name)));
+    if ([...select.options].slice(1).map((option) => option.value).join("\n") !== meta.services.join("\n")) select.replaceChildren(h("option", { value: "" }, "All agents"), ...meta.services.map((name) => h("option", { value: name, selected: name === state.service }, name)));
     document.getElementById("store").replaceChildren(
       h("div", null, h("span", null, "Runs held"), h("span", null, fmt.count(meta.traces))), h("div", null, h("span", null, "Steps"), h("span", null, fmt.count(meta.spans))), h("div", null, h("span", null, "On disk"), h("span", null, fmt.bytes(meta.disk_bytes))), h("div", null, h("span", null, "Version"), h("span", null, meta.version)));
     const open = await api("issues", { status: "open" });
