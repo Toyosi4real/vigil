@@ -149,6 +149,8 @@ fn main() {
 fn serve(mut args: Args) -> Result<(), String> {
     let port: u16 = args.number("--port", 4319)?;
     let host = args.value("--host")?.unwrap_or_else(|| "127.0.0.1".into());
+    // An IPv6 address may be given in the brackets it wears in a URL; to bind it they must come off.
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).map(str::to_string).unwrap_or(host);
     let dir = PathBuf::from(args.value("--data")?.unwrap_or_else(|| "vigil-data".into()));
     let demo = args.flag("--demo");
     let flagged = |name: &str| args.0.iter().any(|a| a == name);
@@ -192,7 +194,7 @@ fn serve(mut args: Args) -> Result<(), String> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| format!("could not listen on {host}:{port}: {e}"))?;
+        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| format!("could not listen on {}: {e}", if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }))?;
         // Durability and pruning, off the request path.
         let keeper = engine.clone();
         tokio::spawn(async move {

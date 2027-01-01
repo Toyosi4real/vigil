@@ -168,3 +168,17 @@ fn a_server_whose_output_nobody_reads_any_more_still_stops_cleanly() {
     stop(server);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_ipv6_address_may_be_given_with_or_without_its_brackets() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return; // no IPv6 on this machine
+    }
+    for (label, host) in [("v6", "::1"), ("v6-brackets", "[::1]")] {
+        let dir = scratch(label);
+        let (server, _out, base) = serve(&dir, &["--host", host]);
+        assert!(base.starts_with("http://[::1]:"), "{base}");
+        stop(server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
