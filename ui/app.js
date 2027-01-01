@@ -318,7 +318,7 @@ async function traces() {
   const filtered = Object.keys(noFilters).some((key) => key !== "sort" && f[key] !== noFilters[key]);
   const longest = Math.max(1, ...data.traces.map((t) => t.duration_ms));
   const rerun = () => { state.limit = 100; history.replaceState(null, "", runsHref(state.arg)); render(); };
-  const search = h("input", { type: "search", placeholder: "Search by name, agent, model, id, error or finding", value: f.q, "aria-label": "Search runs" });
+  const search = h("input", { type: "search", "aria-keyshortcuts": "/", title: "Press / to search", placeholder: "Search by name, agent, model, id, error or finding", value: f.q, "aria-label": "Search runs" });
   search.addEventListener("input", debounce(() => { f.q = search.value; rerun(); }, 250));
   const models = state.meta.models.includes(f.model) || !f.model ? state.meta.models : [f.model, ...state.meta.models];
   const model = h("select", { "aria-label": "Model", onchange: (e) => { f.model = e.target.value; rerun(); } }, h("option", { value: "" }, "Any model"), models.map((m) => h("option", { value: m, selected: m === f.model }, m)));
@@ -1051,6 +1051,12 @@ document.getElementById("theme").addEventListener("click", () => {
 });
 state.filters = readFilters("");
 addEventListener("hashchange", route);
+// "/" goes to the search box, as on most sites with one. Not while something is being typed.
+addEventListener("keydown", (event) => {
+  if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, select, textarea")) return;
+  const box = view.querySelector('.filters input[type="search"]');
+  if (box) { event.preventDefault(); box.select(); box.focus(); }
+});
 // The address after the # is the page, so the link past the sidebar moves the focus itself instead of changing it.
 document.querySelector(".skip").addEventListener("click", (event) => { event.preventDefault(); view.focus(); });
 
