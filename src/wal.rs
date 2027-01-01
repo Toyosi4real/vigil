@@ -299,6 +299,7 @@ impl Wal {
     #[cfg(test)]
     pub fn break_disk(&mut self) {
         self.file = Box::new(tests::Full { file: OpenOptions::new().append(true).open(self.dir.join(name(self.number))).unwrap(), room: 0, cuts: true });
+        self.dirty = true;
     }
 
     /// Segment count and total bytes on disk.
@@ -414,7 +415,7 @@ mod tests {
     }
     impl Segment for Full {
         fn sync(&mut self) -> io::Result<()> {
-            self.file.sync_data()
+            if self.room == 0 { Err(io::Error::other("no space left on device")) } else { self.file.sync_data() }
         }
         fn cut(&mut self, length: u64) -> io::Result<()> {
             if self.cuts { self.file.set_len(length) } else { Err(io::Error::other("input/output error")) }

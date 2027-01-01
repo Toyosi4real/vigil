@@ -540,6 +540,7 @@ async fn meta(State(app): Shared) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"), "demo": app.demo, "services": services, "models": models,
         "traces": inner.traces.len(), "spans": inner.spans, "segments": segments, "disk_bytes": bytes,
         "uptime_s": app.engine.started.elapsed().as_secs(),
+        "log_trouble": app.engine.trouble(),
         "recovered": { "spans": app.engine.replay.spans, "torn_bytes": app.engine.replay.torn_bytes, "damaged_segments": app.engine.replay.damaged_segments },
         "limits": { "loop_repeats": limits.loop_repeats, "slow_tool_ms": limits.slow_tool_ms, "cost_usd": limits.cost_usd, "model_calls": limits.model_calls, "context_tokens": limits.context_tokens },
     }))

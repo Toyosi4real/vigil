@@ -207,6 +207,8 @@ pub struct Engine {
     audit: Mutex<Audit>,
     rate: Mutex<Rate>,
     refused: AtomicU64,
+    /// Why the log could not be looked after the last time that was tried.
+    trouble: Mutex<Option<String>>,
     /// When each saved ingest key last let a request in, in Unix milliseconds. Not kept across restarts.
     used: Mutex<HashMap<String, u64>>,
     /// New critical issues that have not been announced yet.
@@ -438,7 +440,7 @@ impl Engine {
         let (events, _) = broadcast::channel(256);
         let engine = Self {
             inner: RwLock::new(inner), wal: Mutex::new(wal), tuning: RwLock::new(Tuning::new(&config, &settings, prices)), settings: Mutex::new(settings),
-            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), used: Mutex::new(HashMap::new()), outbox: Mutex::new(Outbox::default()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
+            audit: Mutex::new(Audit::open(&config.dir)), rate: Mutex::new(Rate::default()), refused: AtomicU64::new(0), trouble: Mutex::new(None), used: Mutex::new(HashMap::new()), outbox: Mutex::new(Outbox::default()), config, events, replay, started: std::time::Instant::now(), _lock: lock,
         };
         engine.load(loaded);
         Ok(engine)
@@ -620,13 +622,26 @@ impl Engine {
             forget(&mut inner, over);
         }
         let mut wal = self.wal.lock().unwrap();
-        if let Err(error) = wal.sync() {
-            eprintln!("vigil: could not sync the log: {error}");
-        }
+        let mut trouble = wal.sync().err().map(|error| format!("could not sync the log: {error}"));
         let before = max_age_ns.map(|age| std::time::SystemTime::now() - std::time::Duration::from_nanos(age));
         if let Err(error) = wal.prune(max_disk_bytes, before) {
-            eprintln!("vigil: could not prune the log: {error}");
+            trouble.get_or_insert_with(|| format!("could not prune the log: {error}"));
         }
+        drop(wal);
+        // This runs several times a second. A disk in trouble is reported when that begins, changes and ends, not each time.
+        let mut told = self.trouble.lock().unwrap();
+        if *told != trouble {
+            match &trouble {
+                Some(trouble) => eprintln!("vigil: {trouble}"),
+                None => eprintln!("vigil: the log can be synced and pruned again"),
+            }
+            *told = trouble;
+        }
+    }
+
+    /// What is wrong with the log on disk, if anything.
+    pub fn trouble(&self) -> Option<String> {
+        self.trouble.lock().unwrap().clone()
     }
 
     /// Run regularly: announces the critical issues that have come up and still stand, in one message. Does nothing
@@ -1515,6 +1530,18 @@ pub mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
         drop(Engine::open(config(&dir)).unwrap());
         assert_eq!(mode(&dir), 0o750);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trouble_with_the_log_is_remembered_while_it_lasts() {
+        let dir = scratch("trouble");
+        let engine = Engine::open(config(&dir)).unwrap();
+        engine.maintain();
+        assert_eq!(engine.trouble(), None);
+        engine.break_log();
+        engine.maintain();
+        assert!(engine.trouble().unwrap().contains("could not sync the log"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
