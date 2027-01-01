@@ -397,7 +397,8 @@ pub mod tests {
     pub async fn call(method: &str, url: String, headers: &[(&str, &str)], body: Option<Value>) -> (u16, Value) {
         let (method, headers) = (method.to_string(), headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>());
         tokio::task::spawn_blocking(move || {
-            let mut request = ureq::request(&method, &url);
+            // A connection of its own each time: one the server has closed after refusing a body cannot be put back for reuse, and trying fails now and then on macOS.
+            let mut request = ureq::request(&method, &url).set("connection", "close");
             for (name, value) in &headers {
                 request = request.set(name, value);
             }
