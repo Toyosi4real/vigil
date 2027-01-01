@@ -1010,6 +1010,12 @@ async function refreshMeta() {
   try {
     const meta = (state.meta = await api("meta"));
     document.getElementById("demo").hidden = !meta.demo;
+    // Said on every page for as long as it lasts: until the disk works again, runs may be lost at the next restart.
+    const box = document.getElementById("trouble");
+    if (box.dataset.said !== (meta.log_trouble || "")) {
+      box.dataset.said = meta.log_trouble || "";
+      box.replaceChildren(...(meta.log_trouble ? [note("err", h("b", null, "Vigil has trouble with its log on disk"), `The server ${meta.log_trouble}. Runs that arrive now may be refused, or lost at the next restart. Check the disk the data folder is on.`)] : []));
+    }
     const select = document.getElementById("service");
     // An agent remembered from an earlier visit may have no runs held any more; a filter nobody can see or clear helps no one.
     if (state.service && !meta.services.includes(state.service)) { state.service = ""; localStorage.removeItem("vigil-agent"); select.value = ""; if (state.page !== "admin") render(true); }
