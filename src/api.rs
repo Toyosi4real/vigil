@@ -71,6 +71,11 @@ async fn explain(request: axum::extract::Request, next: axum::middleware::Next) 
     }
     let (parts, body) = response.into_parts();
     let message = match status {
+        // An exporter given only the server's address sends these too, and logs the refusal each time.
+        StatusCode::NOT_FOUND if matches!(path.as_str(), "/v1/metrics" | "/v1/logs") => {
+            let what = &path[4..];
+            format!("Vigil takes traces only. Set OTEL_{}_EXPORTER=none to stop sending {what}, or give OTEL_EXPORTER_OTLP_TRACES_ENDPOINT instead of OTEL_EXPORTER_OTLP_ENDPOINT.", what.to_uppercase())
+        }
         StatusCode::NOT_FOUND => format!("there is nothing at {path}"),
         StatusCode::METHOD_NOT_ALLOWED => format!("{path} does not take {method}"),
         StatusCode::PAYLOAD_TOO_LARGE => format!("the request is larger than {} MB. Send smaller batches, or compress them with gzip.", MOST_SENT >> 20),
@@ -979,7 +984,8 @@ mod tests {
         let (base, dir, _engine) = serve("refusals", None, None).await;
         for (method, path, body, status, said) in [
             ("GET", "/api/nowhere", None, 404, "nothing at /api/nowhere"),
-            ("POST", "/v1/metrics", Some(json!({})), 404, "nothing at /v1/metrics"),
+            ("POST", "/v1/metrics", Some(json!({})), 404, "OTEL_METRICS_EXPORTER=none"),
+            ("POST", "/v1/logs", Some(json!({})), 404, "OTEL_LOGS_EXPORTER=none"),
             ("GET", "/v1/traces", None, 405, "/v1/traces does not take GET"),
             ("POST", "/api/issues/resolve", None, 415, "application/json"),
             ("POST", "/v1/traces", Some(json!("x".repeat(MOST_SENT))), 413, "larger than 16 MB"),
