@@ -943,8 +943,6 @@ document.getElementById("theme").addEventListener("click", () => {
   localStorage.setItem("vigil-theme", next);
   render(true);
 });
-// Until someone picks a theme with the button, follow the system's light or dark setting.
-document.documentElement.dataset.theme = localStorage.getItem("vigil-theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
 state.filters = readFilters("");
 addEventListener("hashchange", route);
 

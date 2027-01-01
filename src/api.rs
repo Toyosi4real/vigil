@@ -50,6 +50,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::admin::routes(app.clone()))
         .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
+        .route("/theme.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/theme.js")) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
         .layer(DefaultBodyLimit::max(MOST_SENT))
         .layer(axum::middleware::from_fn(explain))
