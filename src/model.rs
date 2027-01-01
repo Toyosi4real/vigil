@@ -164,6 +164,9 @@ pub struct Summary {
     /// The worst finding on this trace: 0 none, 1 note, 2 warning, 3 critical.
     pub severity: u8,
     pub findings: usize,
+    /// The kind of the worst of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst: Option<&'static str>,
     #[serde(skip)]
     pub calls: Vec<Call>,
 }

@@ -235,6 +235,8 @@ function delta(now, before, { lowerIsBetter = false, format = fmt.pct, enough = 
   const up = change > 0, good = up !== lowerIsBetter;
   return h("div", { class: "delta", title: "Compared with the same length of time just before this period" }, h("b", { class: `${up ? "up" : "down"}-${good ? "good" : "bad"}` }, (up ? "+" : "−") + format(Math.abs(change))), "vs prior");
 }
+// What was found, in a word or two, for where there is no room for its title.
+const foundWord = { loop: "Loop", tool_swallowed: "Hidden tool failure", tool_retry: "Tool retried", tool_error: "Tool failed", model_retry: "Model retried", model_error: "Model failed", truncated: "Cut off", empty: "Empty answer", refused: "Refused", slow_tool: "Slow tool", cost: "Expensive", runaway: "Runaway", context: "Long prompt" };
 const severityWord = ["", "Note", "Warning", "Critical"];
 function statusDot(row) { return h("i", { class: `dot ${row.error ? "err" : row.severity >= 2 ? "s" + row.severity : ""}`, title: row.error ? "The run failed" : row.severity >= 2 ? "Finished, with a problem found" : "Healthy" }); }
 
@@ -322,7 +324,7 @@ async function traces() {
       h("td", { class: "r num", title: `${several(t.llm_calls, "model call", "model calls")}, ${several(t.tool_calls, "tool call", "tool calls")}` }, `${t.llm_calls} · ${t.tool_calls}`),
       h("td", { class: "r num" }, fmt.count(t.input_tokens + t.output_tokens)),
       h("td", { class: "r num" }, spent(t)),
-      h("td", null, t.findings ? h("span", { class: `tag s${t.severity}` }, `${t.findings} ${t.findings === 1 ? "finding" : "findings"}`) : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")
+      h("td", null, t.findings ? [h("span", { class: `tag s${t.severity}` }, foundWord[t.worst] || "Problem"), t.findings > 1 && h("span", { class: "also", title: several(t.findings, "finding", "findings") }, `+${t.findings - 1}`)] : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")
     : filtered ? [empty("No runs match", issue ? "No run with this issue passes the filters." : "Try a wider time range or fewer filters."), h("div", { class: "after" }, h("button", { class: "btn", type: "button", onclick: () => { Object.assign(f, noFilters); rerun(); } }, "Clear the filters"))]
     : empty("No runs in this period", state.service ? `${state.service} has not run in it. Try a wider time range, or all agents.` : "Try a wider time range.");
   if (issue) document.getElementById("title").textContent = data.issue ? data.issue.title : "Runs with this issue";

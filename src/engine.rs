@@ -273,6 +273,8 @@ fn summarise(spans: &[Span], findings: &[Finding]) -> Summary {
         models,
         severity: findings.iter().map(|f| f.severity).max().unwrap_or(0),
         findings: findings.len(),
+        // The first of the worst, in the order the detectors list them.
+        worst: findings.iter().rev().max_by_key(|f| f.severity).map(|f| f.kind),
         calls,
     }
 }
@@ -1542,6 +1544,19 @@ pub mod tests {
         engine.break_log();
         engine.maintain();
         assert!(engine.trouble().unwrap().contains("could not sync the log"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_s_summary_names_the_worst_of_what_was_found_on_it() {
+        let dir = scratch("worst");
+        let engine = Engine::open(config(&dir)).unwrap();
+        let slow = Span { tool: Some("crawl".into()), end_ns: 60_000_000_000, ..span("t1", "slow", Some("root"), Kind::Tool, 1_000) };
+        engine.ingest(vec![span("t1", "root", None, Kind::Agent, 1_000), slow.clone()]).unwrap();
+        let worst = |engine: &Engine| { let inner = engine.inner.read().unwrap(); let s = &inner.traces["t1"].summary; (s.worst, s.findings) };
+        assert_eq!(worst(&engine), (Some("slow_tool"), 1));
+        engine.ingest(vec![Span { tool: Some("mail".into()), error: Some("down".into()), ..span("t1", "bad", Some("root"), Kind::Tool, 2_000) }]).unwrap();
+        assert_eq!(worst(&engine), (Some("tool_swallowed"), 2));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
