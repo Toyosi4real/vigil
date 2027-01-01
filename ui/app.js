@@ -89,6 +89,16 @@ function copyId(id) {
   return button;
 }
 
+// A block of recorded text with its heading, and a button that copies it as it was recorded.
+function recorded(title, text, body) {
+  const button = h("button", { class: "linkish", type: "button", "aria-label": `Copy: ${title}` }, "Copy");
+  button.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(text); button.textContent = "Copied"; } catch { button.textContent = "Select the text to copy it"; }
+    setTimeout(() => { button.textContent = "Copy"; }, 1600);
+  });
+  return [h("h4", null, title, button), body || h("pre", { tabindex: 0, "aria-label": title }, pretty(text))];
+}
+
 // ---------- charts ----------
 // One shared time axis and one value axis per chart. `bars` stack; `lines` overlay.
 function chart(series, { bars = [], lines = [], height = 190, value = fmt.count, label = "Chart" }) {
@@ -348,9 +358,9 @@ async function traceDetail(id) {
         h("dl", null,
           fact("Started", "+" + fmt.ms(span.offset_us / 1000)), fact("Took", fmt.ms(span.duration_us / 1000)), fact("Model", span.model), fact("Tool", span.tool),
           span.kind === "llm" && [fact("Tokens in", span.input_tokens.toLocaleString("en-US") + cacheWords(span)), fact("Tokens out", span.output_tokens.toLocaleString("en-US")), fact("Cost", span.cost == null ? "no price for this model" : fmt.usd(span.cost)), fact("Stopped because", span.finish)]),
-        span.tool_args && [h("h4", null, "Arguments"), h("pre", null, pretty(span.tool_args))],
-        span.input && [h("h4", null, "Input"), h("pre", null, pretty(span.input))],
-        span.output && [h("h4", null, "Output"), h("pre", null, pretty(span.output))],
+        span.tool_args && recorded("Arguments", span.tool_args),
+        span.input && recorded("Input", span.input),
+        span.output && recorded("Output", span.output),
         span.attrs && [h("h4", null, "Other attributes"), h("dl", null, Object.entries(span.attrs).map(([key, value]) => fact(key, value)))]));
     if (scroll) rows.get(spanId)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
