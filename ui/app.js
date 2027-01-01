@@ -466,7 +466,8 @@ async function comparison(arg) {
   const says = { same: "The same step with the same outcome", differs: "The same step, with a different result", replaced: "A different step in the same place", extra: "Only this run has this step", missing: `Only ${other} has this step` };
   const unfolded = new Set();
   const folds = { same: "that are the same in both runs", extra: "that only this run has", missing: `that only ${other} has` };
-  const draw = () => {
+  // `at` is the row the keyboard is on, which the new list must give back: the old one is thrown away.
+  const draw = (at) => {
     const out = [];
     for (let i = 0; i < rows.length; i++) {
       const parting = split && i === split.row;
@@ -476,18 +477,19 @@ async function comparison(arg) {
       while (!parting && folds[rows[i].kind] && end < rows.length && rows[end].kind === rows[i].kind && !(split && end === split.row)) end++;
       if (end - i > 8 && !unfolded.has(i)) {
         const start = i;
-        out.push(line(i), line(i + 1), h("button", { class: "fold", type: "button", onclick: () => { unfolded.add(start); draw(); } }, `Show ${end - i - 4} more steps ${folds[rows[i].kind]}`), line(end - 2), line(end - 1));
+        out.push(line(i), line(i + 1), h("button", { class: "fold", type: "button", onclick: () => { unfolded.add(start); draw(start + 2); } }, `Show ${end - i - 4} more steps ${folds[rows[i].kind]}`), line(end - 2), line(end - 1));
       } else {
-        for (let at = i; at < end; at++) out.push(line(at));
+        for (let n = i; n < end; n++) out.push(line(n));
       }
       i = end - 1;
     }
     list.replaceChildren(...out.flat());
+    if (at != null) list.querySelector(`[data-row="${at}"]`)?.focus({ preventScroll: true });
   };
   const line = (at) => {
     const row = rows[at], x = row.a != null ? mine.steps[row.a] : null, y = row.b != null ? theirs.steps[row.b] : null;
     const first = split && at === split.row, differs = row.kind !== "same";
-    const el = pressable(h("div", { class: `cmp-row${first ? " first" : ""}${open.has(at) ? " open" : ""}`, "aria-expanded": String(open.has(at)), title: says[row.kind], onclick: () => { open.has(at) ? open.delete(at) : open.add(at); draw(); } },
+    const el = pressable(h("div", { class: `cmp-row${first ? " first" : ""}${open.has(at) ? " open" : ""}`, "data-row": at, "aria-expanded": String(open.has(at)), title: says[row.kind], onclick: () => { open.has(at) ? open.delete(at) : open.add(at); draw(at); } },
       compareStep(x, differs ? (first ? "off" : "drift") : "", longest),
       h("div", { class: "join" }, h("i", { class: differs ? (first ? "d" : "w") : "" }, mark[row.kind])),
       compareStep(y, differs ? "ref" : "", longest)));
