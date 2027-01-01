@@ -303,7 +303,7 @@ async function traceDetail(id) {
   const rows = new Map();
   const select = (spanId, scroll) => {
     state.selected = spanId;
-    for (const [key, row] of rows) row.classList.toggle("on", key === spanId);
+    for (const [key, row] of rows) { row.classList.toggle("on", key === spanId); row.setAttribute("aria-pressed", String(key === spanId)); }
     const span = data.spans.find((x) => x.span_id === spanId);
     const fact = (label, value) => value != null && value !== "" && [h("dt", null, label), h("dd", { title: String(value) }, String(value))];
     inspector.replaceChildren(
@@ -325,7 +325,7 @@ async function traceDetail(id) {
     ordered.map(([span, depth]) => {
       const left = (span.offset_us / total) * 100, width = Math.max(0.35, (span.duration_us / total) * 100);
       const row = pressable(h("div", { class: "row", onclick: () => select(span.span_id) },
-        h("div", { class: "label", style: `padding-left:${depth * 14}px` }, h("i", { class: `k ${span.kind}` }), h("span", null, shortName(span.name)), (span.error || flagged.get(span.span_id)?.severity >= 2) && h("em", null, span.error ? "failed" : "!")),
+        h("div", { class: "label", title: shortName(span.name), style: `padding-left:${depth * 14}px` }, h("i", { class: `k ${span.kind}`, role: "img", "aria-label": kindName[span.kind] }), h("span", null, shortName(span.name)), (span.error || flagged.get(span.span_id)?.severity >= 2) && h("em", { title: span.error ? null : flagged.get(span.span_id).title, "aria-label": span.error ? null : "problem found" }, span.error ? "failed" : "!")),
         h("div", { class: "track" }, h("i", { class: `${span.kind}${span.error ? " err" : ""}`, style: `left:${left}%;width:${width}%` }), width < 82 && h("small", { style: left + width > 82 ? `right:${100 - left}%;padding:0 6px 0 0` : `left:${left + width}%` }, fmt.ms(span.duration_us / 1000)))));
       rows.set(span.span_id, row);
       return row;
