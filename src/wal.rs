@@ -149,13 +149,20 @@ impl Wal {
         let numbers = segments(dir)?;
         let mut replay = Replay { segments: numbers.len(), ..Replay::default() };
         let mut tail = 0u64;
+        // Nearly all the time goes into decoding, so a few segments are decoded at once and handed on in their order.
+        let hands = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+        let mut decoded = numbers.chunks(hands).flat_map(|group| std::thread::scope(|scope| {
+            let tasks: Vec<_> = group.iter().map(|number| scope.spawn(move || {
+                let mut batches = Vec::new();
+                read_segment(&dir.join(name(*number)), |batch| batches.push(batch)).map(|read| (read, batches))
+            })).collect();
+            tasks.into_iter().map(|task| task.join().unwrap_or_else(|_| Err(io::Error::other("a segment could not be decoded")))).collect::<Vec<_>>()
+        }));
         for (position, number) in numbers.iter().enumerate() {
             let path = dir.join(name(*number));
-            let mut spans = 0usize;
-            let read = read_segment(&path, |batch| {
-                spans += batch.len();
-                each(batch)
-            })?;
+            let (read, batches) = decoded.next().unwrap_or_else(|| Err(io::Error::other("a segment was not read")))?;
+            let spans: usize = batches.iter().map(Vec::len).sum();
+            batches.into_iter().for_each(&mut *each);
             replay.records += read.records;
             replay.spans += spans;
             let newest = position == numbers.len() - 1;
