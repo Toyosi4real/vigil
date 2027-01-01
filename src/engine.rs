@@ -576,6 +576,8 @@ impl Engine {
 
     /// Marks an issue resolved, or open again. Returns false when there is no such issue.
     pub fn resolve(&self, fingerprint: &str, resolved: bool) -> bool {
+        // Held until the file is written: of two at once, the one that changed memory last must also be saved last.
+        let _saving = self.settings.lock().unwrap();
         let mut inner = self.inner.write().unwrap();
         let Some(last_seen_ns) = inner.issues.get(fingerprint).map(|issue| issue.last_seen_ns) else { return false };
         if resolved {
@@ -1476,6 +1478,24 @@ pub mod tests {
             assert!(engine.audit(1)[0].detail.ends_with("no saved keys are left"));
         }
         assert!(Engine::open(config(&dir)).unwrap().ingest_keys().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolutions_made_at_the_same_time_are_all_in_the_file() {
+        let dir = scratch("together");
+        let engine = Engine::open(config(&dir)).unwrap();
+        for n in 0..24 {
+            engine.ingest(vec![Span { error: Some("down".into()), tool: Some(format!("tool{}", char::from(b'a' + n))), ..span(&format!("t{n}"), "1", None, Kind::Tool, now_ns()) }]).unwrap();
+        }
+        let prints: Vec<String> = engine.inner.read().unwrap().issues.keys().cloned().collect();
+        assert!(prints.len() >= 24);
+        std::thread::scope(|scope| for print in &prints {
+            let engine = &engine;
+            scope.spawn(move || assert!(engine.resolve(print, true)));
+        });
+        let saved: HashMap<String, u64> = serde_json::from_str(&std::fs::read_to_string(dir.join("resolved.json")).unwrap()).unwrap();
+        assert_eq!(saved.len(), prints.len());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
