@@ -454,7 +454,10 @@ async function traceDetail(id) {
       h("div", null, h("label", null, "Tool calls"), h("span", null, t.tool_calls)),
       h("div", null, h("label", null, "Tokens in / out"), h("span", null, `${fmt.count(t.input_tokens)} / ${fmt.count(t.output_tokens)}`)),
       h("div", null, h("label", null, "Cost"), h("span", null, spent(t)))),
-    data.findings.map((f) => { const box = h("div", { class: `finding s${f.severity}`, style: !f.span_id && "cursor:default", onclick: () => f.span_id && select(f.span_id, true) }, h("div", null, h("b", null, `${severityWord[f.severity]}: ${f.title}`), h("span", null, f.detail))); return f.span_id ? pressable(box) : box; }),
+    data.findings.map((f) => {
+      const what = h("div", { onclick: () => f.span_id && select(f.span_id, true), title: f.span_id && "Show the step" }, h("b", null, `${severityWord[f.severity]}: ${f.title}`), h("span", null, f.detail));
+      return h("div", { class: `finding s${f.severity}`, style: !f.span_id && "cursor:default" }, f.span_id ? pressable(what) : what, h("a", { class: "others", href: `#/traces/issue=${encodeURIComponent(f.fingerprint)}`, title: "Every run held with this problem" }, "See the issue"));
+    }),
     h("div", { class: "grid detail" }, h("div", { class: "card" }, h("header", null, h("h2", null, "Timeline"), h("div", { class: "legend" }, h("span", null, h("i", { style: "background:var(--accent)" }), "Model"), h("span", null, h("i", { style: "background:var(--tool)" }), "Tool"), h("span", null, h("i", { style: "background:var(--bad)" }), "Failed"))), fall), inspector),
   ];
 }

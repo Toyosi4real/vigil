@@ -152,6 +152,7 @@ td .sub { display: block; color: var(--ink-3); font-size: 12px; font-weight: 400
 .facts span span { display: inline; margin: 0; font: inherit; }
 .finding { display: flex; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 10px; background: var(--panel); margin-bottom: 10px; cursor: pointer; }
 .finding.s3 { border-left-color: var(--bad); } .finding.s1 { border-left-color: var(--ink-3); }
+.finding > div { flex: 1; min-width: 0; } .finding .others { align-self: center; flex: none; color: var(--accent); font-weight: 600; font-size: 12.5px; }
 .finding b { display: block; font-weight: 600; } .finding span { color: var(--ink-2); font-size: 13px; }
 .detail { grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr); align-items: start; }
 .fall { padding: 6px 0 10px; }
