@@ -950,7 +950,7 @@ async function refreshMeta() {
     document.getElementById("demo").hidden = !meta.demo;
     const select = document.getElementById("service");
     // An agent remembered from an earlier visit may have no runs held any more; a filter nobody can see or clear helps no one.
-    if (state.service && !meta.services.includes(state.service)) { state.service = ""; localStorage.removeItem("vigil-agent"); select.value = ""; render(true); }
+    if (state.service && !meta.services.includes(state.service)) { state.service = ""; localStorage.removeItem("vigil-agent"); select.value = ""; if (state.page !== "admin") render(true); }
     if ([...select.options].slice(1).map((option) => option.value).join("\n") !== meta.services.join("\n")) select.replaceChildren(h("option", { value: "" }, "All agents"), ...meta.services.map((name) => h("option", { value: name, selected: name === state.service }, name)));
     document.getElementById("store").replaceChildren(
       h("div", null, h("span", null, "Runs held"), h("span", null, fmt.count(meta.traces))), h("div", null, h("span", null, "Steps"), h("span", null, fmt.count(meta.spans))), h("div", null, h("span", null, "On disk"), h("span", null, fmt.bytes(meta.disk_bytes))), h("div", null, h("span", null, "Version"), h("span", null, meta.version)));
@@ -978,7 +978,8 @@ document.getElementById("theme").addEventListener("click", () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   localStorage.setItem("vigil-theme", next);
-  render(true);
+  // Charts take their colours as they are drawn. The Admin page has none, and redrawing it would lose what is being typed there.
+  if (state.page !== "admin") render(true);
 });
 state.filters = readFilters("");
 addEventListener("hashchange", route);
