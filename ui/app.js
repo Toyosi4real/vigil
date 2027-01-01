@@ -230,10 +230,10 @@ async function overview() {
         h("div", { class: "card" }, h("header", null, h("h2", null, "Open issues"), h("a", { href: "#/issues", style: "color:var(--accent);font-weight:600;font-size:12.5px" }, `View all ${data.open_issues}`)),
           data.issues.length ? h("div", null, data.issues.map((issue) => h("a", { class: "issue", style: "grid-template-columns:minmax(0,1fr) auto;gap:12px", href: `#/traces/issue=${encodeURIComponent(issue.fingerprint)}`, title: "See the runs with this issue" },
             h("div", { style: "min-width:0" }, h("h3", null, h("i", { class: `dot s${issue.severity}` }), h("span", null, issue.title)), h("div", { class: "meta" }, h("span", null, issue.service), h("span", null, "last " + fmt.ago(issue.last_seen_ms)))),
-            h("span", { class: "tag num" }, `${fmt.count(issue.count)} runs`)))) : empty("Nothing open", "No problems found in this period.")),
+            h("span", { class: "tag num" }, `${fmt.count(issue.count)} ${issue.count === 1 ? "run" : "runs"}`)))) : empty("Nothing open", "No problems found in this period.")),
         h("div", { class: "card" }, h("header", null, h("h2", null, "Agents")), h("table", { style: "margin-top:6px" }, h("thead", null, h("tr", null, h("th", { style: "position:static" }, "Agent"), h("th", { class: "r", style: "position:static" }, "Runs"), h("th", { class: "r", style: "position:static" }, "Problems"), h("th", { class: "r", style: "position:static" }, "Spend"))),
           h("tbody", null, data.services.map((row) => h("tr", { class: "link", onclick: () => { state.service = row.service; localStorage.setItem("vigil-agent", row.service); document.getElementById("service").value = row.service; go("traces"); } }, h("td", null, h("a", { href: "#/traces" }, row.service)), h("td", { class: "r num" }, fmt.count(row.traces)), h("td", { class: "r num" }, fmt.pct(row.flagged / row.traces)), h("td", { class: "r num" }, fmt.usd(row.cost))))))),
-        h("div", { class: "card" }, h("header", null, h("h2", null, "Spend by model")), h("table", { style: "margin-top:6px" }, h("tbody", null, data.models.sort((a, b) => b.cost - a.cost).map((m) => h("tr", null, h("td", null, m.model, h("span", { class: "sub num" }, `${fmt.count(m.calls)} calls`)), h("td", { class: "r", style: "width:45%" }, h("div", { class: "share" }, h("i", { style: `width:${Math.max(2, (m.cost / totalCost) * 100)}%` }), h("span", { class: "num" }, m.priced ? fmt.usd(m.cost) : "no price"))))))))),
+        h("div", { class: "card" }, h("header", null, h("h2", null, "Spend by model")), h("table", { style: "margin-top:6px" }, h("tbody", null, data.models.sort((a, b) => b.cost - a.cost).map((m) => h("tr", null, h("td", null, m.model, h("span", { class: "sub num" }, `${fmt.count(m.calls)} ${m.calls === 1 ? "call" : "calls"}`)), h("td", { class: "r", style: "width:45%" }, h("div", { class: "share" }, h("i", { style: `width:${Math.max(2, (m.cost / totalCost) * 100)}%` }), h("span", { class: "num" }, m.priced ? fmt.usd(m.cost) : "no price"))))))))),
     ),
   ];
 }
@@ -282,7 +282,7 @@ async function traces() {
       h("td", { class: "name" }, statusDot(t), h("a", { href: `#/traces/${t.trace_id}` }, shortName(t.name)), h("span", { class: "sub", style: "margin-left:18px" }, t.error_message || t.models.join(", ") || t.service)),
       h("td", { title: fmt.clock(t.start_ms, true) }, fmt.ago(t.start_ms)),
       h("td", null, h("i", { class: "bar", style: `width:${Math.max(2, (t.duration_ms / longest) * 70)}px;background:${t.error ? "var(--bad)" : "var(--accent)"}` }), h("span", { class: "num" }, fmt.ms(t.duration_ms))),
-      h("td", { class: "r num", title: `${t.llm_calls} model calls, ${t.tool_calls} tool calls` }, `${t.llm_calls} · ${t.tool_calls}`),
+      h("td", { class: "r num", title: `${several(t.llm_calls, "model call", "model calls")}, ${several(t.tool_calls, "tool call", "tool calls")}` }, `${t.llm_calls} · ${t.tool_calls}`),
       h("td", { class: "r num" }, fmt.count(t.input_tokens + t.output_tokens)),
       h("td", { class: "r num" }, spent(t)),
       h("td", null, t.findings ? h("span", { class: `tag s${t.severity}` }, `${t.findings} ${t.findings === 1 ? "finding" : "findings"}`) : ""))))) : issue && !data.issue ? empty("This issue is gone", "No run held has it any more: the runs that had it were dropped, or its detector was changed or switched off.")
@@ -355,7 +355,7 @@ async function traceDetail(id) {
     if (scroll) rows.get(spanId)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
   const fall = h("div", { class: "fall" },
-    h("div", { class: "axis" }, h("div", null, `${data.spans.length} steps`), h("div", null, [0, 0.25, 0.5, 0.75, 1].map((q) => h("span", null, fmt.ms((total * q) / 1000))))),
+    h("div", { class: "axis" }, h("div", null, several(data.spans.length, "step", "steps")), h("div", null, [0, 0.25, 0.5, 0.75, 1].map((q) => h("span", null, fmt.ms((total * q) / 1000))))),
     ordered.map(([span, depth]) => {
       const left = (span.offset_us / total) * 100, width = Math.max(0.35, (span.duration_us / total) * 100);
       const row = pressable(h("div", { class: "row", onclick: () => select(span.span_id) },
