@@ -76,6 +76,14 @@ const GRACE: Duration = Duration::from_secs(5);
 struct Args(Vec<String>);
 
 impl Args {
+    /// The words as typed, with `--port=5000` taken apart into `--port 5000`. Only what stands before the first `=` is
+    /// the name, so a value may hold one itself.
+    fn read(words: impl Iterator<Item = String>) -> Self {
+        Self(words.flat_map(|word| match word.split_once('=') {
+            Some((name, value)) if name.starts_with("--") && name.len() > 2 => vec![name.to_string(), value.to_string()],
+            _ => vec![word],
+        }).collect())
+    }
     fn flag(&mut self, name: &str) -> bool {
         match self.0.iter().position(|a| a == name) {
             Some(index) => {
@@ -88,7 +96,8 @@ impl Args {
     fn value(&mut self, name: &str) -> Result<Option<String>, String> {
         let Some(index) = self.0.iter().position(|a| a == name) else { return Ok(None) };
         // The next word is the value, unless it is another option: `--key --demo` is a forgotten key, not a key of "--demo".
-        if !self.0.get(index + 1).is_some_and(|next| !next.starts_with("--")) {
+        // An empty one is passed on for a key, where `secret` has more to say about it.
+        if !self.0.get(index + 1).is_some_and(|next| !next.starts_with("--") && (!next.is_empty() || name == "--key")) {
             return Err(format!("{name} needs a value"));
         }
         self.0.remove(index);
@@ -125,7 +134,7 @@ impl Args {
 }
 
 fn main() {
-    let mut args = Args(std::env::args().skip(1).collect());
+    let mut args = Args::read(std::env::args().skip(1));
     if args.0.is_empty() || args.0[0] == "help" || args.flag("--help") || args.flag("-h") {
         say!("{}", HELP.trim_end());
         return;
@@ -344,6 +353,15 @@ mod tests {
         assert!(given.done().is_ok());
         assert!(args(&["--prot", "5000"]).done().unwrap_err().contains("--prot"));
         assert!(args(&["--port", "http"]).number("--port", 4319u16).unwrap_err().contains("needs a number"));
+    }
+
+    #[test]
+    fn an_option_may_be_joined_to_its_value_by_an_equals_sign() {
+        let mut given = Args::read(["--port=5000", "--key=a=b==", "--data", "x=y", "--host="].iter().map(|w| w.to_string()));
+        assert_eq!(given.number("--port", 0u16), Ok(5000));
+        assert_eq!(given.value("--key"), Ok(Some("a=b==".into())));
+        assert_eq!(given.value("--data"), Ok(Some("x=y".into())), "only an option is taken apart");
+        assert!(given.value("--host").unwrap_err().contains("--host needs a value"));
     }
 
     #[test]
