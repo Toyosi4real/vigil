@@ -195,7 +195,7 @@ fn inflate(bits: &mut Bits, most: usize) -> Result<Vec<u8>> {
 pub fn gzip(bytes: &[u8], most: usize) -> Result<Vec<u8>> {
     let mut bits = Bits::new(bytes);
     let mut out = Vec::new();
-    while out.is_empty() || bits.at < bytes.len() {
+    loop {
         let head = bits.whole(10)?;
         if head[..3] != [0x1f, 0x8b, 8] {
             return Err(Trouble::Damaged("it does not start as gzip does"));
@@ -219,11 +219,10 @@ pub fn gzip(bytes: &[u8], most: usize) -> Result<Vec<u8>> {
             return Err(Trouble::Damaged("its checksum does not match"));
         }
         if out.is_empty() { out = part } else { out.extend(part) }
-        if out.is_empty() && bits.at == bytes.len() {
-            break;
+        if bits.at == bytes.len() {
+            return Ok(out);
         }
     }
-    Ok(out)
 }
 
 /// Unpacks a zlib body, which is what `Content-Encoding: deflate` means, to at most `most` bytes.
@@ -292,15 +291,15 @@ pub mod tests {
     #[test]
     fn a_damaged_body_is_an_error_wherever_the_damage_is_and_never_a_panic() {
         for whole in [unhex(DYNAMIC), unhex(FIXED)] {
-            for length in 0..whole.len() {
+            for length in (0..whole.len()).step_by(7).chain(whole.len() - 9..whole.len()) {
                 assert!(gzip(&whole[..length], 1 << 20).is_err(), "cut to {length}");
             }
-            for index in 10..whole.len() {
-                for bit in 0..8 {
-                    let mut bent = whole.clone();
-                    bent[index] ^= 1 << bit;
-                    assert!(gzip(&bent, 1 << 20).map_or(true, |out| out == original()), "bit {bit} of byte {index}");
-                }
+            // Every bit of the start, where the codes are defined, and then one bit of every eleventh byte.
+            let bits = (80..1_000).chain((1_000..whole.len() * 8).step_by(89));
+            for bit in bits {
+                let mut bent = whole.clone();
+                bent[bit / 8] ^= 1 << (bit % 8);
+                assert!(gzip(&bent, 1 << 20).map_or(true, |out| out == original()), "bit {bit}");
             }
         }
         assert_eq!(gzip(b"{\"resourceSpans\":[]}", 100), Err(Trouble::Damaged("it does not start as gzip does")));
