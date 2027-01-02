@@ -44,7 +44,7 @@ exporters:
 
 `--grpc-port` chooses another port and `--no-grpc` leaves it closed. If 4317 is taken, by a Collector on the same machine for instance, and you did not ask for it with `--grpc-port`, Vigil says so and starts without gRPC. Keys, size limits and what is stored are the same whichever way a run arrives.
 
-This was tested with a gRPC client written for the tests, on top of the HTTP/2 library Vigil itself uses. It has not been tried with a real OpenTelemetry SDK or Collector.
+The automated tests use a gRPC client written for them, on top of the HTTP/2 library Vigil itself uses. It was also tried by hand with a real OpenTelemetry Collector (0.167.0, its `otlp` exporter, gzip as it sends by default): with the two `tls` lines above all 40 of 40 runs sent through it arrived, and without them none did, because the exporter then insists on TLS. Newer Collectors call the same exporter `otlp_grpc`. It has not been tried with an OpenTelemetry SDK.
 
 Requests may be compressed with gzip, as an OpenTelemetry Collector does unless told otherwise, or deflate. Ingest is open until a key exists. Create keys on the Admin page, or start with `--key <secret>` (or `VIGIL_INGEST_KEY` in the environment, which keeps the key out of the process list), and from then on a request must carry one as `Authorization: Bearer <key>`; an `x-vigil-key: <key>` header is accepted as well, for exporters that cannot set `Authorization`.
 
@@ -276,7 +276,7 @@ Thirteen of them run the built binary itself: `serve` on a port the system picks
 
 - The index of every run held is in memory, a few kilobytes a run, so that is what bounds how many one node holds (`--max-traces` caps it). Search looks at a run's name, agent, error, models and findings, not at the text of its steps. There is no clustering.
 - New detector limits or prices take as long to save as it takes to read the steps of every older run from the log.
-- OTLP over gRPC has been tested against a client of this project's own, not against a real OpenTelemetry SDK or Collector. It has no TLS, and takes traces only, not metrics or logs.
+- OTLP over gRPC is tested against a client of this project's own and was tried once by hand with a real OpenTelemetry Collector, not with an SDK. It has no TLS, so a Collector must be told `tls: insecure: true`, and it takes traces only, not metrics or logs.
 - The dashboard is open to anyone who can reach it until `VIGIL_READ_KEY` is set. A read key shows the runs of every agent; there is no narrower one. Signing out clears the browser's cookie; to end a sign-in from the server's side, take its key away.
 - Admin keys have names but no roles: each of them may change everything. The audit trail covers the Admin page; marking an issue resolved is not in it.
 - Alerts go to one address, in one format. They are sent at least once, not exactly once.
