@@ -6,7 +6,7 @@ An agent can call the same tool seven times in a row, get an error back from a t
 
 ![Overview](docs/overview.png)
 
-It is written in Rust, stores data in its own append-only log, and serves its dashboard from the same 8 MB executable. There is no database to run and no front-end build.
+It is written in Rust, stores data in its own append-only log, and serves its dashboard from the same 9 MB executable. There is no database to run and no front-end build.
 
 ## Try it
 
@@ -18,12 +18,33 @@ Building it takes Rust and a C compiler. Open http://127.0.0.1:4319. `--demo` fi
 
 ## Send it your own agent's traces
 
-Vigil accepts OpenTelemetry traces over HTTP, as protobuf or as JSON, and understands the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), so any SDK or framework that emits them works without a Vigil-specific library. Spans that follow the [OpenInference](https://github.com/Arize-ai/openinference) conventions instead (`openinference.span.kind`, `llm.model_name`, `llm.token_count.*`, `tool.name`), or those of [OpenLLMetry](https://github.com/traceloop/openllmetry) (`traceloop.span.kind`, `llm.request.type`) and of the [Vercel AI SDK](https://ai-sdk.dev/docs/ai-sdk-core/telemetry) (`ai.operationId`, `ai.toolCall.*`), are read the same way:
+Vigil accepts OpenTelemetry traces over HTTP, as protobuf or as JSON, and over gRPC, and understands the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), so any SDK or framework that emits them works without a Vigil-specific library. Spans that follow the [OpenInference](https://github.com/Arize-ai/openinference) conventions instead (`openinference.span.kind`, `llm.model_name`, `llm.token_count.*`, `tool.name`), or those of [OpenLLMetry](https://github.com/traceloop/openllmetry) (`traceloop.span.kind`, `llm.request.type`) and of the [Vercel AI SDK](https://ai-sdk.dev/docs/ai-sdk-core/telemetry) (`ai.operationId`, `ai.toolCall.*`), are read the same way:
 
 ```bash
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # http/json works too
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
 ```
+
+Exporters that speak gRPC have a port of their own, 4317, the one OpenTelemetry sets aside for it:
+
+```bash
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317
+```
+
+An OpenTelemetry Collector sends over gRPC with its `otlp` exporter. That one expects TLS unless told otherwise, and Vigil has none of its own, so the exporter needs the two `tls` lines, as it does for any receiver without a certificate:
+
+```yaml
+exporters:
+  otlp:
+    endpoint: 127.0.0.1:4317
+    tls:
+      insecure: true
+```
+
+`--grpc-port` chooses another port and `--no-grpc` leaves it closed. If 4317 is taken, by a Collector on the same machine for instance, and you did not ask for it with `--grpc-port`, Vigil says so and starts without gRPC. Keys, size limits and what is stored are the same whichever way a run arrives.
+
+This was tested with a gRPC client written for the tests, on top of the HTTP/2 library Vigil itself uses. It has not been tried with a real OpenTelemetry SDK or Collector.
 
 Requests may be compressed with gzip, as an OpenTelemetry Collector does unless told otherwise, or deflate. Ingest is open until a key exists. Create keys on the Admin page, or start with `--key <secret>` (or `VIGIL_INGEST_KEY` in the environment, which keeps the key out of the process list), and from then on a request must carry one as `Authorization: Bearer <key>`; an `x-vigil-key: <key>` header is accepted as well, for exporters that cannot set `Authorization`.
 
@@ -71,7 +92,7 @@ The Admin page in the sidebar changes how Vigil behaves while it runs. Every cha
 - **Detectors.** Switch each detector on or off and set its limit: how many repeats make a loop, what a run may cost, how slow a tool may be, how many model calls, how many input tokens. Before saving, a preview judges the runs of the last 24 hours again and shows, detector by detector, how many it flags now and how many it would. Saving applies the settings to every run held, not only to new ones.
 - **Alerts.** Off until you give an address. From then on a critical issue that was not open before is sent there once, as JSON; see [Alerts](#alerts).
 - **Model prices.** The table used for cost, row by row. Change a price, add one for a model that showed up in traffic without a price, or go back to the built-in table. Runs already held are priced again on the spot.
-- **Ingest keys.** Create and revoke the keys `/v1/traces` asks for. A key is shown once, when it is made; Vigil keeps only its SHA-256 hash and last four characters, and compares keys without stopping at the first difference. With no keys, ingest is open, and the page says so.
+- **Ingest keys.** Create and revoke the keys ingest asks for, over HTTP and gRPC alike. A key is shown once, when it is made; Vigil keeps only its SHA-256 hash and last four characters, and compares keys without stopping at the first difference. With no keys, ingest is open, and the page says so.
 - **Admin keys.** Give each person who may change settings a key of their own, under their name; see [Who can reach it](#who-can-reach-it).
 - **Status.** Version, uptime, what ingest took in over the last minute and how many requests it refused, storage size, and the format versions of the settings file and the log.
 - **Audit trail.** Each change with its time, who made it and what it changed, such as `loop_repeats: 3 → 2`. Keys never appear in it.
@@ -106,7 +127,7 @@ A browser is asked for the key once and stays signed in for 30 days, until "Sign
 
 The kinds of key are separate. An ingest key only sends runs, and ingest stays open until one exists, whether or not there is a read key. A read key shows everything, and marks issues resolved. The admin API wants an admin key where there is one: `VIGIL_ADMIN_KEY`, which opens nothing else, or a person's own, which also reads. Where there is none, a read key is enough for it on localhost.
 
-Vigil speaks plain HTTP, so on a network put it behind a proxy that adds TLS, or keys and runs can be read on the way.
+Vigil speaks plain HTTP, and gRPC without TLS, so on a network put both ports behind a proxy that adds TLS, or keys and runs can be read on the way.
 
 ### Alerts
 
@@ -135,13 +156,13 @@ The settings live beside the log: `settings.json` (retention, detectors, the ale
 ## How it works
 
 ```
-OTLP over HTTP ──> parser ──> write-ahead log (CRC per record, 32 MB segments)
-                                   │
-                                   ├─> in-memory index ──> detectors ──> issues
-                                   │          │
-                                   └─ older runs, on demand
-                                              │
-                          HTTP API + live event stream ──> dashboard
+OTLP (HTTP, gRPC) ──> parser ──> write-ahead log (CRC per record, 32 MB segments)
+                                      │
+                                      ├─> in-memory index ──> detectors ──> issues
+                                      │          │
+                                      └─ older runs, on demand
+                                                 │
+                             HTTP API + live event stream ──> dashboard
 ```
 
 - **Storage** (`src/wal.rs`). Every batch is appended to a segment file as a length, a CRC-32 and the payload. On start the log is read through once. A record cut short by a crash is detected and trimmed, one that was damaged on the disk is stepped over, and the rest of the data is kept. Old segments are deleted once the log passes its size limit, or once everything in them is older than the age limit; runs that were only in those go with them.
@@ -149,6 +170,7 @@ OTLP over HTTP ──> parser ──> write-ahead log (CRC per record, 32 MB seg
 - **Pruning.** A prune closes the segment being written, so that new runs go to the next one, and then works through the closed segments: one that holds a pruned run gets a replacement without it, the others are left alone. The replacements take effect together once all are written. If Vigil is stopped before that, nothing was removed; if after, the next start finishes the job. Memory is given up a few runs at a time, so ingest never waits for the whole.
 - **Durability.** A batch is written before the request is answered and flushed to disk within 200 ms, so a power cut can lose at most that window. A killed process loses nothing that was acknowledged. The data folder is locked while a server has it open, and a second server pointed at the same folder refuses to start.
 - **Protobuf** (`src/protobuf.rs`). The few OTLP messages that carry traces are decoded by hand into the JSON form of the same request, so there is one reading of spans however they arrived. Compressed requests are unpacked by `src/inflate.rs`, to 64 MB at most.
+- **gRPC** (`src/grpc.rs`). HTTP/2 comes from the hyper library, which the HTTP server already stands on. What gRPC adds for a call with one message each way, a five-byte prefix and a status in the trailers, is written by hand, so building Vigil takes no `protoc` and no generated code. From there on a batch takes the same steps as one over HTTP. A batch that could not be written is answered `UNAVAILABLE`, after which an exporter sends it again.
 - **Percentiles** (`src/hist.rs`). Latency goes into a log-linear histogram with 16 buckets per doubling, which keeps the median and 95th percentile within about 6% using 1,024 counters, and merges exactly across time buckets.
 - **Cost** (`src/pricing.rs`). Token counts are priced from a table matched by the longest model-name prefix, with input read from or written to the prompt cache at its own price. A model with no price is shown as unpriced and never guessed. The table can be changed on the Admin page, which saves it as `prices.json` in the data folder; a file written by hand works too.
 - **Comparison** (`src/compare.rs`). Candidates are picked from the index, and their steps are read from the log where they are not in memory; ranking and step alignment are pure functions. Nothing is precomputed or stored. Runs longer than 1,500 steps are compared on their first 1,500.
@@ -171,14 +193,14 @@ On an Apple-silicon laptop, release build, one client sending one run per reques
 | Larger than memory | 700,000 runs with long texts, a 60.5 GB log on a machine with 16 GB of memory, default settings but for `--max-traces` and `--max-disk-mb`: opened in 28 s, with 2.8 GB of memory at most. The oldest run was found by its id in 0.6 s and opened in 4 ms; judging every run by a new limit took 33 s |
 | Index | About 2.5 KB of memory for each run of 7 or 8 steps, besides the steps themselves |
 | Prune | 100,000 of 200,000 runs taken out of a 478 MB log in 1.3 to 2.7 s, while a client went on sending: its slowest request took 7, 12 and 19 ms in three tries, and the median one under 1 ms |
-| Binary | 7.9 MB |
+| Binary | 9.0 MB |
 
 These are single runs on one machine, not a benchmark suite.
 
 ## Commands
 
 ```
-vigil serve [--port 4319] [--host 127.0.0.1] [--data ./vigil-data] [--demo]
+vigil serve [--port 4319] [--grpc-port 4317 | --no-grpc] [--host 127.0.0.1] [--data ./vigil-data] [--demo]
             [--key <secret>] [--max-traces 200000] [--max-disk-mb 2048] [--memory-mb 1024]
 vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 ```
@@ -192,6 +214,7 @@ vigil send  [--url http://127.0.0.1:4319] [--count 50] [--key <secret>]
 | | |
 |---|---|
 | `POST /v1/traces` | OTLP/HTTP ingest, protobuf or JSON by the request's `Content-Type` |
+| gRPC `opentelemetry.proto.collector.trace.v1.TraceService/Export` | The same over gRPC, on port 4317; gzip, deflate or uncompressed |
 | `GET /api/overview?range=24h&service=` | Headline figures, time series, per-model and per-agent totals |
 | `GET /api/traces?range=&service=&status=&model=&q=&min_ms=&issue=&sort=&cursor=&before=&limit=` | Runs, newest first, or with `sort` set to `duration`, `tokens` or `cost`, the largest first. `q` is looked for in the run's name, id, agent, conversation (`gen_ai.conversation.id` or `session.id`), error, models and finding titles, whatever the case; `status` is `error`, `flagged` or `ok`; `limit` is at most 500. While there is more, the answer carries a `next`; send it back as `cursor` for the following page. With `issue`, the fingerprint of one, the answer also names that issue. `before`, a start time in Unix milliseconds, starts the list further back where it is not sorted |
 | `GET /api/traces/{id}` | One run with its spans and findings |
@@ -237,7 +260,7 @@ The admin API. With `VIGIL_ADMIN_KEY` set, or once someone has an admin key, sen
 cargo test
 ```
 
-179 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
+190 tests cover the command line, the log (ordering, torn records, a damaged record with good ones after it, a disk that fills up partway through a write, batches larger than a record, flipped bits in the newest and in older segments, rollover, and pruning with runs arriving at every stage of it, cut short by a crash or refused by the disk), the histogram's error bound, pricing, the OTLP parser with the attribute names of each convention it reads, protobuf and compressed requests (whole, cut short and damaged), gRPC over a real socket (a run stored exactly as over HTTP, keys, size limits, each refusal's status, a hundred calls at once on one connection, and shutdown with an exporter connected), every detector, issue grouping and reopening, run comparison (the alignment, the choice of baseline, each kind of divergence, and the API's answers when there is nothing to compare with), paging through runs that started together, and an end-to-end test that starts the server, sends a run over HTTP, reads it back through the API, restarts, and reads it again. Another checks that an open live stream does not hold up shutdown.
 
 The settings are tested the same way: what is refused on the way in and out of `settings.json`; detector switches and limits taking effect on runs already held and after a restart; a price change altering what a run costs and a reset restoring it; retention by age and by count, a prune that leaves the log holding only what remains, and the longest a batch waits while a large log is pruned; ingest refusing a missing, wrong, shortened or revoked key and accepting a good one in either header; SHA-256 and HMAC against their published vectors; and the admin API over HTTP, with and without an admin key, including requests addressed to another host name or sent from another site.
 
@@ -253,7 +276,7 @@ Thirteen of them run the built binary itself: `serve` on a port the system picks
 
 - The index of every run held is in memory, a few kilobytes a run, so that is what bounds how many one node holds (`--max-traces` caps it). Search looks at a run's name, agent, error, models and findings, not at the text of its steps. There is no clustering.
 - New detector limits or prices take as long to save as it takes to read the steps of every older run from the log.
-- Ingest is OTLP over HTTP only; gRPC is not implemented.
+- OTLP over gRPC has been tested against a client of this project's own, not against a real OpenTelemetry SDK or Collector. It has no TLS, and takes traces only, not metrics or logs.
 - The dashboard is open to anyone who can reach it until `VIGIL_READ_KEY` is set. A read key shows the runs of every agent; there is no narrower one. Signing out clears the browser's cookie; to end a sign-in from the server's side, take its key away.
 - Admin keys have names but no roles: each of them may change everything. The audit trail covers the Admin page; marking an issue resolved is not in it.
 - Alerts go to one address, in one format. They are sent at least once, not exactly once.

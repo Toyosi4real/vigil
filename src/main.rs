@@ -7,6 +7,7 @@ mod compare;
 mod demo;
 mod detect;
 mod engine;
+mod grpc;
 mod hist;
 mod inflate;
 mod keys;
@@ -37,6 +38,9 @@ USAGE
 
 SERVE OPTIONS
   --port <n>           Port to listen on (default 4319)
+  --grpc-port <n>      Port that takes OTLP over gRPC (default 4317). When it is not given and 4317 is
+                       taken, Vigil starts without gRPC and says so
+  --no-grpc            Do not listen for gRPC
   --host <addr>        Address to bind (default 127.0.0.1)
   --data <dir>         Where the log is kept (default ./vigil-data)
   --demo               Fill with a day of simulated traffic and keep it flowing
@@ -63,6 +67,9 @@ ENVIRONMENT
 Point any OpenTelemetry exporter at it:
   OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf      (or http/json)
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4319/v1/traces
+or, over gRPC:
+  OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317
 ";
 
 /// A line for whoever is watching. Unlike `println!` it does not panic when nobody is: output piped to a reader that
@@ -165,6 +172,12 @@ fn main() {
 
 fn serve(mut args: Args) -> Result<(), String> {
     let port: u16 = args.number("--port", 4319)?;
+    let no_grpc = args.flag("--no-grpc");
+    let grpc_given: Option<u16> = match args.value("--grpc-port")? {
+        Some(_) if no_grpc => return Err("--grpc-port and --no-grpc contradict each other; give one of them".into()),
+        Some(text) => Some(text.parse().map_err(|_| format!("--grpc-port needs a number, got \"{text}\""))?),
+        None => None,
+    };
     let host = args.value("--host")?.unwrap_or_else(|| "127.0.0.1".into());
     // An IPv6 address may be given in the brackets it wears in a URL; to bind it they must come off.
     let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).map(str::to_string).unwrap_or(host);
@@ -217,7 +230,21 @@ fn serve(mut args: Args) -> Result<(), String> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| format!("could not listen on {}: {e}", if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }))?;
+        let at = |port: u16| if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| format!("could not listen on {}: {e}", at(port)))?;
+        let grpc_port = grpc_given.unwrap_or(grpc::PORT);
+        let grpc_listener = if no_grpc { None } else {
+            match tokio::net::TcpListener::bind((host.as_str(), grpc_port)).await {
+                Ok(listener) => Some(listener),
+                // 4317 is where every OpenTelemetry Collector listens, so one may well be running here. Nobody asked for
+                // this port by name, and the rest of Vigil works without it.
+                Err(error) if grpc_given.is_none() && error.kind() == std::io::ErrorKind::AddrInUse => {
+                    say!("vigil: {} is taken by another program, so OTLP over gRPC is off. Choose another port with --grpc-port, or silence this with --no-grpc", at(grpc_port));
+                    None
+                }
+                Err(error) => return Err(format!("could not listen for gRPC on {}: {error}. Choose another port with --grpc-port, or leave gRPC out with --no-grpc", at(grpc_port))),
+            }
+        };
         // Durability and pruning, off the request path.
         let keeper = engine.clone();
         tokio::spawn(async move {
@@ -243,7 +270,11 @@ fn serve(mut args: Args) -> Result<(), String> {
         let asked_to_stop = stop_signal();
         // The address as bound, not as asked for: with --port 0 the system picks the port, and this line is how anyone learns it.
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
-        say!("vigil: dashboard at http://{bound}   ingest at http://{bound}/v1/traces{}", if demo { "   (simulated traffic on)" } else { "" });
+        let over_grpc = match &grpc_listener {
+            Some(listener) => format!("   gRPC ingest at http://{}", listener.local_addr().map_err(|e| e.to_string())?),
+            None => String::new(),
+        };
+        say!("vigil: dashboard at http://{bound}   ingest at http://{bound}/v1/traces{over_grpc}{}", if demo { "   (simulated traffic on)" } else { "" });
         let (stopping, stop) = tokio::sync::watch::channel(false);
         if admin.is_some() {
             say!("vigil: the Admin page and /api/admin require the key in {}{}", admin::KEY_VARIABLE, if people { ", or an admin key made on that page" } else { "" });
@@ -267,8 +298,13 @@ fn serve(mut args: Args) -> Result<(), String> {
             let _ = asked.wait_for(|stopping| *stopping).await;
             tokio::time::sleep(GRACE).await;
         };
+        let over_grpc = {
+            let app = app.clone();
+            async move { if let Some(listener) = grpc_listener { grpc::serve(listener, app).await } }
+        };
+        let over_http = axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).into_future();
         tokio::select! {
-            served = axum::serve(listener, api::router(app)).with_graceful_shutdown(stop).into_future() => served.map_err(|e| e.to_string())?,
+            (served, ()) = async { tokio::join!(over_http, over_grpc) } => served.map_err(|e| e.to_string())?,
             _ = overdue => say!("vigil: closed connections that had not finished after {} s", GRACE.as_secs()),
         }
         engine.maintain();

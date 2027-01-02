@@ -17,7 +17,7 @@ fn serve(dir: &std::path::Path, more: &[&str]) -> (std::process::Child, BufReade
 
 fn serve_with(dir: &std::path::Path, more: &[&str], variables: &[(&str, &str)]) -> (std::process::Child, BufReader<std::process::ChildStdout>, String) {
     let mut server = Command::new(env!("CARGO_BIN_EXE_vigil"))
-        .args(["serve", "--port", "0", "--data"]).arg(dir).args(more)
+        .args(["serve", "--port", "0", "--grpc-port", "0", "--data"]).arg(dir).args(more)
         .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").envs(variables.iter().copied()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut out = BufReader::new(server.stdout.take().unwrap());
     // With --port 0 the system chooses the port, so the line must name the one it chose. A store that held something
@@ -53,7 +53,7 @@ fn serve_says_where_it_listens_answers_there_and_stops_cleanly_when_asked() {
     assert_eq!((meta["version"].as_str(), meta["traces"].as_u64()), (Some(env!("CARGO_PKG_VERSION")), Some(0)));
 
     // A second server on the same folder is turned away, and says which folder.
-    let second = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").output().unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--grpc-port", "0", "--data"]).arg(&dir).env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").output().unwrap();
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another Vigil"), "{second:?}");
 
@@ -84,6 +84,8 @@ fn mistakes_on_the_command_line_are_named_and_exit_with_an_error() {
     for (args, said) in [
         (&["serve", "--prot", "1"][..], "unknown option \"--prot\""),
         (&["serve", "--port", "http"], "--port needs a number"),
+        (&["serve", "--grpc-port", "70000"], "--grpc-port needs a number"),
+        (&["serve", "--grpc-port", "5317", "--no-grpc"], "--grpc-port and --no-grpc contradict"),
         (&["serve", "--key", ""], "--key was given an empty value"),
         (&["serve", "--max-traces", "0"], "--max-traces must be at least 1"),
         (&["serve", "--max-disk-mb", "0"], "--max-disk-mb must be at least 1"),
@@ -145,7 +147,7 @@ fn send_delivers_runs_and_says_what_to_do_when_it_cannot() {
 #[test]
 fn an_ingest_key_in_the_environment_is_required_like_one_given_with_the_option() {
     let dir = scratch("envkey");
-    let mut server = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir)
+    let mut server = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--grpc-port", "0", "--data"]).arg(&dir)
         .env_remove("VIGIL_ADMIN_KEY").env("VIGIL_INGEST_KEY", "kept-out-of-ps").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // Kept open to the end: the server still has its parting line to write.
     let mut out = BufReader::new(server.stdout.take().unwrap());
@@ -195,6 +197,79 @@ fn a_server_whose_output_nobody_reads_any_more_still_stops_cleanly() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The address in the part of the first line that speaks of gRPC.
+fn grpc_address(line: &str) -> Option<&str> {
+    line.split_once("gRPC ingest at http://").map(|(_, rest)| rest.split_whitespace().next().unwrap())
+}
+
+#[test]
+fn runs_are_taken_over_grpc_on_a_port_of_its_own() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let dir = scratch("grpc");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--grpc-port", "0", "--data"]).arg(&dir)
+        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_READ_KEY").env("VIGIL_INGEST_KEY", "kept-out-of-ps").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(server.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let base = line.split_whitespace().find(|word| word.starts_with("http://")).unwrap();
+    let address = grpc_address(&line).unwrap_or_else(|| panic!("no gRPC address in {line:?}"));
+
+    // ExportTraceServiceRequest > ResourceSpans > ScopeSpans > Span, with a trace id, a span id, a name and a start.
+    let inside = |field: u8, bytes: &[u8]| [&[field << 3 | 2, bytes.len() as u8][..], bytes].concat();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let span = [inside(1, &[0xAB; 16]), inside(2, &[0xCD; 8]), inside(5, b"sent over gRPC"), vec![7 << 3 | 1], now.to_le_bytes().to_vec()].concat();
+    let message = inside(1, &inside(2, &inside(2, &span)));
+    let body = [&[0][..], &(message.len() as u32).to_be_bytes(), &message].concat();
+
+    let send = |key: &'static str| {
+        let body = Full::new(Bytes::from(body.clone()));
+        // Ends with the call, and the connection with it.
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            let (mut client, connection) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket)).await.unwrap();
+            tokio::spawn(connection);
+            let request = hyper::Request::post("http://vigil/opentelemetry.proto.collector.trace.v1.TraceService/Export").header("te", "trailers").header("content-type", "application/grpc").header("authorization", format!("Bearer {key}"));
+            let (head, body) = client.send_request(request.body(body).unwrap()).await.unwrap().into_parts();
+            let trailers = body.collect().await.unwrap().trailers().cloned();
+            trailers.unwrap_or(head.headers)["grpc-status"].to_str().unwrap().to_string()
+        })
+    };
+    assert_eq!((send("a-guess").as_str(), send("kept-out-of-ps").as_str()), ("16", "0"));
+    assert_eq!(ask("GET", &format!("{base}/api/traces/{}", "ab".repeat(16)), &[], "").1["summary"]["name"], "sent over gRPC");
+    stop(server);
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("stopped cleanly") && !rest.contains("closed connections"), "{rest}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_grpc_port_that_is_taken_stops_the_start_only_when_it_was_asked_for() {
+    // Held here, unless a collector on this machine holds it already. Either way it is taken.
+    let _held = std::net::TcpListener::bind("127.0.0.1:4317");
+    let dir = scratch("grpc-taken");
+    let start = |more: &[&str]| Command::new(env!("CARGO_BIN_EXE_vigil")).args(["serve", "--port", "0", "--data"]).arg(&dir).args(more)
+        .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env_remove("VIGIL_READ_KEY").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let refused = start(&["--grpc-port", "4317"]).wait_with_output().unwrap();
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("could not listen for gRPC on 127.0.0.1:4317"), "{refused:?}");
+
+    for (more, warned) in [(&[][..], true), (&["--no-grpc"], false)] {
+        let mut server = start(more);
+        let mut out = BufReader::new(server.stdout.take().unwrap());
+        let mut told = String::new();
+        while !told.contains("dashboard at") {
+            assert!(out.read_line(&mut told).unwrap() > 0, "the server ended: {told}");
+        }
+        assert_eq!((told.contains("OTLP over gRPC is off"), grpc_address(&told)), (warned, None), "{told}");
+        let base = told.split_whitespace().find(|word| word.starts_with("http://")).unwrap();
+        assert_eq!(ask("GET", &format!("{base}/api/meta"), &[], "").0, 200);
+        stop(server);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn an_ipv6_address_may_be_given_with_or_without_its_brackets() {
     if std::net::TcpListener::bind("[::1]:0").is_err() {
@@ -213,7 +288,7 @@ fn an_ipv6_address_may_be_given_with_or_without_its_brackets() {
 fn a_read_key_in_the_environment_is_required_to_look_and_a_short_one_stops_the_start() {
     let dir = scratch("read-key");
     let start = |key: &str| Command::new(env!("CARGO_BIN_EXE_vigil"))
-        .args(["serve", "--port", "0", "--data"]).arg(&dir)
+        .args(["serve", "--port", "0", "--grpc-port", "0", "--data"]).arg(&dir)
         .env_remove("VIGIL_ADMIN_KEY").env_remove("VIGIL_INGEST_KEY").env("VIGIL_READ_KEY", key).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let refused = start("short").wait_with_output().unwrap();
     assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("VIGIL_READ_KEY must be at least 16 characters"), "{refused:?}");

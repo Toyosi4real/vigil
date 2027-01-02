@@ -975,8 +975,8 @@ function adminKeys(state, apply, flash) {
   name.addEventListener("keydown", (event) => { if (event.key === "Enter") create.click(); });
   return [
     ingest.open
-      ? note("warn", h("b", null, "Ingest is open"), "No ingest key exists, so anyone who can reach /v1/traces can send traces. Create a key and ingest will require one from then on.")
-      : note("info", h("b", null, "Ingest requires a key"), ingest.keys.length ? `Requests to /v1/traces must carry ${ingest.keys.length === 1 ? "the key" : `one of the ${ingest.keys.length} keys`} below` + (ingest.flag_key ? ", or the key the server was started with." : ".") : "Requests to /v1/traces must carry the key the server was started with (--key or VIGIL_INGEST_KEY). Keys created here work beside it."),
+      ? note("warn", h("b", null, "Ingest is open"), "No ingest key exists, so anyone who can reach this server can send traces. Create a key and ingest will require one from then on.")
+      : note("info", h("b", null, "Ingest requires a key"), ingest.keys.length ? `Every export, over HTTP or gRPC, must carry ${ingest.keys.length === 1 ? "the key" : `one of the ${ingest.keys.length} keys`} below` + (ingest.flag_key ? ", or the key the server was started with." : ".") : "Every export, over HTTP or gRPC, must carry the key the server was started with (--key or VIGIL_INGEST_KEY). Keys created here work beside it."),
     ingest.keys.length > 0 && keyTable(ingest.keys, "vgl_", null, (key, button) => during(button, out, async () => apply(await adminCall("DELETE", `keys/${key.id}`), "keys", note("ok", `Revoked ${key.name}. Requests that carry it are refused from now on.`)))),
     h("div", { class: "inline grow" }, name, create), out,
   ];
